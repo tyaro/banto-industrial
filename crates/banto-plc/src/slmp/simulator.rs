@@ -5,9 +5,10 @@
 //! crate tests, I5's write client, and W3's engine integration tests rather
 //! than each standing up its own fake CPU.
 //!
-//! Not an SLMP conformance tool: it implements exactly the two commands this
+//! Not an SLMP conformance tool: it implements only the device commands this
 //! repository's clients issue - bulk read (`0x0401`) and, since #363, bulk
-//! write (`0x1401`), both bit-unit and word-unit - keeps device state in
+//! write (`0x1401`), both bit-unit and word-unit, and random read (`0x0403`,
+//! word-unit, #1670) - keeps device state in
 //! plain `HashMap`s (sparse: any device never explicitly set reads back as
 //! `0`/`false`, convenient for tests that care about a handful of addresses),
 //! and can be told to return a canned end code, emit a deliberately
@@ -73,6 +74,10 @@ const COMMAND_BULK_READ: u16 = 0x0401;
 /// count only.
 const COMMAND_BULK_WRITE: u16 = 0x1401;
 
+/// SLMP random read command code (#1670): the word and double word point
+/// counts (one byte each), then one device field per point.
+const COMMAND_RANDOM_READ: u16 = 0x0403;
+
 /// Subcommand bit 0: set = bit-unit access, clear = word-unit access.
 const SUBCOMMAND_BIT_ACCESS: u16 = 0x0001;
 /// Subcommand bit 1: set = R series (6-byte device field), clear = Q/L series
@@ -84,6 +89,10 @@ const SUBCOMMAND_R_SERIES: u16 = 0x0002;
 /// SLMP's "wrong command", which is also what a real CPU answers for a
 /// command it does not implement.
 const END_CODE_WRONG_COMMAND: u16 = 0xC059;
+
+/// End code for a random read of no points or too many (the MELSEC family
+/// answers one of 0xC051-0xC054 for a point count out of range).
+const END_CODE_POINT_COUNT: u16 = 0xC054;
 
 #[derive(Debug, Default)]
 struct State {
@@ -301,8 +310,9 @@ impl Simulator {
         self.state.lock().unwrap().last_subcommand
     }
 
-    /// Every request whose group *starts* at `(device, start_number)` gets this
-    /// end code instead of data. Persists until [`Simulator::clear_end_code`]
+    /// Every request whose group *starts* at `(device, start_number)` - or, for
+    /// a random read, any of whose points does - gets this end code instead of
+    /// data. Persists until [`Simulator::clear_end_code`]
     /// (not one-shot), same contract as `modbus/simulator.rs`'s
     /// `inject_exception`.
     pub fn inject_end_code(&self, device: SlmpDevice, start_number: u32, code: u16) {
@@ -489,6 +499,24 @@ fn parse_prefix(prefix: &[u8; FRAME_PREFIX_LEN]) -> (Route, usize) {
     (route, declared_len.saturating_sub(2))
 }
 
+/// One device field, `(device, number)`: 3 address bytes + 1 device code
+/// (Q/L), or 3 address bytes + a 0x00 pad + device code + a 0x00 pad (R).
+/// Either way the address is the same little-endian 3 bytes and the device
+/// code's position is what moves.
+fn parse_device_field(field: &[u8], r_series: bool) -> Option<(SlmpDevice, u32)> {
+    let code = *field.get(if r_series { 4 } else { 3 })?;
+    let number = u32::from_le_bytes([field[0], field[1], field[2], 0]);
+    Some((device_from_wire_code(code)?, number))
+}
+
+fn device_field_len(r_series: bool) -> usize {
+    if r_series {
+        6
+    } else {
+        4
+    }
+}
+
 fn parse_bulk_request(command: &[u8]) -> Option<BulkRequest> {
     if command.len() < 4 {
         return None;
@@ -497,18 +525,13 @@ fn parse_bulk_request(command: &[u8]) -> Option<BulkRequest> {
     let bit_access = subcommand & SUBCOMMAND_BIT_ACCESS != 0;
     let r_series = subcommand & SUBCOMMAND_R_SERIES != 0;
 
-    // Device field: 3 address bytes + 1 device code (Q/L), or 3 address bytes
-    // + a 0x00 pad + device code + a 0x00 pad (R). Either way the address is
-    // the same little-endian 3 bytes and the device code's position is what
-    // moves.
-    let (device_field_len, device_code_index) = if r_series { (6, 4) } else { (4, 3) };
+    let device_field_len = device_field_len(r_series);
     let body = command.get(4..)?;
     if body.len() < device_field_len + 2 {
         return None;
     }
 
-    let start = u32::from_le_bytes([body[0], body[1], body[2], 0]);
-    let device = device_from_wire_code(body[device_code_index])?;
+    let (device, start) = parse_device_field(body, r_series)?;
     let count = u16::from_le_bytes([body[device_field_len], body[device_field_len + 1]]) as usize;
 
     Some(BulkRequest {
@@ -533,6 +556,13 @@ fn build_response(state: &Arc<Mutex<State>>, route: &Route, command: &[u8]) -> V
     };
     match code {
         COMMAND_BULK_READ => build_read_response(&state, route, command),
+        COMMAND_RANDOM_READ => {
+            let (end_code, payload) = match random_read(&state, command) {
+                Ok(payload) => (0, payload),
+                Err(code) => (code, Vec::new()),
+            };
+            frame(route, end_code, &payload, state.malformed)
+        }
         COMMAND_BULK_WRITE => {
             state.write_commands += 1;
             build_write_response(&mut state, route, command)
@@ -592,6 +622,53 @@ fn build_read_response(state: &State, route: &Route, command: &[u8]) -> Vec<u8> 
     };
 
     frame(route, 0, &payload, state.malformed)
+}
+
+/// Random read (`0x0403`, #1670): the payload, or the end code. Every word
+/// point is one word (16 points of a bit device, the lowest number in the
+/// lowest bit), every double word point two, lower number first.
+fn random_read(state: &State, command: &[u8]) -> Result<Vec<u8>, u16> {
+    let &[_, _, sub_low, sub_high, words, dwords, ref fields @ ..] = command else {
+        return Err(END_CODE_WRONG_COMMAND);
+    };
+    let (r_series, max) = match u16::from_le_bytes([sub_low, sub_high]) {
+        0 => (false, 192),
+        SUBCOMMAND_R_SERIES => (true, 96),
+        _ => return Err(END_CODE_WRONG_COMMAND),
+    };
+    let (words, total) = (usize::from(words), usize::from(words) + usize::from(dwords));
+    let field_len = device_field_len(r_series);
+    if fields.len() != total * field_len {
+        return Err(END_CODE_WRONG_COMMAND);
+    }
+    let points = fields
+        .chunks(field_len)
+        .map(|field| parse_device_field(field, r_series))
+        .collect::<Option<Vec<_>>>()
+        .ok_or(END_CODE_WRONG_COMMAND)?;
+    // ZR counts twice on the High Performance model QCPU.
+    let zr = points.iter().filter(|(d, _)| *d == SlmpDevice::ZR).count();
+    let counted = if r_series { total } else { total + zr };
+    if counted == 0 || counted > max {
+        return Err(END_CODE_POINT_COUNT);
+    }
+    if let Some(&code) = points.iter().find_map(|p| state.end_codes.get(p)) {
+        return Err(code);
+    }
+    let mut payload = Vec::new();
+    for (i, &(device, number)) in points.iter().enumerate() {
+        for word in 0..if i < words { 1 } else { 2 } {
+            let value = match device.access() {
+                SlmpAccess::Word => *state.words.get(&(device, number + word)).unwrap_or(&0),
+                SlmpAccess::Bit => (0..16).fold(0, |value, bit| {
+                    let point = (device, number + word * 16 + bit);
+                    value | u16::from(*state.bits.get(&point).unwrap_or(&false)) << bit
+                }),
+            };
+            payload.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    Ok(payload)
 }
 
 /// Bulk write (`0x1401`, #363): the same device field and point count as a
@@ -862,6 +939,60 @@ mod write_tests {
         assert_eq!(end_code, 0xC051);
         assert_eq!(sim.get_word(SlmpDevice::D, 7), 0, "the write must not land");
         assert_eq!(sim.held_count(), 0, "a refused write holds nothing");
+    }
+
+    /// #1670: words and bits, one and two words, in both device field forms;
+    /// the point limits; an injected end code on any point.
+    #[tokio::test]
+    async fn a_random_read_mixes_words_and_bits_in_both_forms() {
+        let sim = Simulator::start().await;
+        let mut stream = connect(&sim).await;
+        sim.set_words(SlmpDevice::D, 1500, &[0x4F4E, 0x4C54]);
+        sim.set_word(SlmpDevice::D, 0, 0x1995);
+        for number in [100, 115, 1111, 1142] {
+            sim.set_bit(SlmpDevice::M, number, true);
+        }
+        let random = |r_series: bool, words: &[(SlmpDevice, u32)], dwords: &[(SlmpDevice, u32)]| {
+            let sub = if r_series { SUBCOMMAND_R_SERIES } else { 0 };
+            let mut out = COMMAND_RANDOM_READ.to_le_bytes().to_vec();
+            out.extend_from_slice(&sub.to_le_bytes());
+            out.extend_from_slice(&[words.len() as u8, dwords.len() as u8]);
+            for (device, number) in words.iter().chain(dwords) {
+                let width = if r_series { 4 } else { 3 };
+                out.extend_from_slice(&number.to_le_bytes()[..width]);
+                out.push(device.to_wire().to_code());
+                out.extend_from_slice(if r_series { &[0] } else { &[] });
+            }
+            out
+        };
+        let (d, m, zr) = (SlmpDevice::D, SlmpDevice::M, SlmpDevice::ZR);
+        for r_series in [false, true] {
+            let command = random(r_series, &[(d, 0), (m, 100)], &[(d, 1500), (m, 1111)]);
+            assert_eq!(
+                roundtrip(&mut stream, &command).await,
+                (
+                    0,
+                    vec![0x95, 0x19, 0x01, 0x80, 0x4E, 0x4F, 0x54, 0x4C, 0x01, 0, 0, 0x80]
+                )
+            );
+            let max = if r_series { 96 } else { 192 };
+            for (points, end_code) in [
+                (vec![], END_CODE_POINT_COUNT),
+                (vec![(d, 0); max], 0),
+                (vec![(d, 0); max + 1], END_CODE_POINT_COUNT),
+                (vec![(zr, 0); 96], 0),
+                (vec![(zr, 0); 97], END_CODE_POINT_COUNT),
+            ] {
+                let answer = roundtrip(&mut stream, &random(r_series, &points, &[])).await;
+                assert_eq!(answer.0, end_code, "{} points", points.len());
+            }
+            let (end_code, _) = roundtrip(&mut stream, &command[..command.len() - 1]).await;
+            assert_eq!(end_code, END_CODE_WRONG_COMMAND);
+            sim.inject_end_code(m, 1111, 0xC051);
+            assert_eq!(roundtrip(&mut stream, &command).await, (0xC051, vec![]));
+            sim.clear_end_code(m, 1111);
+        }
+        assert_eq!(sim.write_command_count(), 0);
     }
 
     #[tokio::test]

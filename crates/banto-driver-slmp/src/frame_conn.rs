@@ -25,6 +25,9 @@
 //!   by is a broken plan, `FatalError::Protocol`. Strings come back as the
 //!   raw `RawValue::Bytes` of their words (low byte first); the engine
 //!   decodes them.
+//! - `plan_read_together` (#1670) is `plan_read`'s plan when that is one step
+//!   already, otherwise one random read of everything where `random_read.rs`
+//!   can make it. `plan_read` itself never plans a random read.
 //! - #1501 段 ②-b: the label tags (`@name`) are left out of that device plan
 //!   and planned by `label_read.rs` into 041C steps after the device steps;
 //!   `decode_read` tells a 041C step by `frame::parse_label_request`.
@@ -68,6 +71,7 @@ use crate::clock::{self, ClockSetup};
 use crate::frame::{self, Answer, Route, Series, Span};
 use crate::label_read;
 use crate::label_write::{self, LabelJob, LabelStage};
+use crate::random_read;
 use crate::request::{read_request, write_request, Prep};
 use crate::{classify_write, SlmpDriver};
 
@@ -187,10 +191,16 @@ pub(crate) fn refusal(code: u16) -> Result<ItemError, FatalError> {
     })
 }
 
-fn broken_plan(what: impl std::fmt::Display) -> FatalError {
+pub(crate) fn broken_plan(what: impl std::fmt::Display) -> FatalError {
     FatalError::Protocol(format!(
         "SLMP の読み取りの計画と応答の解釈が合いません: {what}"
     ))
+}
+
+/// A refused device read: the same end code for every spec of the step.
+fn device_refusal(code: u16, count: usize) -> Vec<Result<RawValue, ItemError>> {
+    let refusal = DeviceError::new(u32::from(code), frame::end_code_name(code));
+    vec![Err(ItemError::Device(refusal)); count]
 }
 
 /// A bulk read's data, in its unit.
@@ -325,6 +335,23 @@ impl FrameConnection for SlmpConnection {
         Ok(planned)
     }
 
+    fn plan_read_together(&mut self, specs: &[TagSpec]) -> Result<Vec<Planned>, FatalError> {
+        let planned = self.plan_read(specs)?;
+        let covered: usize = planned.iter().map(|p| p.covers.len()).sum();
+        if planned.len() <= 1
+            || covered != specs.len()
+            || specs
+                .iter()
+                .any(|s| crate::label::is_label(&s.address.canonical))
+        {
+            return Ok(planned);
+        }
+        Ok(match random_read::plan(&self.route, self.series, specs) {
+            Some(one) => vec![one],
+            None => planned,
+        })
+    }
+
     /// Why `spec` is in no step: the planner's own reason (for example a
     /// string longer than the driver reads), or the request gate's.
     fn unplanned_reason(&self, spec: &TagSpec) -> Option<String> {
@@ -363,18 +390,21 @@ impl FrameConnection for SlmpConnection {
                 }
             };
         }
+        // #1670: a 0403 step this connection built.
+        if let Some(points) = frame::parse_random_read(&planned.step.send, self.series) {
+            return match frame::check_response(&self.route, response)? {
+                Answer::Refused(code) => Ok(device_refusal(code, planned.covers.len())),
+                Answer::Data(data) => {
+                    random_read::decode(&points, data, &planned.covers, specs, self.word_order)
+                }
+            };
+        }
         let request = frame::parse_request(&planned.step.send)
             .filter(|r| r.command == frame::COMMAND_BULK_READ && r.series == self.series)
-            .ok_or_else(|| broken_plan("この接続が組んだ一括読み出しの手順ではない"))?;
+            .ok_or_else(|| broken_plan("この接続が組んだ読み出しの手順ではない"))?;
         let span = request.span;
         let data = match frame::check_response(&self.route, response)? {
-            Answer::Refused(code) => {
-                let refusal = ItemError::Device(DeviceError::new(
-                    u32::from(code),
-                    frame::end_code_name(code),
-                ));
-                return Ok(vec![Err(refusal); planned.covers.len()]);
-            }
+            Answer::Refused(code) => return Ok(device_refusal(code, planned.covers.len())),
             Answer::Data(data) => data,
         };
         let window = if span.is_bits() {
@@ -777,18 +807,33 @@ fn decode_one(
         )));
     };
     let at = offset as usize;
-    match (window, &spec.kind, bit) {
-        (Window::Bits(bits), TagKind::Numeric(DataType::Bit), None) => {
+    match window {
+        Window::Bits(bits) if spec.kind == TagKind::Numeric(DataType::Bit) && bit.is_none() => {
             Ok(Ok(RawValue::Bool(bits[at])))
         }
-        (Window::Words(words), TagKind::Numeric(DataType::Bit), Some(bit)) => {
-            Ok(Ok(RawValue::Bool((words[at] >> bit) & 1 == 1)))
+        Window::Bits(_) => Err(wrong_unit(spec)),
+        Window::Words(words) => word_value(&words[at..at + width as usize], bit, spec, order),
+    }
+}
+
+/// `spec`'s value out of exactly the words it occupies, or the bit `bit` of
+/// its one word. Shared by the bulk and the random read, so that both give
+/// the same value.
+pub(crate) fn word_value(
+    words: &[u16],
+    bit: Option<u8>,
+    spec: &TagSpec,
+    order: WordOrder,
+) -> Result<Result<RawValue, ItemError>, FatalError> {
+    match (&spec.kind, bit) {
+        (TagKind::Numeric(DataType::Bit), Some(bit)) => {
+            Ok(Ok(RawValue::Bool((words[0] >> bit) & 1 == 1)))
         }
-        (Window::Words(words), TagKind::Numeric(data_type), None) => {
-            let pair = || combine(words[at], words[at + 1], order);
+        (TagKind::Numeric(data_type), None) => {
+            let pair = || combine(words[0], words[1], order);
             Ok(match data_type {
-                DataType::I16 => Ok(RawValue::Int(i64::from(words[at] as i16))),
-                DataType::U16 => Ok(RawValue::Uint(u64::from(words[at]))),
+                DataType::I16 => Ok(RawValue::Int(i64::from(words[0] as i16))),
+                DataType::U16 => Ok(RawValue::Uint(u64::from(words[0]))),
                 DataType::I32 => Ok(RawValue::Int(i64::from(pair() as i32))),
                 DataType::U32 => Ok(RawValue::Uint(u64::from(pair()))),
                 DataType::F32 => Ok(RawValue::Float(f64::from(f32::from_bits(pair())))),
@@ -797,17 +842,18 @@ fn decode_one(
                 ))),
             })
         }
-        (Window::Words(words), TagKind::Str { words: n, .. }, None) => Ok(Ok(RawValue::Bytes(
-            words[at..at + usize::from(*n)]
-                .iter()
-                .flat_map(|w| w.to_le_bytes())
-                .collect(),
+        (TagKind::Str { .. }, None) => Ok(Ok(RawValue::Bytes(
+            words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         ))),
-        _ => Err(broken_plan(format_args!(
-            "{canonical}（{:?}）はこの手順の単位では読めない",
-            spec.kind
-        ))),
+        _ => Err(wrong_unit(spec)),
     }
+}
+
+fn wrong_unit(spec: &TagSpec) -> FatalError {
+    broken_plan(format_args!(
+        "{}（{:?}）はこの手順の単位では読めない",
+        spec.address.canonical, spec.kind
+    ))
 }
 
 /// Two words in the device order (`first` at the lower number) as one

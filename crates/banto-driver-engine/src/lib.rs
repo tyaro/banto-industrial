@@ -710,7 +710,11 @@ impl Core {
         if outside.iter().any(Option::is_some) {
             return Ok(Some(refuse_together(outside)));
         }
-        let (planned, unplanned) = self.plan_read(specs)?;
+        let planned = self
+            .conn
+            .plan_read_together(specs)
+            .map_err(|e| self.driver_fatal("plan_read_together", e))?;
+        let unplanned = self.check_plan(specs, &planned)?;
         if unplanned.iter().any(Option::is_some) {
             return Ok(Some(refuse_together(unplanned)));
         }
@@ -736,6 +740,16 @@ impl Core {
             .conn
             .plan_read(specs)
             .map_err(|e| self.driver_fatal("plan_read", e))?;
+        let unplanned = self.check_plan(specs, &planned)?;
+        Ok((planned, unplanned))
+    }
+
+    /// 計画の契約（C9・C3）を確かめ、計画に含まれない件の理由を返す。
+    fn check_plan(
+        &mut self,
+        specs: &[TagSpec],
+        planned: &[Planned],
+    ) -> Result<Vec<Option<ItemError>>, FatalError> {
         if planned.len() > specs.len().saturating_add(8) {
             return Err(self.violation_fatal(
                 "C9",
@@ -743,7 +757,7 @@ impl Core {
             ));
         }
         let mut seen = vec![false; specs.len()];
-        for p in &planned {
+        for p in planned {
             for &cover in &p.covers {
                 let Some(slot) = seen.get_mut(cover as usize) else {
                     return Err(self.violation_fatal(
@@ -760,7 +774,7 @@ impl Core {
                 *slot = true;
             }
         }
-        let unplanned = specs
+        Ok(specs
             .iter()
             .zip(&seen)
             .map(|(spec, &covered)| {
@@ -772,11 +786,10 @@ impl Core {
                     )
                 })
             })
-            .collect();
-        Ok((planned, unplanned))
+            .collect())
     }
 
-    /// [`Self::plan_read`] の計画を送り、件ごとの結果にする。
+    /// 確かめた計画を送り、件ごとの結果にする。
     async fn run_read(
         &mut self,
         specs: &[TagSpec],

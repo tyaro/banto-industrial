@@ -39,6 +39,9 @@
 //!   041C in steps of their own, planned after the device steps (which stay
 //!   as they were); a type ID / length that does not fit a tag is that tag's
 //!   `Rejected`, a series Q connection plans no label.
+//! - `random_read.rs` (#1670, docs/hub/read-now-together-design.md §3): the
+//!   one random read (0403) of tags that must be read together but do not fit
+//!   one bulk read. Only `plan_read_together` uses it.
 //! - [`classify_read`] / [`classify_write`] (`classify.rs`): the §3.4 table
 //!   from `PlcError` / `PlcWriteError` to `ItemError` / `FatalError`
 //!   (`frame_conn.rs` maps the write errors it makes through it).
@@ -60,6 +63,7 @@ mod frame_conn;
 mod label;
 mod label_read;
 mod label_write;
+mod random_read;
 mod request;
 #[cfg(test)]
 mod slmp_parity;

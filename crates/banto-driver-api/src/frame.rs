@@ -234,8 +234,8 @@ pub trait FrameDriver: DriverBase {
 /// every call.
 ///
 /// Methods that change state take `&mut self`: `handshake_next` /
-/// `farewell` (connection state), `plan_read` (transaction numbering shared
-/// by reads and writes) and `write_next` (numbering and the write in
+/// `farewell` (connection state), `plan_read` / `plan_read_together`
+/// (transaction numbering shared by reads and writes) and `write_next` (numbering and the write in
 /// progress). `decode_read` and `is_complete` take `&self`.
 pub trait FrameConnection: Send + 'static {
     /// Replace protocol-local discovery state before an explicit recheck.
@@ -329,6 +329,16 @@ pub trait FrameConnection: Send + 'static {
     /// Plan the steps that read `specs` (WIT `read.plan`).
     fn plan_read(&mut self, specs: &[TagSpec]) -> Result<Vec<Planned>, FatalError>;
 
+    /// Plan a read that covers all of `specs` with one step if the protocol
+    /// can (#1670, for `Session::read_batch_together`). When it cannot, the
+    /// ordinary plan is the right answer: the engine sends nothing of a plan
+    /// with two steps or more. The steps are decoded by the same
+    /// [`decode_read`](Self::decode_read). Default:
+    /// [`plan_read`](Self::plan_read). Not part of the WIT.
+    fn plan_read_together(&mut self, specs: &[TagSpec]) -> Result<Vec<Planned>, FatalError> {
+        self.plan_read(specs)
+    }
+
     /// Why [`plan_read`](Self::plan_read) left `spec` out of every
     /// [`Planned::covers`] (for example a string longer than the driver can
     /// read). The engine answers such a spec `ItemError::Unsupported(reason)`
@@ -340,7 +350,8 @@ pub trait FrameConnection: Send + 'static {
     }
 
     /// Decode one step's response (WIT `read.decode`). `specs` is the very
-    /// slice given to [`plan_read`](Self::plan_read); the result has
+    /// slice given to [`plan_read`](Self::plan_read) (or
+    /// [`plan_read_together`](Self::plan_read_together)); the result has
     /// `planned.covers.len()` entries in `covers` order, each interpreted by
     /// `specs[covers[i]].kind` (one frame may be read as `U32` and as `F32`).
     fn decode_read(
@@ -412,7 +423,8 @@ mod tests {
             })
         }
         fn plan_read(&mut self, _specs: &[TagSpec]) -> Result<Vec<Planned>, FatalError> {
-            Ok(Vec::new())
+            let step = Step::new(vec![1], FrameRule::Fixed(1), 1);
+            Ok(vec![Planned::new(step, vec![0])])
         }
         fn decode_read(
             &self,
@@ -432,6 +444,14 @@ mod tests {
             c.write_next(&[], None),
             Err(FatalError::Protocol(_))
         ));
+    }
+
+    #[test]
+    fn the_default_plan_together_is_the_ordinary_plan() {
+        let mut c: Box<dyn FrameConnection> = Box::new(ReadOnly);
+        let ordinary = c.plan_read(&[]).unwrap();
+        assert_eq!(ordinary.len(), 1);
+        assert_eq!(c.plan_read_together(&[]), Ok(ordinary));
     }
 
     #[test]

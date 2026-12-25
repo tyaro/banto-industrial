@@ -1,14 +1,16 @@
 //! #1670: `POST /api/v1/values/read-now` を、模擬 PLC の手前の中継で実際の SLMP の
 //! フレームとして確かめる。読むタグは無効にして収集から外し、収集は離れた番地の 1 点だけに
-//! するので、[`COLLECTED`] 以外の 0401 はこの口が送ったもの。
+//! するので、[`COLLECTED`] 以外の 0401 と、0403 の全部はこの口が送ったもの。
 use super::sequence::Relay;
 use super::*;
+// 0403 に答える方の模擬 PLC（`super` のものは 0401・1401 とラベルだけ）。
+use banto_plc::slmp::simulator::Simulator;
 
 const PATH: &str = "/api/v1/values/read-now";
 const COLLECTED: u32 = 500;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_mode_is_read_in_one_frame_and_distant_tags_in_none() {
+async fn tags_are_read_in_one_frame_or_in_none() {
     let app = test_app("read-together").await;
     let sim = Simulator::start().await;
     let relay = Relay::start(sim.addr).await;
@@ -32,6 +34,19 @@ async fn a_mode_is_read_in_one_frame_and_distant_tags_in_none() {
     let [auto, man, cas, near, far, coil, collected] = &names[..] else {
         unreachable!()
     };
+    // 2 件でダブルワード 100 点になり、0403 の上限（iQ-R で 96 点）を超える。
+    for (name, address) in [("text1", "D1000"), ("text2", "D2000")] {
+        TagService::new(app.pool.clone())
+            .create(TagInput {
+                string_length: Some(100),
+                string_encoding: "utf8".into(),
+                ..tag_input(name, group_id, address, "string", false, false)
+            })
+            .await
+            .unwrap();
+    }
+    app.commit_and_start().await;
+    let long = [1, 2].map(|i| format!("line1.{group}.text{i}"));
     let (key, _) = common::published_key(&app.pool, "reader", &[]).await;
     let probe = json!({ "tags": [collected] });
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -67,13 +82,26 @@ async fn a_mode_is_read_in_one_frame_and_distant_tags_in_none() {
     assert_eq!(reply["values"][0]["v"], 6.0);
     assert_eq!(frames(), [(100, 1), (100, 7)]);
 
-    for other in [far, coil] {
-        let body = json!({ "tags": [auto, other] });
-        let (status, reply) = v1_post(&app.router, PATH, &key, body).await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
-        assert_eq!(reply["error"], "not_one_request");
-    }
-    assert_eq!(frames().len(), 2, "nothing is sent for distant tags");
+    // 離れた番地とビットデバイスは、0403 のちょうど 1 フレーム。
+    sim.set_word(SlmpDevice::D, 200, 2);
+    sim.set_bit(SlmpDevice::M, 100, true);
+    let body = json!({ "tags": [coil, far, auto, man] });
+    let (status, reply) = v1_post(&app.router, PATH, &key, body).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let expected = json!([
+        { "tag": coil, "v": true },
+        { "tag": far, "v": 2.0 },
+        { "tag": auto, "v": false },
+        { "tag": man, "v": true },
+    ]);
+    assert_eq!(reply["values"], expected);
+    assert_eq!(relay.random_reads(), [(3, 0)]);
+
+    // 0403 の点数の上限も超える組は、何も送らずに断る。
+    let (status, reply) = v1_post(&app.router, PATH, &key, json!({ "tags": long })).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    assert_eq!(reply["error"], "not_one_request");
+    assert_eq!((frames().len(), relay.random_reads().len()), (2, 1));
 
     // PLC が断れば全件の失敗で、原因は 1 件に決まらない。
     sim.inject_end_code(SlmpDevice::D, 100, 0xC051);

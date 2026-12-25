@@ -2344,8 +2344,8 @@ impl EngineEvents for Steps {
     }
 }
 
-/// #1670: tags are read together only when the planner makes one 0x0401 of
-/// them; otherwise not a single request leaves.
+/// #1670: tags are read together in one 0x0401 where the planner makes one of
+/// them, otherwise in one 0x0403; past its limit not a single request leaves.
 #[tokio::test]
 async fn tags_are_read_together_in_one_request_or_not_at_all() {
     let sim = Simulator::start().await;
@@ -2368,6 +2368,7 @@ async fn tags_are_read_together_in_one_request_or_not_at_all() {
     let (bit, word) = (n(DataType::Bit), n(DataType::U16));
     let on = |v: bool| Ok(Value::Bit(v));
     let num = |v: f64| Ok(Value::F64(v));
+    let long = TagKind::string(200, StringEncoding::ShiftJis);
     let three_bits: &[(&str, &TagKind)] = &[("D100.0", &bit), ("D100.1", &bit), ("D100.2", &bit)];
     for (tags, expected) in [
         (three_bits, Some(vec![on(true), on(false), on(true)])),
@@ -2380,8 +2381,17 @@ async fn tags_are_read_together_in_one_request_or_not_at_all() {
             &[("M100", &bit), ("M103", &bit)],
             Some(vec![on(false), on(true)]),
         ),
-        (&[("D100", &word), ("D107", &word)], None),
-        (&[("D100", &word), ("M100", &bit)], None),
+        // Too far apart for one 0401, and a bit device with a word device.
+        (
+            &[("D107", &word), ("D100", &word)],
+            Some(vec![num(7.0), num(5.0)]),
+        ),
+        (
+            &[("M103", &bit), ("D100", &word), ("M100", &bit)],
+            Some(vec![on(true), num(5.0), on(false)]),
+        ),
+        // 100 double word points, over the 96 of one 0403.
+        (&[("D100", &word), ("D1000", &long)], None),
     ] {
         let specs: Vec<TagSpec> = tags.iter().map(|(a, k)| spec(a, (*k).clone())).collect();
         let before = steps.0.load(Ordering::SeqCst);
@@ -2412,6 +2422,14 @@ async fn tags_are_read_together_in_one_request_or_not_at_all() {
     let read = session.read_batch_together(&specs).await.unwrap();
     assert!(
         matches!(&read, Some(TogetherRead::Read(r)) if r.len() == 3
+            && r.iter().all(|r| matches!(r, Err(ItemError::Device(e)) if e.code == 0xC051))),
+        "{read:?}"
+    );
+    // So does the one 0403.
+    let specs = [spec("D100", word), spec("M100", bit)];
+    let read = session.read_batch_together(&specs).await.unwrap();
+    assert!(
+        matches!(&read, Some(TogetherRead::Read(r)) if r.len() == 2
             && r.iter().all(|r| matches!(r, Err(ItemError::Device(e)) if e.code == 0xC051))),
         "{read:?}"
     );

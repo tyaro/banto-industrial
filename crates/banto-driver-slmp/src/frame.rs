@@ -10,7 +10,9 @@
 //! `create_subheader` / `Device::serialize` / the bulk command builders /
 //! `validate_response`) puts on and accepts from the wire, which the tests in
 //! `slmp_parity.rs` check byte for byte against the crate itself, for every
-//! combination.
+//! combination. Besides those, the label commands `0x041C` / `0x141B`, and
+//! the random read `0x0403` (#1670, [`random_read`]) for
+//! `plan_read_together` only.
 //!
 //! ## Request (`54 00` ...)
 //!
@@ -75,6 +77,8 @@ const ERROR_INFO_LEN: usize = 9;
 
 /// Bulk read.
 pub(crate) const COMMAND_BULK_READ: u16 = 0x0401;
+/// Random read (#1670; SLMP reference manual pp. 48-50).
+pub(crate) const COMMAND_RANDOM_READ: u16 = 0x0403;
 /// Bulk write.
 pub(crate) const COMMAND_BULK_WRITE: u16 = 0x1401;
 /// Label Read Random (#1501 段 ②-b, docs/hub/driver/native-slmp-label-design.md
@@ -275,18 +279,35 @@ fn envelope(route: &Route, body: &[u8]) -> Vec<u8> {
     out
 }
 
+/// One device field: number, then code, in the widths of `series`.
+fn push_device(body: &mut Vec<u8>, series: Series, device: SlmpDevice, number: u32) {
+    let number = number.to_le_bytes();
+    let code = device_code(device);
+    match series {
+        Series::Q => body.extend_from_slice(&[number[0], number[1], number[2], code]),
+        Series::R => {
+            body.extend_from_slice(&number);
+            body.extend_from_slice(&[code, 0x00]);
+        }
+    }
+}
+
+/// A device field at the head of `field`, read back, and what follows it.
+fn take_device(series: Series, field: &[u8]) -> Option<(SlmpDevice, u32, &[u8])> {
+    let (number, code, rest) = match (series, field) {
+        (Series::Q, &[a, b, c, code, ref rest @ ..]) => ([a, b, c, 0], code, rest),
+        (Series::R, &[a, b, c, d, code, 0, ref rest @ ..]) => ([a, b, c, d], code, rest),
+        _ => return None,
+    };
+    Some((device_from_code(code)?, u32::from_le_bytes(number), rest))
+}
+
 /// Header + command + subcommand + device + count, then `data`.
 fn request(route: &Route, series: Series, command: u16, span: &Span, data: &[u8]) -> Vec<u8> {
-    let number = span.start.to_le_bytes();
-    let code = device_code(span.device);
-    let device: &[u8] = match series {
-        Series::Q => &[number[0], number[1], number[2], code],
-        Series::R => &[number[0], number[1], number[2], number[3], code, 0x00],
-    };
-    let mut body = Vec::with_capacity(4 + device.len() + 2 + data.len());
+    let mut body = Vec::with_capacity(4 + 6 + 2 + data.len());
     body.extend_from_slice(&command.to_le_bytes());
     body.extend_from_slice(&subcommand(series, span.is_bits()).to_le_bytes());
-    body.extend_from_slice(device);
+    push_device(&mut body, series, span.device, span.start);
     body.extend_from_slice(&span.count.to_le_bytes());
     body.extend_from_slice(data);
     envelope(route, &body)
@@ -300,6 +321,141 @@ pub(crate) fn bulk_read(
 ) -> Result<Vec<u8>, RequestError> {
     span.check(COMMAND_BULK_READ)?;
     Ok(request(route, series, COMMAND_BULK_READ, span, &[]))
+}
+
+/// One access point of a random read: the first device number of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Point {
+    pub(crate) device: SlmpDevice,
+    pub(crate) number: u32,
+}
+
+/// The points of one random read, in request order. A word point is one word
+/// (16 points of a bit device), a double word point two (32 points).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct RandomPoints {
+    pub(crate) words: Vec<Point>,
+    pub(crate) dwords: Vec<Point>,
+}
+
+/// The most points (word + double word) of one random read: subcommand 0002
+/// on iQ-R, 0000 on Q / L.
+pub(crate) const fn max_random_points(series: Series) -> usize {
+    match series {
+        Series::Q => 192,
+        Series::R => 96,
+    }
+}
+
+impl RandomPoints {
+    /// The response data of this read, in bytes.
+    pub(crate) fn data_len(&self) -> usize {
+        self.words.len() * 2 + self.dwords.len() * 4
+    }
+
+    /// The number of points within the limit, and every point inside the
+    /// device numbers. On Q / L a ZR point counts twice: the High Performance
+    /// model does so, and the model is not known here.
+    pub(crate) fn check(&self, series: Series) -> Result<(), RequestError> {
+        let mut count = 0;
+        let words = self.words.iter().map(|p| (p, 1));
+        for (point, words) in words.chain(self.dwords.iter().map(|p| (p, 2))) {
+            count += match (series, point.device) {
+                (Series::Q, SlmpDevice::ZR) => 2,
+                _ => 1,
+            };
+            let width = match point.device.access() {
+                SlmpAccess::Bit => words * 16,
+                SlmpAccess::Word => words,
+            };
+            if u64::from(point.number) + width - 1 > u64::from(MAX_DEVICE_NUMBER) {
+                return Err(RequestError(format!(
+                    "{}{} からの {width} 点はデバイス番号の上限 0x{MAX_DEVICE_NUMBER:X} を超えます",
+                    point.device, point.number
+                )));
+            }
+        }
+        let max = max_random_points(series);
+        if count == 0 || count > max {
+            return Err(RequestError(format!(
+                "ランダム読出しの {count} 点は 1〜{max} 点の範囲外です"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// A random read (`0x0403`) of `points`: the two counts (one byte each), then
+/// the device field of every word point, then of every double word point.
+pub(crate) fn random_read(
+    route: &Route,
+    series: Series,
+    points: &RandomPoints,
+) -> Result<Vec<u8>, RequestError> {
+    points.check(series)?;
+    let count = |p: &[Point]| u8::try_from(p.len()).expect("checked: at most 192 points");
+    let mut body = Vec::new();
+    body.extend_from_slice(&COMMAND_RANDOM_READ.to_le_bytes());
+    body.extend_from_slice(&subcommand(series, false).to_le_bytes());
+    body.extend_from_slice(&[count(&points.words), count(&points.dwords)]);
+    for p in points.words.iter().chain(&points.dwords) {
+        push_device(&mut body, series, p.device, p.number);
+    }
+    Ok(envelope(route, &body))
+}
+
+/// The points of a random read this module built for `series`, read back;
+/// `None` for anything else.
+pub(crate) fn parse_random_read(bytes: &[u8], series: Series) -> Option<RandomPoints> {
+    let &[c0, c1, s0, s1, words, dwords, ref fields @ ..] = request_body(bytes)? else {
+        return None;
+    };
+    if u16::from_le_bytes([c0, c1]) != COMMAND_RANDOM_READ
+        || u16::from_le_bytes([s0, s1]) != subcommand(series, false)
+    {
+        return None;
+    }
+    let mut rest = fields;
+    let mut take = |count: u8| {
+        (0..count)
+            .map(|_| {
+                let (device, number, after) = take_device(series, rest)?;
+                rest = after;
+                Some(Point { device, number })
+            })
+            .collect::<Option<Vec<Point>>>()
+    };
+    let points = RandomPoints {
+        words: take(words)?,
+        dwords: take(dwords)?,
+    };
+    (rest.is_empty() && points.check(series).is_ok()).then_some(points)
+}
+
+/// The data of a random read's answer, in request order: each word point's
+/// word, and each double word point's two words (the lower number first).
+pub(crate) fn random_data(
+    data: &[u8],
+    points: &RandomPoints,
+) -> Result<(Vec<u16>, Vec<[u16; 2]>), FatalError> {
+    if data.len() != points.data_len() {
+        return Err(framing(format_args!(
+            "ワード {} 点・ダブルワード {} 点のランダム読出しに {} バイトのデータ",
+            points.words.len(),
+            points.dwords.len(),
+            data.len()
+        )));
+    }
+    let (words, dwords) = data.split_at(points.words.len() * 2);
+    let words = words.as_chunks::<2>().0;
+    let dwords = dwords.as_chunks::<4>().0;
+    Ok((
+        words.iter().map(|&w| u16::from_le_bytes(w)).collect(),
+        dwords
+            .iter()
+            .map(|&[a, b, c, d]| [u16::from_le_bytes([a, b]), u16::from_le_bytes([c, d])])
+            .collect(),
+    ))
 }
 
 /// A word-unit bulk write (`0x1401`): `words` to the word device `span`
@@ -571,7 +727,8 @@ pub(crate) struct ParsedRequest {
     pub(crate) span: Span,
 }
 
-pub(crate) fn parse_request(bytes: &[u8]) -> Option<ParsedRequest> {
+/// The command onward of a request whose subheader and data length are right.
+fn request_body(bytes: &[u8]) -> Option<&[u8]> {
     if bytes.get(..2)? != REQUEST_SUBHEADER {
         return None;
     }
@@ -582,11 +739,16 @@ pub(crate) fn parse_request(bytes: &[u8]) -> Option<ParsedRequest> {
     if bytes.len() != FIXED_LEN + declared {
         return None;
     }
-    let command = u16::from_le_bytes([*bytes.get(15)?, *bytes.get(16)?]);
+    bytes.get(HEADER_LEN..)
+}
+
+pub(crate) fn parse_request(bytes: &[u8]) -> Option<ParsedRequest> {
+    let body = request_body(bytes)?;
+    let command = u16::from_le_bytes([*body.first()?, *body.get(1)?]);
     if command != COMMAND_BULK_READ && command != COMMAND_BULK_WRITE {
         return None;
     }
-    let sub = u16::from_le_bytes([*bytes.get(17)?, *bytes.get(18)?]);
+    let sub = u16::from_le_bytes([*body.get(2)?, *body.get(3)?]);
     let (series, bits) = match sub {
         0x0000 => (Series::Q, false),
         0x0001 => (Series::Q, true),
@@ -594,31 +756,8 @@ pub(crate) fn parse_request(bytes: &[u8]) -> Option<ParsedRequest> {
         0x0003 => (Series::R, true),
         _ => return None,
     };
-    let field = bytes.get(19..)?;
-    let (number, code, count_at) = match series {
-        Series::Q => (
-            u32::from_le_bytes([*field.first()?, *field.get(1)?, *field.get(2)?, 0]),
-            *field.get(3)?,
-            4,
-        ),
-        Series::R => {
-            if *field.get(5)? != 0 {
-                return None;
-            }
-            (
-                u32::from_le_bytes([
-                    *field.first()?,
-                    *field.get(1)?,
-                    *field.get(2)?,
-                    *field.get(3)?,
-                ]),
-                *field.get(4)?,
-                6,
-            )
-        }
-    };
-    let device = device_from_code(code)?;
-    let count = u16::from_le_bytes([*field.get(count_at)?, *field.get(count_at + 1)?]);
+    let (device, number, rest) = take_device(series, body.get(4..)?)?;
+    let count = u16::from_le_bytes([*rest.first()?, *rest.get(1)?]);
     let span = Span {
         device,
         start: number,
@@ -627,7 +766,7 @@ pub(crate) fn parse_request(bytes: &[u8]) -> Option<ParsedRequest> {
     if span.is_bits() != bits || span.check(command).is_err() {
         return None;
     }
-    if command == COMMAND_BULK_READ && field.len() != count_at + 2 {
+    if command == COMMAND_BULK_READ && rest.len() != 2 {
         return None;
     }
     Some(ParsedRequest {
@@ -857,6 +996,123 @@ mod tests {
         out.extend_from_slice(&end_code.to_le_bytes());
         out.extend_from_slice(data);
         out
+    }
+
+    fn points(words: &[(SlmpDevice, u32)], dwords: &[(SlmpDevice, u32)]) -> RandomPoints {
+        let list = |p: &[(SlmpDevice, u32)]| {
+            p.iter()
+                .map(|&(device, number)| Point { device, number })
+                .collect()
+        };
+        RandomPoints {
+            words: list(words),
+            dwords: list(dwords),
+        }
+    }
+
+    /// #1670: the example of the SLMP reference manual (p. 50, subcommand
+    /// 0000), request and answer, then the same points in the iQ-R form.
+    #[test]
+    fn a_random_read_is_the_manuals_example() {
+        use SlmpDevice::*;
+        let r = Route::default();
+        let p = points(
+            &[(D, 0), (TN, 0), (M, 100), (X, 0x20)],
+            &[(D, 1500), (Y, 0x160), (M, 1111)],
+        );
+        let q = random_read(&r, Series::Q, &p).unwrap();
+        assert_eq!(
+            q,
+            [
+                0x54, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0x03, 0x00, // header
+                0x24, 0x00, 0x10, 0x00, // length 36, timer
+                0x03, 0x04, 0x00, 0x00, // 0403 / 0000
+                0x04, 0x03, // 4 words, 3 double words
+                0x00, 0x00, 0x00, 0xA8, // D0
+                0x00, 0x00, 0x00, 0xC2, // T0
+                0x64, 0x00, 0x00, 0x90, // M100
+                0x20, 0x00, 0x00, 0x9C, // X20
+                0xDC, 0x05, 0x00, 0xA8, // D1500
+                0x60, 0x01, 0x00, 0x9D, // Y160
+                0x57, 0x04, 0x00, 0x90, // M1111
+            ]
+        );
+        let iqr = random_read(&r, Series::R, &p).unwrap();
+        assert_eq!(&iqr[11..13], &[0x32, 0x00]); // 2 + 6 + 7 * 6
+        assert_eq!(&iqr[15..21], &[0x03, 0x04, 0x02, 0x00, 0x04, 0x03]);
+        assert_eq!(&iqr[21..27], &[0x00, 0x00, 0x00, 0x00, 0xA8, 0x00]);
+        assert_eq!(&iqr[57..], &[0x57, 0x04, 0x00, 0x00, 0x90, 0x00]);
+
+        for (series, other, sent) in [(Series::Q, Series::R, &q), (Series::R, Series::Q, &iqr)] {
+            assert_eq!(parse_random_read(sent, series), Some(p.clone()));
+            assert_eq!(parse_random_read(sent, other), None);
+            assert_eq!(parse_random_read(&sent[..sent.len() - 1], series), None);
+            assert!(parse_request(sent).is_none() && parse_label_request(sent).is_none());
+            // One word point more than there are fields, and one fewer.
+            for count in [5, 3] {
+                let mut bad = sent.clone();
+                bad[19] = count;
+                assert_eq!(parse_random_read(&bad, series), None);
+            }
+        }
+        let bulk = bulk_read(&r, Series::Q, &span(D, 0, 1)).unwrap();
+        assert_eq!(parse_random_read(&bulk, Series::Q), None);
+
+        let data = [
+            0x95, 0x19, 0x02, 0x12, 0x30, 0x20, 0x49, 0x48, // words
+            0x4E, 0x4F, 0x54, 0x4C, 0xAF, 0xB9, 0xDE, 0xC3, 0xB7, 0xBC, 0xDD, 0xBA,
+        ];
+        assert_eq!(p.data_len(), data.len());
+        assert_eq!(
+            random_data(&data, &p).unwrap(),
+            (
+                vec![0x1995, 0x1202, 0x2030, 0x4849],
+                vec![[0x4F4E, 0x4C54], [0xB9AF, 0xC3DE], [0xBCB7, 0xBADD]]
+            )
+        );
+        for wrong in [&data[..18], &data[..19], &[&data[..], &[0]].concat(), &[]] {
+            assert!(matches!(
+                random_data(wrong, &p),
+                Err(FatalError::Framing(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn a_random_read_out_of_range_is_not_built() {
+        use SlmpDevice::*;
+        let max = MAX_DEVICE_NUMBER;
+        let many = |device, words: u32, dwords: u32| RandomPoints {
+            words: (0..words).map(|number| Point { device, number }).collect(),
+            dwords: (0..dwords).map(|number| Point { device, number }).collect(),
+        };
+        // (points, built for Q, built for R)
+        for (p, q, r) in [
+            (many(D, 0, 0), false, false),
+            (many(D, 50, 46), true, true),
+            (many(D, 50, 47), true, false),
+            (many(D, 192, 0), true, false),
+            (many(D, 0, 192), true, false),
+            (many(D, 100, 93), false, false),
+            // ZR counts twice on Q / L only.
+            (many(ZR, 50, 46), true, true),
+            (many(ZR, 50, 47), false, false),
+            (points(&[(D, max)], &[(D, max - 1)]), true, true),
+            (points(&[(D, max + 1)], &[]), false, false),
+            (points(&[], &[(D, max)]), false, false),
+            (points(&[(M, max - 15)], &[(M, max - 31)]), true, true),
+            (points(&[(M, max - 14)], &[]), false, false),
+            (points(&[], &[(M, max - 30)]), false, false),
+            (points(&[(D, u32::MAX)], &[]), false, false),
+        ] {
+            for (series, built) in [(Series::Q, q), (Series::R, r)] {
+                let sent = random_read(&Route::default(), series, &p);
+                assert_eq!(sent.is_ok(), built, "{series:?} {p:?}");
+                if let Ok(sent) = sent {
+                    assert_eq!(parse_random_read(&sent, series).as_ref(), Some(&p));
+                }
+            }
+        }
     }
 
     /// The layout of the module doc, written out once by hand.
