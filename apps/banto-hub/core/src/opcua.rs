@@ -1489,6 +1489,7 @@ mod tests {
             scaling,
             raw_device_value: scaling.is_none(),
             heartbeat: false,
+            protocol: "slmp".to_string(),
         }
     }
 

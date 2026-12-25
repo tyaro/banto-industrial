@@ -216,8 +216,8 @@ use std::time::Duration;
 
 use banto_driver_api::{
     CivilTime, ConnectContext, DataType, DiagnosticReport, DriverKind, DriverRegistry, FatalError,
-    ItemError, Reading, Session, SessionDriver, Settings, TagKind, TagSpec, TogetherRead, Value,
-    WordOrder, WriteItem,
+    ItemError, Reading, Session, SessionDriver, Settings, TagKind, TagSpec, TogetherRead,
+    TogetherWrite, Value, WordOrder, WriteItem,
 };
 pub use banto_driver_engine::sim::SimDevice;
 use banto_tags::PlcConnection;
@@ -231,11 +231,13 @@ mod fake;
 mod frame_tests;
 mod sequence;
 mod session;
+mod together;
 mod word_block;
 mod write_target;
 
-pub use sequence::{NotSentReason, SendGate, SendRefusal, SequenceGuard, SequenceItem};
+pub use sequence::{NotSentReason, SendBlock, SendGate, SendRefusal, SequenceGuard, SequenceItem};
 pub use session::{Connector, NoSecretOpener, SecretOpener};
+pub use together::{TogetherDoubt, TogetherNotSent, TogetherOutcome};
 pub use word_block::{WordFailure, WordLimits, WordProgress, WordStep};
 pub use write_target::{
     canonical_json, canonical_json_without, WriteTargetFingerprint, CONNECTION_EXCLUDED_FIELDS,
@@ -755,11 +757,13 @@ impl WriteExpectation {
 /// One thing a broker task can be asked to do, paired with where to send the
 /// result. Read, Diagnose and ReadClock are read-only; this is the read/write safety boundary a
 /// caller relies on: a caller that only ever gets a [`ReadOnlyHandle`] can
-/// never construct a `Write`, `WriteSequence` or `SetClock` job.
+/// never construct a `Write`, `WriteSequence`, `WriteTogether` or `SetClock` job.
 enum Job {
     WordBlock(Box<word_block::Request>),
     /// #1669: ordered writes, one driver call each (module `sequence`).
     WriteSequence(Box<sequence::Request>),
+    /// #1668: one write request for all items, or none (module `together`).
+    WriteTogether(Box<together::Request>),
     RefreshDiagnostic {
         respond_to: oneshot::Sender<Result<(), BrokerError>>,
     },
@@ -1443,6 +1447,7 @@ pub fn spawn_test_handle_with_status(
                 Job::WordBlock(request) => request.refuse(),
                 // No session fingerprint here: a confirmed target never matches.
                 Job::WriteSequence(request) => request.refuse(connection_id),
+                Job::WriteTogether(request) => request.refuse(connection_id),
                 Job::RefreshDiagnostic { respond_to } => {
                     let _ = respond_to.send(Ok(()));
                 }
@@ -2287,6 +2292,9 @@ async fn run_broker_task(
                     Job::WriteSequence(request) => request.run(
                         connection_id, &mut state, write_target.as_ref(), timeouts.response
                     ).await,
+                    Job::WriteTogether(request) => request.run(
+                        connection_id, &mut state, write_target.as_ref(), timeouts.response
+                    ).await,
                     Job::RefreshDiagnostic { respond_to } => {
                         if respond_to.is_closed() {
                             continue;
@@ -2582,6 +2590,7 @@ mod tests {
 
     mod word_blocks;
     mod write_sequence;
+    mod write_together;
 
     const ID: &str = "fake";
 

@@ -1,6 +1,6 @@
 # 離れた番地を 1 回の要求で書く（`write_together_v1`、#1668）
 
-状態: **ドライバの層（1402 と、書く直前の照合の口）を実装済み（2026-12-26、未リリース）。Hub の口と `banto-tagclient` の口は未着手。§7 は未決、実機は未確認。**
+状態: **ドライバの層と Hub の口（`write_together_v1`）を実装済み（2026-12-26、未リリース）。`banto-tagclient` の口は未着手。§7（iQ-F）は未決、実機は未確認。**
 
 [#1668](https://github.com/tyaro/banto-industrial/issues/1668)。離れた番地の値（例: REAL の操作量と、状態のワードの中の 1 ビット）を、PLC への 1 回の書込み要求で渡すための口。
 
@@ -16,7 +16,7 @@
 
 - **全件を PLC への 1 回の書込み要求で送れるときだけ書く。** できなければ何も送らずに断る。分けて書かない。「1 回」は書込みの要求のことで、ビットの前後の読取りは別に送る。
 - 新しい口 `POST /api/v1/values/write-together`。`/batch` に欄を足さないのは、古い Hub が知らない欄を黙って無視し、分けて書いてしまうため。
-- `capabilities` に `write_together_v1` を足す。接続ごとの対応は、`GET /api/v1/tags` のタグごとの真偽値で分かるようにする。真でも、組が上限を超えれば断る。
+- `capabilities` に `write_together_v1` を足す。接続ごとの対応は、`GET /api/v1/tags` のタグごとの真偽値 `write_together` で分かる。真でも、組が上限を超えれば断る。
 - `/batch`・`/sequence`・単票・MCP・gRPC の動きは変えない。MCP・gRPC には足さない。
 
 ## 2. 要求と応答
@@ -48,6 +48,27 @@
 **PLC が異常を返したときも `uncertain` にする。** 一部の点も書かれていないという保証がマニュアルに無いため。`error` を `plc_error` とし、`detail` に終了コードを入れて、応答が無い場合と区別できるようにする。監査も同じで、書込みの要求を送った後に成功と言えなければ全件 `uncertain`、送っていなければ全件 `failed` とし、`detail` に送っていないことと理由を書く。
 
 `error`・`detail` を最上位に、`tag`・`audit_id` を要求の順に `writes` で返す。原因の件が決まるときは、その件にも `error` を付ける。結果不明の後の扱いは順番書きの §5 と同じ。
+
+`error` のコード:
+
+| 場所             | コード                                                 | 意味                                                                           |
+| ---------------- | ------------------------------------------------------ | ------------------------------------------------------------------------------ |
+| 422              | `invalid_write_together`                               | `writes` が 1〜64 件でない                                                     |
+| 422              | `duplicate_tag_in_batch`                               | 同じタグの重複                                                                 |
+| `rejected`・全体 | `write_together_unsupported`                           | 接続のドライバが対応していない（接続の種類で分かるときは、監査の行を作らない） |
+| `rejected`・全体 | `not_one_request`                                      | 1 回の書込み要求にまとまらない                                                 |
+| `rejected`・全体 | `not_plc_backed`・`connection_mismatch`                | PLC のタグでない・別の接続                                                     |
+| `rejected`・全体 | `write_target_changed`                                 | 受けた後に、設定か運転の世代が変わった                                         |
+| `rejected`・全体 | `writes_disabled`・`shutting_down`                     | 書込みの受付停止・Hub の終了                                                   |
+| `rejected`・全体 | `collection_not_running`・`audit_write_failed`         | 収集が動いていない・監査の行を作れない                                         |
+| `rejected`・全体 | `write_failed`                                         | 接続が無い、書く前の読取りの応答が無いなど                                     |
+| `rejected`・件   | `not_writable`・`value_out_of_range`・`write_failed`等 | その件の理由。ドライバが断った組は、断る原因でない件にも `write_failed` が付く |
+| `rejected`・件   | `batch_aborted`                                        | 事前の検査で、ほかの件が通らなかった                                           |
+| `uncertain`      | `plc_error`                                            | PLC が書込みか書いた後の読み直しに異常を返した。`detail` に終了コード          |
+| `uncertain`      | `verification_failed`                                  | 書いた後の読み直しが合わない                                                   |
+| `uncertain`      | `write_uncertain`                                      | 書込みか読み直しの応答が無い・切れた                                           |
+
+`write_together` は、接続の種類のドライバが対応している PLC のタグだけで真になる（模擬の接続でも接続の種類で決まる）。書込みの可否や権限は表さない。
 
 ## 3. ドライバの動き（SLMP）
 
@@ -87,8 +108,9 @@ R と ZR は、同じファイルレジスタを指すかどうかが PLC の設
 
 ## 5. 段の分け方
 
-1. ドライバ・模擬 PLC・broker・Hub の口。
-2. `banto-tagclient` の口。
+1. ドライバと模擬 PLC（#1679）。
+2. broker・模擬の接続・Hub の口。
+3. `banto-tagclient` の口（未着手）。
 
 試験で確かめること: マニュアル 54・55 ページの交信例との一致、上限の境目、書込みの要求がちょうど 1 つ、断る組は 0、同じワード・同じ 16 点のほかのビットが残ること、M だけの組が読取りなしのビット単位になること、読取りの失敗で書かないこと、PLC の異常（模擬で一部だけ反映させた場合も）・応答なし・読み直しの不一致が `uncertain`、読取りの応答を止めた間に設定の適用・受付停止と再開・Hub の終了があれば書込みの要求が 0 であること、同じビットの二重指定を断ること、普段の書込みの電文が変わらないこと。
 
@@ -102,5 +124,4 @@ R と ZR は、同じファイルレジスタを指すかどうかが PLC の設
 
 ## 7. 未決
 
-- 接続ごとの対応を示す欄の名前。
 - iQ-F での対応と上限。

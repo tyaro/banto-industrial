@@ -959,6 +959,7 @@ mod tests {
             scaling: None,
             raw_device_value: false,
             heartbeat: false,
+            protocol: "slmp".to_string(),
         }
     }
 
@@ -986,6 +987,7 @@ mod tests {
             scaling: None,
             raw_device_value: false,
             heartbeat: false,
+            protocol: "slmp".to_string(),
         }
     }
 

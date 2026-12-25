@@ -205,18 +205,24 @@ pub(crate) struct TogetherDevice {
 pub(crate) fn drivers_with_together(
     device: std::sync::Arc<TogetherDevice>,
 ) -> crate::broker_glue::HubDrivers {
-    drivers_with(None, Some(device))
+    drivers_with(None, Some(device), None)
 }
 
 pub(crate) fn drivers_with_word_delay(
     delay: Option<std::sync::Arc<WordDelay>>,
 ) -> crate::broker_glue::HubDrivers {
-    drivers_with(delay, None)
+    drivers_with(delay, None, None)
+}
+
+/// #1668: `protocol` のドライバだけが、1 回の要求で書く口に対応する。
+pub(crate) fn drivers_with_write_together(protocol: &str) -> crate::broker_glue::HubDrivers {
+    drivers_with(None, None, Some(protocol))
 }
 
 fn drivers_with(
     delay: Option<std::sync::Arc<WordDelay>>,
     together: Option<std::sync::Arc<TogetherDevice>>,
+    write_together: Option<&str>,
 ) -> crate::broker_glue::HubDrivers {
     let mut registry = banto_driver_api::DriverRegistry::new();
     for protocol in ["modbus-tcp", "slmp"] {
@@ -225,6 +231,9 @@ fn drivers_with(
             driver.delay = delay.clone();
         } else {
             driver.together = together.clone();
+        }
+        if write_together == Some(protocol) {
+            driver = driver.with_write_together();
         }
         registry
             .register(banto_driver_api::DriverEntry::session(std::sync::Arc::new(
@@ -298,6 +307,12 @@ impl FakePlcDriver {
             ),
             grammar: grammar.to_string(),
         }
+    }
+
+    /// #1668: 1 回の要求で書く口に対応すると宣言する。
+    pub(crate) fn with_write_together(mut self) -> Self {
+        self.descriptor.capabilities = self.descriptor.capabilities.with_write_together();
+        self
     }
 }
 

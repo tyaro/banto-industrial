@@ -38,3 +38,4 @@ mod word_block_admin;
 mod word_range;
 mod write_audit_retention;
 mod write_sequence;
+mod write_together;

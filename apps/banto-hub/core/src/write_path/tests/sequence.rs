@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use banto_driver_api::{
     BoxFuture, ConnectContext, DeviceError, DriverBase, DriverEntry, DriverRegistry, FatalError,
-    ItemError, Session, SessionDriver, Settings, TagSpec, Value, WriteItem,
+    ItemError, Session, SessionDriver, Settings, TagSpec, TogetherWrite, Value, WriteItem,
 };
 use banto_tags::{
     CollectionGroupInput, CollectionGroupService, PlcConnectionInput, TagInput, TagService,
@@ -29,15 +29,19 @@ use crate::write_audit::WriteAuditService;
 use crate::write_control::WriteControl;
 
 #[derive(Default)]
-struct Device {
+pub(super) struct Device {
     /// `R:番地` / `W:番地` を呼ばれた順に(1 回の呼び出しの分は `,` でつなぐ)。
-    calls: Vec<String>,
-    values: HashMap<String, Value>,
-    errors: HashMap<String, ItemError>,
+    pub(super) calls: Vec<String>,
+    pub(super) values: HashMap<String, Value>,
+    pub(super) errors: HashMap<String, ItemError>,
     /// 次の読取りを、届いたと知らせてから止める。
-    hold_read: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
+    pub(super) hold_read: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     /// その番地を読むか書いた時に 1 回だけ呼ぶ(応答を返す前)。
-    on_call: HashMap<String, Box<dyn FnOnce() + Send>>,
+    pub(super) on_call: HashMap<String, Box<dyn FnOnce() + Send>>,
+    /// 1 回の要求で書く口(#1668)の答えを、何も読み書きせずに決める。
+    pub(super) together: Option<Option<TogetherWrite>>,
+    /// 1 回の要求で書く口が、書込みを送ってよいと言われた後に応答を失う。
+    pub(super) lose_write: bool,
 }
 
 impl Device {
@@ -159,13 +163,39 @@ impl Session for RecordingSession {
         Box::pin(async move { Ok(results) })
     }
 
+    /// 書く番地を読み、送ってよいかを聞き、書く(SLMP のビットを含む組と同じ順)。
+    fn write_batch_together<'a>(
+        &'a mut self,
+        items: &'a [WriteItem],
+        may_write: &'a mut (dyn FnMut() -> bool + Send),
+    ) -> BoxFuture<'a, Result<Option<TogetherWrite>, FatalError>> {
+        Box::pin(async move {
+            if let Some(answer) = self.device.lock().unwrap().together.clone() {
+                return Ok(answer);
+            }
+            let specs: Vec<TagSpec> = items.iter().map(|i| i.spec.clone()).collect();
+            self.read_batch(&specs).await?;
+            if !may_write() {
+                return Ok(Some(TogetherWrite::Held));
+            }
+            let results = self.write_batch(items).await?;
+            if self.device.lock().unwrap().lose_write {
+                return Err(FatalError::Timeout);
+            }
+            Ok(Some(match results.into_iter().find_map(Result::err) {
+                Some(error) => TogetherWrite::Uncertain(error),
+                None => TogetherWrite::Written,
+            }))
+        })
+    }
+
     fn disconnect(&mut self) -> BoxFuture<'_, ()> {
         Box::pin(async {})
     }
 }
 
 /// 監査の行: 外部名・結果・`detail`・`correlation_id`・`operator_claim`。
-type Row = (
+pub(super) type Row = (
     String,
     String,
     Option<String>,
@@ -173,31 +203,31 @@ type Row = (
     Option<String>,
 );
 
-struct Env {
-    pool: sqlx::SqlitePool,
-    manager: Arc<CollectorManager>,
-    device: Arc<Mutex<Device>>,
-    write_audit: WriteAuditService,
-    write_control: Arc<WriteControl>,
+pub(super) struct Env {
+    pub(super) pool: sqlx::SqlitePool,
+    pub(super) manager: Arc<CollectorManager>,
+    pub(super) device: Arc<Mutex<Device>>,
+    pub(super) write_audit: WriteAuditService,
+    pub(super) write_control: Arc<WriteControl>,
     /// `Some` なら収集中かの関門も通す(製品の構成と同じ)。
-    controller: Option<CollectionController>,
-    key: ApiKeyContext,
-    conn_id: i64,
+    pub(super) controller: Option<CollectionController>,
+    pub(super) key: ApiKeyContext,
+    pub(super) conn_id: i64,
     /// `line.guard` のグループ(条件のタグ `line.guard.state` だけ)。
-    guard_group_id: i64,
+    pub(super) guard_group_id: i64,
     _dir: tempfile::TempDir,
 }
 
-const HIGH: &str = "line.g.high";
-const LOW: &str = "line.g.low";
-const GO: &str = "line.g.go";
-const STATE: &str = "line.guard.state";
+pub(super) const HIGH: &str = "line.g.high";
+pub(super) const LOW: &str = "line.g.low";
+pub(super) const GO: &str = "line.g.go";
+pub(super) const STATE: &str = "line.guard.state";
 
-fn num(tag: &str, value: f64) -> (String, Option<RequestedValue>) {
+pub(super) fn num(tag: &str, value: f64) -> (String, Option<RequestedValue>) {
     (tag.to_string(), Some(RequestedValue::Num(value)))
 }
 
-fn bit(tag: &str, value: bool) -> (String, Option<RequestedValue>) {
+pub(super) fn bit(tag: &str, value: bool) -> (String, Option<RequestedValue>) {
     (tag.to_string(), Some(RequestedValue::Bool(value)))
 }
 
@@ -207,7 +237,7 @@ fn handshake() -> Vec<(String, Option<RequestedValue>)> {
 }
 
 /// 番地の綴り(偽のドライバの解析の結果と同じ)。
-fn canonical(address: &str) -> String {
+pub(super) fn canonical(address: &str) -> String {
     banto_plc::Address::parse(address).unwrap().to_string()
 }
 
@@ -243,11 +273,11 @@ impl Env {
         self.try_run(writes, only_if).await.expect("valid request")
     }
 
-    fn calls(&self) -> Vec<String> {
+    pub(super) fn calls(&self) -> Vec<String> {
         self.device.lock().unwrap().calls.clone()
     }
 
-    fn set(&self, address: &str, value: Value) {
+    pub(super) fn set(&self, address: &str, value: Value) {
         self.device
             .lock()
             .unwrap()
@@ -255,7 +285,7 @@ impl Env {
             .insert(canonical(address), value);
     }
 
-    fn refuse(&self, address: &str, error: ItemError) {
+    pub(super) fn refuse(&self, address: &str, error: ItemError) {
         self.device
             .lock()
             .unwrap()
@@ -263,7 +293,7 @@ impl Env {
             .insert(canonical(address), error);
     }
 
-    async fn rows(&self) -> Vec<Row> {
+    pub(super) async fn rows(&self) -> Vec<Row> {
         self.write_audit.write_pending().await.unwrap();
         sqlx::query_as(
             "SELECT external_name_snapshot, result, detail, correlation_id, operator_claim \
@@ -274,14 +304,14 @@ impl Env {
         .unwrap()
     }
 
-    async fn sql(&self, statement: &str) {
+    pub(super) async fn sql(&self, statement: &str) {
         sqlx::query(sqlx::AssertSqlSafe(statement.to_string()))
             .execute(&self.pool)
             .await
             .unwrap();
     }
 
-    async fn commit(&self) {
+    pub(super) async fn commit(&self) {
         self.manager
             .commit_catalog(
                 &banto_collect::RegistrySnapshot::load(&self.pool)
@@ -312,12 +342,16 @@ fn states(report: &SequenceReport) -> Vec<SequenceState> {
     report.writes.iter().map(|w| w.state).collect()
 }
 
-async fn env() -> Env {
+pub(super) async fn env() -> Env {
+    env_with(FakePlcDriver::new("modbus-tcp")).await
+}
+
+pub(super) async fn env_with(inner: FakePlcDriver) -> Env {
     let device = Arc::new(Mutex::new(Device::default()));
     let mut registry = DriverRegistry::new();
     registry
         .register(DriverEntry::session(Arc::new(RecordingDriver {
-            inner: FakePlcDriver::new("modbus-tcp"),
+            inner,
             device: Arc::clone(&device),
         })))
         .unwrap();
@@ -811,7 +845,7 @@ async fn the_condition_value_is_withheld_once_the_tag_is_hidden() {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Interruption {
+pub(super) enum Interruption {
     Stop,
     /// 停止してすぐ再開する。受付は有効に戻るが、前の控えは戻らない。
     StopAndResume,

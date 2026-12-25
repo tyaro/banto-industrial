@@ -573,6 +573,10 @@ pub struct TagEntry {
     /// 持つ（`push` の値は実機でもシミュレーションでもない）。
     #[serde(skip)]
     pub push: bool,
+    /// 持ち主の接続のプロトコル。**wire には出さない**。`GET /api/v1/tags` の
+    /// `write_together`(#1668)を、接続のドライバの対応から決めるためだけに持つ。
+    #[serde(skip)]
+    pub protocol: String,
     /// タグの説明（`tags.comment`）。**wire には出さない**。OPC UA の Description 属性に
     /// 写すためだけに持つ（#1324 段 2、banto-opcua ADR-0008）。
     #[serde(skip)]
@@ -830,6 +834,7 @@ fn catalog_entries(snapshot: &RegistrySnapshot) -> Vec<TagEntry> {
             retain: tag.retain,
             simulation: conn.simulation,
             push: conn.protocol == banto_tags::PUSH_PROTOCOL,
+            protocol: conn.protocol.clone(),
             comment: tag.comment.clone(),
             scaling: on_plc_connection.then(|| tag.scaling()).flatten(),
             raw_device_value: on_plc_connection && tag.scaling().is_none(),

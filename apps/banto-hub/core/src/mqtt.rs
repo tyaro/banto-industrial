@@ -723,6 +723,7 @@ mod tests {
             scaling: None,
             raw_device_value: false,
             heartbeat: false,
+            protocol: "slmp".to_string(),
         };
         assert_eq!(topic_for("banto", &entry), "banto/line1/fast/temp01");
     }

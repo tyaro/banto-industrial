@@ -2,7 +2,7 @@
 use super::*;
 use std::sync::atomic::AtomicBool;
 
-async fn setup() -> (SessionDirectory, BrokerHandle, FakePlc) {
+pub(super) async fn setup() -> (SessionDirectory, BrokerHandle, FakePlc) {
     let plc = FakePlc::new();
     let directory = SessionDirectory::new(
         fake::registry_of(FakeDriver::new(ID, plc.clone())),
@@ -15,18 +15,18 @@ async fn setup() -> (SessionDirectory, BrokerHandle, FakePlc) {
     (directory, handle, plc)
 }
 
-fn expecting(generation: Option<WriteGeneration>) -> WriteExpectation {
+pub(super) fn expecting(generation: Option<WriteGeneration>) -> WriteExpectation {
     WriteExpectation {
         target: WriteTargetFingerprint::of_connection(&conn(7, 5000), false),
         generation,
     }
 }
 
-fn open() -> SendGate {
+pub(super) fn open() -> SendGate {
     Arc::new(|| Ok(()))
 }
 
-fn refusal() -> SendRefusal {
+pub(super) fn refusal() -> SendRefusal {
     SendRefusal {
         code: "closed",
         detail: "fake".into(),
@@ -34,7 +34,7 @@ fn refusal() -> SendRefusal {
 }
 
 /// A gate that refuses once the flag is set.
-fn closable() -> (SendGate, Arc<AtomicBool>) {
+pub(super) fn closable() -> (SendGate, Arc<AtomicBool>) {
     let closed = Arc::new(AtomicBool::new(false));
     let seen = closed.clone();
     let gate = move || match seen.load(Ordering::SeqCst) {
@@ -44,7 +44,7 @@ fn closable() -> (SendGate, Arc<AtomicBool>) {
     (Arc::new(gate), closed)
 }
 
-fn trigger(canonical: &str) -> WriteItem {
+pub(super) fn trigger(canonical: &str) -> WriteItem {
     WriteItem::new(rspec(canonical, DataType::Bit), Value::Bit(true))
 }
 
@@ -59,7 +59,7 @@ fn not_sent(reason: NotSentReason) -> SequenceItem {
     SequenceItem::NotSent(reason)
 }
 
-fn device_error() -> ItemError {
+pub(super) fn device_error() -> ItemError {
     ItemError::Rejected("fake".into())
 }
 
@@ -403,32 +403,45 @@ async fn another_target_or_a_broken_or_missing_session_sends_nothing() {
     dir.stop_and_join(7).await;
 }
 
+/// A connected broker task the test can abort.
+pub(super) async fn abortable() -> (BrokerHandle, FakePlc, JoinHandle<()>) {
+    let plc = FakePlc::new();
+    let (shutdown_tx, shutdown) = watch::channel(false);
+    let (stop_tx, stop) = watch::channel(false);
+    let (status_tx, _status) = watch::channel(BrokerConnectionStatus::Stopped);
+    let (tx, rx) = mpsc::channel(4);
+    let (template, fake_task) = spawn_test_handle_answering_ok(7);
+    fake_task.abort();
+    let handle = BrokerHandle { tx, ..template };
+    let connector = plc.connector();
+    let task = tokio::spawn(async move {
+        // Dropping these would stop the task.
+        let _keep = (shutdown_tx, stop_tx);
+        run_broker_task(
+            7,
+            connector,
+            quick_backoff(),
+            SessionTimeouts::default(),
+            Duration::from_secs(5),
+            rx,
+            shutdown,
+            stop,
+            status_tx,
+            Some(expecting(None).target),
+        )
+        .await;
+    });
+    let _ = read_once_connected(&handle, vec![rspec("D0", DataType::U16)]).await;
+    plc.clear_calls();
+    (handle, plc, task)
+}
+
 /// A task that ends inside a write reports the confirmed prefix, the item in
 /// flight, and the rest; a handle without a task sends nothing.
 #[tokio::test]
 async fn an_ended_task_keeps_what_is_known() {
-    let plc = FakePlc::new();
     let gone = || BrokerError::TaskGone { connection_id: 7 };
-    let (_shutdown_tx, shutdown) = watch::channel(false);
-    let (_stop_tx, stop) = watch::channel(false);
-    let (status_tx, _status) = watch::channel(BrokerConnectionStatus::Stopped);
-    let (tx, rx) = mpsc::channel(4);
-    let (template, fake_task) = spawn_test_handle_answering_ok(7);
-    let handle = BrokerHandle { tx, ..template };
-    let task = tokio::spawn(run_broker_task(
-        7,
-        plc.connector(),
-        quick_backoff(),
-        SessionTimeouts::default(),
-        Duration::from_secs(5),
-        rx,
-        shutdown,
-        stop,
-        status_tx,
-        Some(expecting(None).target),
-    ));
-    let _ = read_once_connected(&handle, vec![rspec("D0", DataType::U16)]).await;
-    plc.clear_calls();
+    let (handle, plc, task) = abortable().await;
     let hang = plc.clone();
     plc.after_call("D1", move || hang.set_behaviour(Behaviour::Hang));
     let items = || vec![witem("D1", 1.0), witem("D2", 2.0), trigger("D3")];
@@ -455,5 +468,4 @@ async fn an_ended_task_keeps_what_is_known() {
         .write_sequence(items(), None, expecting(None), open())
         .await;
     assert_eq!(result, vec![not_sent(NotSentReason::Broker(gone())); 3]);
-    fake_task.abort();
 }
