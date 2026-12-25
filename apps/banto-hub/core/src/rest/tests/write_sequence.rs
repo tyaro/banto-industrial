@@ -146,7 +146,7 @@ async fn a_new_request_is_503_once_the_shutdown_started() {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reply}");
     assert_eq!(
         reply,
-        json!({ "status": "unavailable", "reason": "hub is shutting down" })
+        json!({ "error": "shutting_down", "detail": "Hub の終了中です" })
     );
     // 別のキー(窓の中でまとめられない)でも行は増えない。
     let (_, other) = legacy_api_key(

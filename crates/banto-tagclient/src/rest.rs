@@ -15,6 +15,7 @@ use crate::read_now::ReadNowValue;
 use crate::secret::SecretApiKey;
 use crate::types::{CatalogSnapshot, HubStatus, ValuesSnapshot};
 use crate::write::{send_write, validate_write_name, RequestedValue, WriteOptions, WriteReceipt};
+use crate::write_sequence::{send_sequence, SequenceReport, WriteSequence};
 use crate::ws_transport::WebSocketConnection;
 
 /// A banto-hub REST client that connects directly to its endpoint, without
@@ -293,6 +294,56 @@ impl RestClient {
             &options,
         )
         .await
+    }
+
+    /// Write several tags of one PLC connection in the given order, stopping
+    /// at the first one that is not confirmed (#1669,
+    /// `POST /api/v1/values/sequence`, docs/hub/write-sequence-design.md). One
+    /// request, never retried.
+    ///
+    /// Check [`HubStatus::supports_write_sequence`] first: an older Hub
+    /// refuses the request without writing anything.
+    ///
+    /// **`Ok` does not mean everything was written.** Look at
+    /// [`SequenceReport::is_completed`] and, otherwise, at each
+    /// [`SequenceReport::writes`] state.
+    ///
+    /// After [`ErrorKind::WriteUncertain`] (a timeout included), or an
+    /// [`SequenceState::Uncertain`](crate::write_sequence::SequenceState)
+    /// item, do not resend automatically. The Hub may still be working, so a
+    /// write can land later: reading back the old value does not show that
+    /// nothing was written, not even with [`Self::read_tag_now`] (see the
+    /// [`crate::read_now`] module doc). Treat it as unknown until evidence
+    /// specific to this request (a response from the PLC program or the Hub's
+    /// audit row) settles it; an audit row says `failed` provisionally until
+    /// the Hub is done, so `failed` without a reason settles nothing. If the
+    /// Hub's settings changed in between, a name may also mean another place.
+    ///
+    /// A request timeout
+    /// ([`Self::with_request_timeout`]) should be longer than the sum of the
+    /// Hub's per-item limits.
+    ///
+    /// The Hub only keeps out other writes that go through the same Hub and
+    /// the same connection. Nothing is promised about writes landing in one
+    /// PLC scan, and nothing already written is rolled back. Once the Hub
+    /// stops accepting writes or starts shutting down it sends no further
+    /// item.
+    ///
+    /// Refused before anything is sent ([`ErrorKind::InvalidTagSelection`]):
+    /// no write, the same tag written twice, or a name (that of `only_if`
+    /// included) that [`Self::write_tag`] would refuse. The other rules (the
+    /// number of writes, the `only_if` type, one connection) are the Hub's:
+    /// [`ErrorKind::WriteRejected`] or a `Rejected` report.
+    ///
+    /// [`ErrorKind::InvalidTagSelection`]: crate::ErrorKind::InvalidTagSelection
+    /// [`ErrorKind::WriteRejected`]: crate::ErrorKind::WriteRejected
+    /// [`ErrorKind::WriteUncertain`]: crate::ErrorKind::WriteUncertain
+    pub async fn write_sequence(
+        &self,
+        sequence: &WriteSequence,
+        options: WriteOptions,
+    ) -> Result<SequenceReport> {
+        send_sequence(&self.http, &self.endpoint, &self.secret, sequence, &options).await
     }
 
     /// Have the Hub read one tag from the device now (#1670,

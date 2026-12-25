@@ -103,6 +103,11 @@ impl Endpoint {
         url
     }
 
+    /// `POST /api/v1/values/sequence` (#1669).
+    pub(crate) fn sequence_url(&self) -> Url {
+        self.value_url("sequence")
+    }
+
     /// `GET /api/v1/values/{external_name}/read-now` (#1670).
     pub(crate) fn read_now_url(&self, external_name: &str) -> Url {
         let mut url = self.value_url(external_name);

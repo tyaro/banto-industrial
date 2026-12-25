@@ -43,7 +43,7 @@ use serde_json::Value;
 
 use crate::endpoint::Endpoint;
 use crate::error::{Error, ErrorKind, Result};
-use crate::write::read_limited_body;
+use crate::write::{read_limited_body, MAX_ERROR_BODY_BYTES};
 
 /// Upper bound of a 200 body (string tags are carried here).
 const MAX_READ_BODY_BYTES: usize = 1024 * 1024;
@@ -91,7 +91,7 @@ pub(crate) async fn handle_response(
     let status = response.status();
     if status != StatusCode::OK {
         let code = if status.is_client_error() || status.is_server_error() {
-            read_limited_body(&mut response)
+            read_limited_body(&mut response, MAX_ERROR_BODY_BYTES)
                 .await
                 .and_then(|body| failure_code(status, &body))
         } else {
@@ -161,18 +161,23 @@ fn classify_failure(status: StatusCode, code: Option<&str>) -> ErrorKind {
     }
 }
 
+/// A number, boolean, or string as the Hub sends values; `None` otherwise.
+pub(crate) fn read_value(value: &Value) -> Option<ReadValue> {
+    Some(match value {
+        Value::Number(number) => ReadValue::Num(number.as_f64()?),
+        Value::Bool(flag) => ReadValue::Bool(*flag),
+        Value::String(text) => ReadValue::Text(text.clone()),
+        _ => return None,
+    })
+}
+
 /// `None` when the 200 body is not the read-now shape for `external_name`.
 fn parse_value(external_name: &str, body: &[u8]) -> Option<ReadNowValue> {
     let parsed: Value = serde_json::from_slice(body).ok()?;
     if parsed.get("tag")?.as_str()? != external_name || parsed.get("q")?.as_str()? != "good" {
         return None;
     }
-    let value = match parsed.get("v")? {
-        Value::Number(number) => ReadValue::Num(number.as_f64()?),
-        Value::Bool(flag) => ReadValue::Bool(*flag),
-        Value::String(text) => ReadValue::Text(text.clone()),
-        _ => return None,
-    };
+    let value = read_value(parsed.get("v")?)?;
     let t = parsed.get("t")?.as_i64()?;
     Some(ReadNowValue { value, t })
 }

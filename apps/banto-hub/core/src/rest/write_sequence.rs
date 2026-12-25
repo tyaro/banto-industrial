@@ -7,8 +7,8 @@
 
 use super::{
     forbidden_response, missing_write_scope_response, parse_requested_value,
-    session_token_cannot_write_response, shutting_down_response, ApiKeyContext, Deserialize,
-    Extension, IntoResponse, Json, Response, Serialize, State, StatusCode, ToSchema, WriteState,
+    session_token_cannot_write_response, ApiKeyContext, Deserialize, Extension, IntoResponse, Json,
+    Response, Serialize, State, StatusCode, ToSchema, WriteState,
 };
 use crate::api_keys::HubScopeChecks;
 use crate::write_path::sequence::{
@@ -107,6 +107,13 @@ impl From<SequenceReport> for WriteSequenceResponse {
     }
 }
 
+/// 終了中の 503。共用の応答には `error` が無く、呼び手(`banto-tagclient`)が「何も
+/// 送っていない」と判別できないので、この口は機械コードを付ける。
+fn shutting_down() -> Response {
+    let body = serde_json::json!({ "error": "shutting_down", "detail": "Hub の終了中です" });
+    (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response()
+}
+
 fn invalid_response(invalid: SequenceInvalid) -> Response {
     let body = serde_json::json!({ "error": invalid.error, "detail": invalid.detail });
     (StatusCode::UNPROCESSABLE_ENTITY, Json(body)).into_response()
@@ -192,7 +199,7 @@ pub(super) async fn v1_write_values_sequence(
         };
         execute_write_sequence(&deps, &ctx, ExternalChannel::Rest, request, &meta).await
     }) else {
-        return shutting_down_response();
+        return shutting_down();
     };
     match run.await {
         Ok(Ok(report)) => Json(WriteSequenceResponse::from(report)).into_response(),
