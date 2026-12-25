@@ -308,9 +308,18 @@ impl RestClient {
     /// [`SequenceReport::is_completed`] and, otherwise, at each
     /// [`SequenceReport::writes`] state.
     ///
-    /// After [`ErrorKind::WriteUncertain`] (a timeout included) the Hub may
-    /// still carry the sequence through to the end. Read the tags to find
-    /// out; do not resend automatically. A request timeout
+    /// After [`ErrorKind::WriteUncertain`] (a timeout included), or an
+    /// [`SequenceState::Uncertain`](crate::write_sequence::SequenceState)
+    /// item, do not resend automatically. The Hub may still be working, so a
+    /// write can land later: reading back the old value does not show that
+    /// nothing was written, not even with [`Self::read_tag_now`] (see the
+    /// [`crate::read_now`] module doc). Treat it as unknown until evidence
+    /// specific to this request (a response from the PLC program or the Hub's
+    /// audit row) settles it; an audit row says `failed` provisionally until
+    /// the Hub is done, so `failed` without a reason settles nothing. If the
+    /// Hub's settings changed in between, a name may also mean another place.
+    ///
+    /// A request timeout
     /// ([`Self::with_request_timeout`]) should be longer than the sum of the
     /// Hub's per-item limits.
     ///

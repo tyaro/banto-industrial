@@ -113,7 +113,9 @@ pub enum SequenceState {
     Ok,
     /// Certainly not written.
     Failed,
-    /// It may have taken effect. Read to find out; do not resend blindly.
+    /// It may have taken effect, or may still do so later: a read showing the
+    /// old value does not prove it was not written. See
+    /// [`RestClient::write_sequence`](crate::RestClient::write_sequence).
     Uncertain,
     /// Never sent.
     NotSent,
@@ -295,17 +297,34 @@ fn parse_report(sequence: &WriteSequence, body: &[u8]) -> Option<SequenceReport>
     if !consistent(outcome, &writes) {
         return None;
     }
-    let current = wire
-        .current
-        .filter(|_| outcome == SequenceOutcome::ConditionNotMet)
-        .as_ref()
-        .and_then(read_value);
+    // A condition outcome needs a condition, and `current` goes only with one
+    // that differed. It may be missing: the tag can be unpublished meanwhile.
+    use SequenceOutcome::{ConditionNotMet, ConditionUnreadable};
+    let current = match (outcome, &sequence.only_if, wire.current) {
+        (ConditionNotMet | ConditionUnreadable, None, _) => return None,
+        (ConditionNotMet, Some((_, wanted)), Some(found)) => Some(differing(wanted, &found)?),
+        (_, _, Some(_)) => return None,
+        _ => None,
+    };
     Some(SequenceReport {
         outcome,
         code: wire.error.as_deref().and_then(hub_code),
         current,
         writes,
     })
+}
+
+/// `found` as a value, if it is of the condition's kind and not equal to it.
+/// Only bits and unscaled integers can be conditions, so `f64` compares them
+/// exactly.
+fn differing(wanted: &RequestedValue, found: &Value) -> Option<ReadValue> {
+    let found = read_value(found)?;
+    let differs = match (wanted, &found) {
+        (RequestedValue::Bool(wanted), ReadValue::Bool(found)) => wanted != found,
+        (RequestedValue::Num(wanted), ReadValue::Num(found)) => wanted != found,
+        _ => false,
+    };
+    differs.then_some(found)
 }
 
 /// Whether the item states can go with the outcome.
@@ -407,10 +426,23 @@ mod tests {
             .then("c.g.go", RequestedValue::Bool(true))
     }
 
+    /// [`sequence`] on condition that `c.g.go` is `value`.
+    fn conditional(value: RequestedValue) -> WriteSequence {
+        sequence().only_if("c.g.go", value)
+    }
+
     async fn answer(status: u16, body: &str) -> Result<SequenceReport> {
+        answer_to(&sequence(), status, body).await
+    }
+
+    async fn answer_to(
+        sequence: &WriteSequence,
+        status: u16,
+        body: &str,
+    ) -> Result<SequenceReport> {
         let (address, task) = server(status, body.to_owned(), Some(body.len())).await;
         let result = client(&address)
-            .write_sequence(&sequence(), WriteOptions::default())
+            .write_sequence(sequence, WriteOptions::default())
             .await;
         assert!(!task.await.unwrap().1, "exactly one request");
         result
@@ -496,18 +528,6 @@ mod tests {
                 O::Stopped,
                 [S::Ok, S::NotSent, S::NotSent],
             ),
-            (
-                "condition_not_met",
-                ["not_sent"; 3],
-                O::ConditionNotMet,
-                [S::NotSent; 3],
-            ),
-            (
-                "condition_unreadable",
-                ["not_sent"; 3],
-                O::ConditionUnreadable,
-                [S::NotSent; 3],
-            ),
             ("rejected", ["not_sent"; 3], O::Rejected, [S::NotSent; 3]),
         ];
         for (outcome, states, expected, entries) in cases {
@@ -519,12 +539,34 @@ mod tests {
             assert_eq!(report.writes()[2].tag(), "c.g.go");
         }
 
+        let condition = conditional(RequestedValue::Bool(false));
+        for (outcome, expected) in [
+            ("condition_not_met", O::ConditionNotMet),
+            ("condition_unreadable", O::ConditionUnreadable),
+        ] {
+            // `current` absent, then null.
+            let absent = report(outcome, ["not_sent"; 3]);
+            let null = absent.replacen('{', r#"{"current":null,"#, 1);
+            for body in [absent, null] {
+                let report = answer_to(&condition, 200, &body).await.unwrap();
+                assert_eq!(report.outcome(), expected, "{body}");
+                assert_eq!(report.current(), None, "{body}");
+            }
+        }
+
+        let number =
+            report("condition_not_met", ["not_sent"; 3]).replacen('{', r#"{"current":2,"#, 1);
+        let report = answer_to(&conditional(RequestedValue::Num(1.0)), 200, &number)
+            .await
+            .unwrap();
+        assert_eq!(report.current(), Some(&ReadValue::Num(2.0)));
+
         let body = r#"{"outcome":"condition_not_met","error":"condition_not_met","detail":"free",
             "current":true,"extra":1,"writes":[
             {"tag":"c.g.a","state":"not_sent","error":"batch_aborted","audit_id":7},
             {"tag":"c.g.b","state":"not_sent","error":"Free text"},
             {"tag":"c.g.go","state":"not_sent"}]}"#;
-        let report = answer(200, body).await.unwrap();
+        let report = answer_to(&condition, 200, body).await.unwrap();
         assert_eq!(report.code(), Some("condition_not_met"));
         assert_eq!(report.current(), Some(&ReadValue::Bool(true)));
         assert_eq!(report.writes()[0].code(), Some("batch_aborted"));
@@ -563,9 +605,42 @@ mod tests {
             String::new(),
             format!("{good}{}", " ".repeat(MAX_SEQUENCE_BODY_BYTES)),
         ]);
-        for body in bodies {
-            let error = answer(200, &body).await.unwrap_err();
+        let with_current = |outcome, states, current: &str| {
+            let head = format!(r#"{{"current":{current},"#);
+            report(outcome, states).replacen('{', &head, 1)
+        };
+        let bit = conditional(RequestedValue::Bool(false));
+        let number = conditional(RequestedValue::Num(1.0));
+        let mut cases: Vec<(WriteSequence, String)> =
+            bodies.into_iter().map(|body| (bit.clone(), body)).collect();
+        // A condition outcome for a request without one.
+        for outcome in ["condition_not_met", "condition_unreadable"] {
+            cases.push((sequence(), report(outcome, ["not_sent"; 3])));
+        }
+        // `current` with another outcome.
+        for (outcome, state) in [
+            ("completed", "ok"),
+            ("condition_unreadable", "not_sent"),
+            ("rejected", "not_sent"),
+        ] {
+            cases.push((bit.clone(), with_current(outcome, [state; 3], "true")));
+        }
+        // Of another kind than the condition, or equal to it.
+        for (condition, current) in [
+            (&bit, "false"),
+            (&bit, "1"),
+            (&bit, r#""true""#),
+            (&bit, "{}"),
+            (&number, "1"),
+            (&number, "true"),
+            (&number, r#""2""#),
+        ] {
+            let body = with_current("condition_not_met", ["not_sent"; 3], current);
+            cases.push((condition.clone(), body));
+        }
+        for (sequence, body) in cases {
             let head: String = body.chars().take(200).collect();
+            let error = answer_to(&sequence, 200, &body).await.expect_err(&head);
             assert_eq!(error.kind(), ErrorKind::WriteUncertain, "{head}");
         }
     }
