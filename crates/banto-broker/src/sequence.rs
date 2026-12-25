@@ -38,8 +38,8 @@ pub struct SendRefusal {
     pub detail: String,
 }
 
-/// Asked in the broker task before the guard is read and right before each
-/// item is sent. Must return at once.
+/// Asked in the broker task before anything is sent and right before each
+/// write is sent. Must return at once.
 pub type SendGate = Arc<dyn Fn() -> Result<(), SendRefusal> + Send + Sync>;
 
 /// What is known about one item of a sequence.
@@ -56,6 +56,28 @@ pub enum SequenceItem {
     Unknown(BrokerError),
     /// Never handed to the driver.
     NotSent(NotSentReason),
+}
+
+/// Why nothing may be sent right now. Shared with `write_together`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SendBlock {
+    /// The session belongs to another write target, or the catalog/run
+    /// generation changed after the write was prepared.
+    Changed(ItemError),
+    /// The caller's [`SendGate`] no longer allows it.
+    Refused(SendRefusal),
+    /// No usable session, or the broker task is gone.
+    Broker(BrokerError),
+}
+
+impl From<SendBlock> for NotSentReason {
+    fn from(block: SendBlock) -> Self {
+        match block {
+            SendBlock::Changed(error) => Self::Changed(error),
+            SendBlock::Refused(refusal) => Self::Refused(refusal),
+            SendBlock::Broker(error) => Self::Broker(error),
+        }
+    }
 }
 
 /// Why the remaining items of a sequence were not sent.
@@ -169,23 +191,13 @@ impl Request {
             gate,
             mut reply,
         } = self;
-        if Some(&expected.target) != target {
-            reply.not_sent(0, NotSentReason::Changed(target_changed(connection_id)));
-            return false;
-        }
-        if let Err(reason) = may_send(connection_id, &expected, &gate) {
-            reply.not_sent(0, reason);
-            return false;
-        }
-        let ConnState::Connected(session) = state else {
-            reply.not_sent(0, disconnected(connection_id));
-            return false;
+        let session = match ready_session(connection_id, state, target, &expected, &gate) {
+            Ok(session) => session,
+            Err((block, fatal)) => {
+                reply.not_sent(0, block.into());
+                return fatal;
+            }
         };
-        let session = session.as_mut();
-        if session.is_broken() {
-            reply.not_sent(0, disconnected(connection_id));
-            return true;
-        }
         if let Some(guard) = guard {
             let (refusal, fatal) = check_guard(session, &guard, response).await;
             if let Some(reason) = refusal {
@@ -194,12 +206,12 @@ impl Request {
             }
         }
         for index in 0..items.len() {
-            if let Err(reason) = may_send(connection_id, &expected, &gate) {
-                reply.not_sent(index, reason);
+            if let Err(block) = may_send(connection_id, &expected, &gate) {
+                reply.not_sent(index, block.into());
                 return session.is_broken();
             }
             if session.is_broken() {
-                reply.not_sent(index, disconnected(connection_id));
+                reply.not_sent(index, disconnected(connection_id).into());
                 return true;
             }
             // Recorded before the call: if this task is aborted inside it,
@@ -235,22 +247,45 @@ impl Request {
     }
 }
 
-fn disconnected(connection_id: i64) -> NotSentReason {
-    NotSentReason::Broker(BrokerError::Disconnected { connection_id })
+fn disconnected(connection_id: i64) -> SendBlock {
+    SendBlock::Broker(BrokerError::Disconnected { connection_id })
+}
+
+/// The checks before anything is sent: the write target, [`may_send`], and a
+/// usable session. `Err` also says whether the caller must drop the session.
+pub(super) fn ready_session<'s>(
+    connection_id: i64,
+    state: &'s mut ConnState,
+    target: Option<&WriteTargetFingerprint>,
+    expected: &WriteExpectation,
+    gate: &SendGate,
+) -> Result<&'s mut dyn Session, (SendBlock, bool)> {
+    if Some(&expected.target) != target {
+        let changed = SendBlock::Changed(target_changed(connection_id));
+        return Err((changed, false));
+    }
+    may_send(connection_id, expected, gate).map_err(|block| (block, false))?;
+    match state {
+        ConnState::Connected(session) if session.is_broken() => {
+            Err((disconnected(connection_id), true))
+        }
+        ConnState::Connected(session) => Ok(session.as_mut()),
+        _ => Err((disconnected(connection_id), false)),
+    }
 }
 
 /// Whether the catalog/run generation is still the one the write was made for
 /// and the caller still allows sending.
-fn may_send(
+pub(super) fn may_send(
     connection_id: i64,
     expected: &WriteExpectation,
     gate: &SendGate,
-) -> Result<(), NotSentReason> {
+) -> Result<(), SendBlock> {
     match &expected.generation {
-        Some(generation) if !generation.is_current() => Err(NotSentReason::Changed(
-            super::generation_changed(connection_id),
-        )),
-        _ => gate().map_err(NotSentReason::Refused),
+        Some(generation) if !generation.is_current() => {
+            Err(SendBlock::Changed(super::generation_changed(connection_id)))
+        }
+        _ => gate().map_err(SendBlock::Refused),
     }
 }
 

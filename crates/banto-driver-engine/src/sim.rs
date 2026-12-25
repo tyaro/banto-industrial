@@ -35,8 +35,8 @@ use std::time::{Duration, Instant};
 
 use crate::decode::{decode_string, encoding_table};
 use banto_driver_api::{
-    BoxFuture, DataType, FatalError, ItemError, Session, TagKind, TagSpec, TogetherRead, Value,
-    WriteItem,
+    BoxFuture, DataType, FatalError, ItemError, Session, TagKind, TagSpec, TogetherRead,
+    TogetherWrite, Value, WriteItem,
 };
 
 /// 生成値が変わる間隔。
@@ -44,6 +44,9 @@ pub const SIM_TICK: Duration = Duration::from_millis(100);
 
 /// 浮動小数のランプの周期（0 以上この値未満）。
 const FLOAT_RANGE: u128 = 1 << 16;
+
+/// `write_batch_together` で、ほかの項目のせいで書かなかった項目の理由。
+const NOT_SENT: &str = "ほかに書けないタグがあるため書いていません";
 
 type Cells = HashMap<String, Vec<(TagKind, SimCell)>>;
 
@@ -146,7 +149,7 @@ impl SimDevice {
             .count()
     }
 
-    /// 次の読み取りか書き込み 1 回を、この致命で失敗させる（テスト用）。
+    /// 次の読み取りか書き込み（`*_together` も）1 回を、この致命で失敗させる（テスト用）。
     #[doc(hidden)]
     pub fn fail_next(&self, error: FatalError) {
         self.state().fail_next = Some(error);
@@ -339,6 +342,36 @@ impl Session for SimSession {
                     Ok(())
                 })
                 .collect())
+        })
+    }
+
+    /// いつも 1 つの要求とみなし、全件を書けるときだけ書く。書く範囲の重なりは調べない
+    /// （実機のドライバは断る）。
+    fn write_batch_together<'a>(
+        &'a mut self,
+        items: &'a [WriteItem],
+        may_write: &'a mut (dyn FnMut() -> bool + Send),
+    ) -> BoxFuture<'a, Result<Option<TogetherWrite>, FatalError>> {
+        Box::pin(async move {
+            if let Some(e) = self.device.state().fail_next.take() {
+                return Err(e);
+            }
+            let checked: Vec<_> = items.iter().map(check_write).collect();
+            if checked.iter().any(Result::is_err) {
+                let not_sent = || ItemError::Rejected(NOT_SENT.to_owned());
+                let errors = checked.into_iter();
+                let errors = errors.map(|r| r.err().unwrap_or_else(not_sent)).collect();
+                return Ok(Some(TogetherWrite::Rejected(errors)));
+            }
+            if !may_write() {
+                return Ok(Some(TogetherWrite::Held));
+            }
+            let mut st = self.device.state();
+            for (item, value) in items.iter().zip(checked.into_iter().flatten()) {
+                st.cell(&item.spec.address.canonical, &item.spec.kind).held = Some(value);
+                st.writes += 1;
+            }
+            Ok(Some(TogetherWrite::Written))
         })
     }
 
@@ -608,6 +641,50 @@ mod tests {
             Some(TogetherRead::Read(r)) => assert!(r.len() == 2 && r.iter().all(Result::is_ok)),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn write_together_writes_everything_or_nothing() {
+        let dev = SimDevice::new();
+        let mut s = dev.connect();
+        let (word, bit) = (num("D0", DataType::U16), num("D9.1", DataType::Bit));
+        let good = [wr(&word, Value::F64(7.0)), wr(&bit, Value::Bit(true))];
+        let bad = [wr(&word, Value::F64(7.0)), wr(&bit, Value::F64(1.0))];
+        let mut asked = 0;
+
+        let r = s
+            .write_batch_together(&bad, &mut || panic!("nothing to send"))
+            .await;
+        match r.unwrap() {
+            Some(TogetherWrite::Rejected(e)) => {
+                assert_eq!(e[0], ItemError::Rejected(NOT_SENT.into()));
+                assert_eq!(e[1], check_write(&bad[1]).unwrap_err());
+                assert_eq!(e.len(), 2);
+            }
+            other => panic!("{other:?}"),
+        }
+        dev.fail_next(FatalError::Timeout);
+        let r = s
+            .write_batch_together(&good, &mut || panic!("nothing to send"))
+            .await;
+        assert_eq!(r, Err(FatalError::Timeout));
+        for (allow, outcome, writes) in [
+            (false, TogetherWrite::Held, 0),
+            (true, TogetherWrite::Written, 2),
+        ] {
+            let r = s
+                .write_batch_together(&good, &mut || {
+                    asked += 1;
+                    assert_eq!(dev.write_count(), 0);
+                    allow
+                })
+                .await;
+            assert_eq!(r, Ok(Some(outcome)));
+            assert_eq!(dev.write_count(), writes);
+        }
+        assert_eq!(asked, 2);
+        assert_eq!(dev.get("D0", &word.kind), Some(Value::F64(7.0)));
+        assert_eq!(dev.get("D9.1", &bit.kind), Some(Value::Bit(true)));
     }
 
     #[tokio::test]

@@ -244,7 +244,9 @@ use banto_broker::WriteTargetFingerprint;
 
 pub use crate::write_audit::ExternalChannel;
 
+mod group;
 pub(crate) mod sequence;
+pub(crate) mod together;
 
 impl ExternalChannel {
     fn publication_route(self) -> crate::hub::Route {
@@ -1520,7 +1522,7 @@ async fn prepare_batch_entry(
 }
 
 impl PreparedWrite {
-    /// この 1 件の監査の行(まとめ書きと順番書きが共有する)。
+    /// この 1 件の監査の行(複数件の書込みの口が共有する)。
     fn audit_row(
         &self,
         (ctx, channel): (&ApiKeyContext, ExternalChannel),
@@ -1575,7 +1577,7 @@ fn running_mode(deps: &WriteDeps<'_>) -> Result<Option<RunMode>, CollectionState
 }
 
 /// 全エントリを [`prepare_batch_entry`] へ通し、定義上の拒否を監査へ残す
-/// (まとめ書きと順番書きが共有する)。結果は入力順。
+/// (複数件の書込みの口が共有する)。結果は入力順。
 async fn prepare_entries(
     map: &TagMap,
     expected: &mut HashMap<i64, WriteTargetFingerprint>,
@@ -1611,7 +1613,7 @@ async fn prepare_entries(
     results
 }
 
-/// gate 5(受付 off)で全件を断ったときの監査の行(まとめ書きと順番書きが共有する)。
+/// gate 5(受付 off)で全件を断ったときの監査の行(複数件の書込みの口が共有する)。
 async fn audit_writes_disabled(
     deps: &WriteDeps<'_>,
     key: (&ApiKeyContext, ExternalChannel),
@@ -2973,6 +2975,10 @@ mod heartbeat_tests;
 #[cfg(test)]
 #[path = "write_path/tests/sequence.rs"]
 mod sequence_tests;
+
+#[cfg(test)]
+#[path = "write_path/tests/together.rs"]
+mod together_tests;
 
 #[cfg(test)]
 mod tests {

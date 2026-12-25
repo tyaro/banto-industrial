@@ -144,12 +144,17 @@
               },
               "value_source": {
                 "type": "string"
+              },
+              "write_together": {
+                "description": "#1668: `POST /api/v1/values/write-together` に対応した接続の PLC タグか。書込みの可否・\n権限は表さない。`true` でも、組が 1 回の要求にまとまらなければ断る。",
+                "type": "boolean"
               }
             },
             "required": [
               "configured_simulation",
               "effective_simulation",
-              "value_source"
+              "value_source",
+              "write_together"
             ],
             "type": "object"
           }
@@ -2624,7 +2629,7 @@
       },
       "SequenceTagValue": {
         "additionalProperties": false,
-        "description": "タグと値の組(`writes` の 1 件と `only_if`)。",
+        "description": "タグと値の組(`writes` の 1 件と `only_if`)。1 回の要求で書く口も使う。",
         "properties": {
           "tag": {
             "description": "外部名 `{connection}.{group}.{tag}`。",
@@ -3093,6 +3098,39 @@
           "tag_kind",
           "retain",
           "simulation"
+        ],
+        "type": "object"
+      },
+      "TogetherEntryResponse": {
+        "description": "`writes` の 1 件。結果は全件で 1 つ(`outcome`)なので、件ごとの状態は無い。",
+        "properties": {
+          "audit_id": {
+            "description": "監査の行の `id`。送る前の検査で断った件には無い。",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "error": {
+            "description": "断った理由がこの件に決まるときと、ほかの件のせいで書かなかったとき。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tag": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "tag"
         ],
         "type": "object"
       },
@@ -3584,6 +3622,73 @@
             "description": "要求の順。",
             "items": {
               "$ref": "#/components/schemas/SequenceEntryResponse"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "outcome",
+          "writes"
+        ],
+        "type": "object"
+      },
+      "WriteTogetherRequest": {
+        "additionalProperties": false,
+        "description": "`POST /api/v1/values/write-together` の request body。",
+        "properties": {
+          "correlation_id": {
+            "description": "単票の書込みと同じ。全部の監査の行に付く。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "on_behalf_of": {
+            "description": "単票の書込みと同じ(自己申告)。全部の監査の行に付く。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "writes": {
+            "description": "1〜64 件、同じ 1 つの PLC 接続のタグだけで、同じタグは 1 回だけ。",
+            "items": {
+              "$ref": "#/components/schemas/SequenceTagValue"
+            },
+            "maxItems": 64,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "writes"
+        ],
+        "type": "object"
+      },
+      "WriteTogetherResponse": {
+        "description": "`POST /api/v1/values/write-together` の応答。",
+        "properties": {
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "error": {
+            "description": "全体の理由。件ごとの理由だけのときは無く、`writes[]` にある。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "outcome": {
+            "description": "`completed` / `rejected`(書込みの要求を送っていない)/ `uncertain`(送ったが、成功と\n言えない。読んで確かめる。自動で再送しない)。",
+            "type": "string"
+          },
+          "writes": {
+            "description": "要求の順。",
+            "items": {
+              "$ref": "#/components/schemas/TogetherEntryResponse"
             },
             "type": "array"
           }
@@ -5524,6 +5629,47 @@
           }
         },
         "summary": "`POST /api/v1/values/sequence` - 要求の順に 1 件ずつ書き、失敗したら止める。",
+        "tags": [
+          "tag-space"
+        ]
+      }
+    },
+    "/api/v1/values/write-together": {
+      "post": {
+        "description": "API キー専用。権限と事前の検査はまとめ書き(`/api/v1/values/batch`)と同じで、1 件でも\n通らないか、1 回の要求にまとまらなければ、何も書かない。結果は全件で 1 つで、書込みの要求を\n送った後に成功と言えなければ、PLC が異常を返したときも `uncertain`。自動で再送しない。\n接続ごとの対応は `GET /api/v1/tags` の `write_together` で分かる。ワードの中のビットを書くと、\n読んでから書くまでの間に PLC が同じワードへ加えた変更を消すことがある(ビットデバイスを\nワードの値と混ぜたときの、同じ 16 点も)。同じスキャンで反映されることは約束しない。",
+        "operationId": "v1_write_values_together",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WriteTogetherRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WriteTogetherResponse"
+                }
+              }
+            },
+            "description": "書けたかどうかは outcome を参照"
+          },
+          "403": {
+            "description": "missing_write_scope（旧方式で1件でもスコープ不足）/ session_token_cannot_write"
+          },
+          "422": {
+            "description": "要求の形の誤り（invalid_write_together（件数）・重複・知らない欄・correlation_id・on_behalf_of）。何も書かない"
+          },
+          "503": {
+            "description": "Hub の終了中（何も書かない）"
+          }
+        },
+        "summary": "`POST /api/v1/values/write-together` - 複数のタグを PLC への 1 回の書込み要求で書く。",
         "tags": [
           "tag-space"
         ]

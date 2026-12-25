@@ -11,17 +11,18 @@ use super::{
     api_key_rejection_response, api_key_verdict, bearer_token, connections_with_collected_groups,
     effective_simulation_for_tag, extract_ws_protocol_token, forbidden_response, get, json,
     middleware, post, session_token_cannot_write_response, unauthorized_response, v1_events,
-    v1_write_value, v1_write_values_batch, v1_write_values_sequence, value_source_for_tag,
-    ApiError, ApiKeyContext, ApiKeysService, ApplyReport, Arc, AuditEntry, AuditLogService,
-    AuthState, BantoError, BrokerConnectionStatus, CollectionController, CollectionState,
-    CollectionStatus, CollectorManager, ComputedEngine, ConnectionStatus, Db, Deserialize,
-    Extension, HubSettingsExt, IntoResponse, Json, ListParams, Method, MqttPublisher, Path, Query,
-    Response, Router, RunMode, Serialize, SettingsService, SinkStatusSnapshot, SinkStatusStore,
-    State, StatusCode, SystemInfoSampler, SystemInfoSnapshot, TagEntry, TagMap, ToSchema,
-    WriteAuditService, WriteControl, WriteState,
+    v1_write_value, v1_write_values_batch, v1_write_values_sequence, v1_write_values_together,
+    value_source_for_tag, ApiError, ApiKeyContext, ApiKeysService, ApplyReport, Arc, AuditEntry,
+    AuditLogService, AuthState, BantoError, BrokerConnectionStatus, CollectionController,
+    CollectionState, CollectionStatus, CollectorManager, ComputedEngine, ConnectionStatus, Db,
+    Deserialize, Extension, HubSettingsExt, IntoResponse, Json, ListParams, Method, MqttPublisher,
+    Path, Query, Response, Router, RunMode, Serialize, SettingsService, SinkStatusSnapshot,
+    SinkStatusStore, State, StatusCode, SystemInfoSampler, SystemInfoSnapshot, TagEntry, TagMap,
+    ToSchema, WriteAuditService, WriteControl, WriteState,
 };
 use super::{v1_values_read_together, READ_TOGETHER_PATH};
 use crate::api_keys::HubScopeChecks;
+use crate::write_path::together::supports_write_together;
 
 // --- /api/v1/* タグ空間 API（設計 §5.1） ------------------------------------
 //
@@ -102,6 +103,9 @@ pub(super) struct CatalogTagEntry {
     pub(super) configured_simulation: bool,
     pub(super) effective_simulation: bool,
     pub(super) value_source: String,
+    /// #1668: `POST /api/v1/values/write-together` に対応した接続の PLC タグか。書込みの可否・
+    /// 権限は表さない。`true` でも、組が 1 回の要求にまとまらなければ断る。
+    pub(super) write_together: bool,
 }
 
 impl CatalogTagEntry {
@@ -110,12 +114,15 @@ impl CatalogTagEntry {
         runtime: &CollectionStatus,
         map: &TagMap,
         computed: &ComputedEngine,
+        registry: &banto_driver_api::DriverRegistry,
     ) -> Self {
         Self {
             entry: entry.clone(),
             configured_simulation: entry.simulation,
             effective_simulation: effective_simulation_for_tag(entry, runtime, map, computed),
             value_source: value_source_for_tag(entry, runtime, map, computed).to_string(),
+            write_together: entry.tag_kind == banto_tags::PLC_TAG_KIND
+                && supports_write_together(registry, &entry.protocol),
         }
     }
 }
@@ -150,6 +157,7 @@ pub(super) fn build_catalog_response(
     let revision = view.revision();
     let restricted = map.restricted();
     let runtime = state.controller.status();
+    let registry = state.manager.registry();
     let tags: Vec<CatalogTagEntry> = map
         .iter()
         .filter(|entry| {
@@ -167,7 +175,8 @@ pub(super) fn build_catalog_response(
                 .unwrap_or(true)
         })
         .map(|entry| {
-            let mut tag = CatalogTagEntry::from_runtime(entry, &runtime, map, &state.computed);
+            let mut tag =
+                CatalogTagEntry::from_runtime(entry, &runtime, map, &state.computed, registry);
             // 式には非公開の入力名が含まれうる。plan は catalog と別に更新されるため
             // 参照先の確認に流用せず、公開を制限している間は式の本文を伏せる。
             if restricted {
@@ -949,6 +958,9 @@ impl From<SinkStatusSnapshot> for SinkStatusEntry {
 ///   書き、失敗したら残りを送らない。先頭の条件 `only_if` も含む。
 /// - `read_now_together_v1`: #1670 の `POST /api/v1/values/read-now`。複数のタグを PLC への
 ///   1 回の要求と応答で読めたときだけ返す。
+/// - `write_together_v1`: #1668 の `POST /api/v1/values/write-together`。複数のタグを PLC への
+///   1 回の書込み要求で書けるときだけ書く。接続ごとの対応は `GET /api/v1/tags` の
+///   `write_together`。
 ///
 /// 一度出荷した名前は消さず、別の意味にも使い回さない。契約を変えるときは
 /// 新しい名前（例: `write_contract_v2`）を足す。古い Hub はこの欄自体を
@@ -958,6 +970,7 @@ pub(crate) const HUB_CAPABILITIES: &[&str] = &[
     "word_blocks_v1",
     "write_sequence_v1",
     "read_now_together_v1",
+    "write_together_v1",
 ];
 
 /// `GET /api/v1/status` の応答。T19 S5: `crate::mcp`の`get_server_status`
@@ -1524,6 +1537,10 @@ pub(super) fn tag_space_router(
         // ルーティング層の静的優先で保証される)ので衝突しない。
         .route("/api/v1/values/batch", post(v1_write_values_batch))
         .route("/api/v1/values/sequence", post(v1_write_values_sequence))
+        .route(
+            "/api/v1/values/write-together",
+            post(v1_write_values_together),
+        )
         .with_state(write_state);
 
     read_router

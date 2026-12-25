@@ -736,6 +736,7 @@ async fn lan_delivery_keeps_the_data_route_checks() {
         "/api/v1/values/absent",
         "/api/v1/values/batch",
         "/api/v1/values/sequence",
+        "/api/v1/values/write-together",
         "/api/v1/values/read-now",
     ] {
         assert_eq!(

@@ -16,21 +16,30 @@ use tokio::sync::{oneshot, Notify};
 
 const PATH: &str = "/api/v1/values/sequence";
 
-/// 最初の 1401 を模擬 PLC が処理した後、応答を Hub へ返すのを止める。
+/// 次の `command` を模擬 PLC が処理した後、応答を Hub へ返すのを止める。
 struct Hold {
+    command: u16,
     reached: oneshot::Sender<()>,
     release: Arc<Notify>,
 }
 
+/// 中継を通った要求。
+#[derive(Default)]
+struct Seen {
+    /// 1401 の(先頭の番号, 点数)。
+    writes: Mutex<Vec<(u32, u16)>>,
+    /// 0401 の(先頭の番号, 点数)。
+    reads: Mutex<Vec<(u32, u16)>>,
+    /// 0403 の(ワード, ダブルワード)の点数。
+    random_reads: Mutex<Vec<(u8, u8)>>,
+    /// 1402 のワード単位の(ワード, ダブルワード)の点数。
+    random_writes: Mutex<Vec<(u8, u8)>>,
+    hold: Mutex<Option<Hold>>,
+}
+
 pub(super) struct Relay {
     pub(super) port: u16,
-    /// 届いた 1401 の(先頭の番号, 点数)。
-    writes: Arc<Mutex<Vec<(u32, u16)>>>,
-    /// 届いた 0401 の(先頭の番号, 点数)。
-    reads: Arc<Mutex<Vec<(u32, u16)>>>,
-    /// 届いた 0403 の(ワード, ダブルワード)の点数。
-    random_reads: Arc<Mutex<Vec<(u8, u8)>>>,
-    hold: Arc<Mutex<Option<Hold>>>,
+    seen: Arc<Seen>,
 }
 
 async fn frame(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
@@ -43,8 +52,9 @@ async fn frame(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
 }
 
 const BULK_READ: u16 = 0x0401;
-const RANDOM_READ: u16 = 0x0403;
+pub(super) const RANDOM_READ: u16 = 0x0403;
 const BULK_WRITE: u16 = 0x1401;
+pub(super) const RANDOM_WRITE: u16 = 0x1402;
 
 /// `command` なら(先頭の番号, 点数)。番号の幅は iQ-R の形(サブコマンド 2・3)で 4、ほかは 3 バイト。
 fn bulk(request: &[u8], command: u16) -> Option<(u32, u16)> {
@@ -67,65 +77,65 @@ impl Relay {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let relay = Self {
             port: listener.local_addr().unwrap().port(),
-            writes: Arc::default(),
-            reads: Arc::default(),
-            random_reads: Arc::default(),
-            hold: Arc::default(),
+            seen: Arc::default(),
         };
-        let (writes, reads) = (relay.writes.clone(), relay.reads.clone());
-        let (random_reads, hold) = (relay.random_reads.clone(), relay.hold.clone());
+        let seen = relay.seen.clone();
         tokio::spawn(async move {
             while let Ok((hub, _)) = listener.accept().await {
-                tokio::spawn(pump(
-                    hub,
-                    device,
-                    writes.clone(),
-                    reads.clone(),
-                    random_reads.clone(),
-                    hold.clone(),
-                ));
+                tokio::spawn(pump(hub, device, seen.clone()));
             }
         });
         relay
     }
 
-    fn writes(&self) -> Vec<(u32, u16)> {
-        self.writes.lock().unwrap().clone()
+    pub(super) fn writes(&self) -> Vec<(u32, u16)> {
+        self.seen.writes.lock().unwrap().clone()
     }
 
     pub(super) fn reads(&self) -> Vec<(u32, u16)> {
-        self.reads.lock().unwrap().clone()
+        self.seen.reads.lock().unwrap().clone()
     }
 
     pub(super) fn random_reads(&self) -> Vec<(u8, u8)> {
-        self.random_reads.lock().unwrap().clone()
+        self.seen.random_reads.lock().unwrap().clone()
+    }
+
+    pub(super) fn random_writes(&self) -> Vec<(u8, u8)> {
+        self.seen.random_writes.lock().unwrap().clone()
+    }
+
+    /// 次の `command` の応答を止める。返り値は(届いたことの知らせ, 応答を返させる合図)。
+    pub(super) fn hold(&self, command: u16) -> (oneshot::Receiver<()>, Arc<Notify>) {
+        let (reached, held) = oneshot::channel();
+        let release = Arc::new(Notify::new());
+        *self.seen.hold.lock().unwrap() = Some(Hold {
+            command,
+            reached,
+            release: release.clone(),
+        });
+        (held, release)
     }
 }
 
-async fn pump(
-    mut hub: TcpStream,
-    device: SocketAddr,
-    writes: Arc<Mutex<Vec<(u32, u16)>>>,
-    reads: Arc<Mutex<Vec<(u32, u16)>>>,
-    random_reads: Arc<Mutex<Vec<(u8, u8)>>>,
-    hold: Arc<Mutex<Option<Hold>>>,
-) {
+async fn pump(mut hub: TcpStream, device: SocketAddr, seen: Arc<Seen>) {
     let Ok(mut device) = TcpStream::connect(device).await else {
         return;
     };
     while let Ok(request) = frame(&mut hub).await {
+        let command = u16::from_le_bytes([request[15], request[16]]);
         if let Some(read) = bulk(&request, BULK_READ) {
-            reads.lock().unwrap().push(read);
+            seen.reads.lock().unwrap().push(read);
         }
-        if request[15..17] == RANDOM_READ.to_le_bytes() {
-            random_reads
-                .lock()
-                .unwrap()
-                .push((request[19], request[20]));
+        if let Some(write) = bulk(&request, BULK_WRITE) {
+            seen.writes.lock().unwrap().push(write);
         }
-        let write = bulk(&request, BULK_WRITE);
-        if let Some(write) = write {
-            writes.lock().unwrap().push(write);
+        let random = match command {
+            RANDOM_READ => Some(&seen.random_reads),
+            RANDOM_WRITE => Some(&seen.random_writes),
+            _ => None,
+        };
+        if let Some(random) = random {
+            random.lock().unwrap().push((request[19], request[20]));
         }
         if device.write_all(&request).await.is_err() {
             return;
@@ -133,7 +143,10 @@ async fn pump(
         let Ok(response) = frame(&mut device).await else {
             return;
         };
-        let held = write.and_then(|_| hold.lock().unwrap().take());
+        let held = {
+            let mut hold = seen.hold.lock().unwrap();
+            hold.take_if(|hold| hold.command == command)
+        };
         if let Some(held) = held {
             let _ = held.reached.send(());
             held.release.notified().await;
@@ -206,7 +219,7 @@ impl Scene {
 }
 
 /// `job-1` の監査の結果(要求の順)。
-async fn audits(pool: &SqlitePool) -> Vec<(String, Option<String>)> {
+pub(super) async fn audits(pool: &SqlitePool) -> Vec<(String, Option<String>)> {
     sqlx::query_as(
         "SELECT result, detail FROM hub_write_audit WHERE correlation_id = 'job-1' ORDER BY id",
     )
@@ -258,12 +271,7 @@ async fn an_end_code_on_the_first_item_keeps_the_trigger_off_the_wire() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_caller_that_goes_away_does_not_stop_the_job_or_its_audit() {
     let scene = scene("seq-caller-gone").await;
-    let (reached, held) = oneshot::channel();
-    let release = Arc::new(Notify::new());
-    *scene.relay.hold.lock().unwrap() = Some(Hold {
-        reached,
-        release: release.clone(),
-    });
+    let (held, release) = scene.relay.hold(BULK_WRITE);
     let (router, key, body) = (
         scene.app.router.clone(),
         scene.key.clone(),
@@ -355,12 +363,7 @@ async fn a_shutdown_settles_the_audit_and_sends_nothing_more() {
     .await
     .expect("the session connects");
 
-    let (reached, held) = oneshot::channel();
-    let release = Arc::new(Notify::new());
-    *relay.hold.lock().unwrap() = Some(Hold {
-        reached,
-        release: release.clone(),
-    });
+    let (held, release) = relay.hold(BULK_WRITE);
     let body = json!({
         "writes": [
             { "tag": "line1.g.high", "v": 11 },

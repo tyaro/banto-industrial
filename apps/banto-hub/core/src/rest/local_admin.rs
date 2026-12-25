@@ -194,6 +194,7 @@ async fn restrict_lan(
             "/api/v1/values/{tag}"
             | "/api/v1/values/batch"
             | "/api/v1/values/sequence"
+            | "/api/v1/values/write-together"
             | "/api/v1/values/read-now",
         ) => {
             request.extensions_mut().insert(ApiKeyOnly);

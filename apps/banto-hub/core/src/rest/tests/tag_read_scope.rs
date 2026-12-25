@@ -276,6 +276,7 @@ fn metadata_test_tag(tag_kind: &str, simulation: bool, enabled: bool) -> TagEntr
         scaling: None,
         raw_device_value: false,
         heartbeat: false,
+        protocol: "slmp".to_string(),
     }
 }
 
@@ -340,12 +341,14 @@ fn rest_catalog_dto_separates_configured_and_effective_simulation() {
     let stopped = metadata_test_status(CollectionState::Stopped, RunMode::AllSimulation);
     let map = TagMap::default();
     let computed = empty_computed_engine();
+    let registry = crate::test_support::test_drivers().registry;
 
     let all_simulation_json = serde_json::to_value(CatalogTagEntry::from_runtime(
         &tag,
         &all_simulation,
         &map,
         &computed,
+        &registry,
     ))
     .expect("catalog DTO serializes");
     assert_eq!(all_simulation_json["simulation"], false);
@@ -362,6 +365,7 @@ fn rest_catalog_dto_separates_configured_and_effective_simulation() {
             &all_simulation,
             &map,
             &computed,
+            &registry,
         )],
     })
     .expect("catalog response serializes");
@@ -381,6 +385,7 @@ fn rest_catalog_dto_separates_configured_and_effective_simulation() {
             &configured,
             &map,
             &computed,
+            &registry,
         )],
     })
     .expect("configured catalog response serializes");
@@ -389,15 +394,19 @@ fn rest_catalog_dto_separates_configured_and_effective_simulation() {
     assert_eq!(configured_catalog["tags"][0]["value_source"], "real");
 
     assert!(
-        !CatalogTagEntry::from_runtime(&tag, &configured, &map, &computed).effective_simulation
+        !CatalogTagEntry::from_runtime(&tag, &configured, &map, &computed, &registry)
+            .effective_simulation
     );
-    assert!(!CatalogTagEntry::from_runtime(&tag, &stopped, &map, &computed).effective_simulation);
+    assert!(
+        !CatalogTagEntry::from_runtime(&tag, &stopped, &map, &computed, &registry)
+            .effective_simulation
+    );
     assert_eq!(
-        CatalogTagEntry::from_runtime(&tag, &configured, &map, &computed).value_source,
+        CatalogTagEntry::from_runtime(&tag, &configured, &map, &computed, &registry).value_source,
         "real"
     );
     assert_eq!(
-        CatalogTagEntry::from_runtime(&tag, &stopped, &map, &computed).value_source,
+        CatalogTagEntry::from_runtime(&tag, &stopped, &map, &computed, &registry).value_source,
         "real"
     );
     let stopped_catalog = serde_json::to_value(CatalogResponse {
@@ -405,7 +414,7 @@ fn rest_catalog_dto_separates_configured_and_effective_simulation() {
         run_id: stopped.run_id,
         collection_mode: stopped.mode.as_str().to_string(),
         tags: vec![CatalogTagEntry::from_runtime(
-            &tag, &stopped, &map, &computed,
+            &tag, &stopped, &map, &computed, &registry,
         )],
     })
     .expect("stopped catalog response serializes");
@@ -432,7 +441,7 @@ fn rest_catalog_dto_separates_configured_and_effective_simulation() {
         &crate::test_support::test_drivers().registry,
     ));
     assert!(
-        !CatalogTagEntry::from_runtime(&saved_simulation, &stopped, &map, &computed)
+        !CatalogTagEntry::from_runtime(&saved_simulation, &stopped, &map, &computed, &registry)
             .effective_simulation
     );
 }

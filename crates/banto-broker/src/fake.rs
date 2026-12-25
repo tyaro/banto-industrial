@@ -34,8 +34,8 @@ use std::time::Duration;
 use banto_driver_api::{
     AddressError, BoxFuture, Capabilities, ConnectContext, DataType, DriverAddress, DriverBase,
     DriverDescriptor, DriverEntry, DriverId, DriverRegistry, FatalError, FieldError, ItemError,
-    ReadQuality, Reading, Session, SessionDriver, Settings, TagKind, TagSpec, TogetherRead, Value,
-    WriteItem,
+    ReadQuality, Reading, Session, SessionDriver, Settings, TagKind, TagSpec, TogetherRead,
+    TogetherWrite, Value, WriteItem,
 };
 use tokio::sync::mpsc;
 
@@ -88,6 +88,7 @@ struct State {
     broken: bool,
     /// What `read_batch_together` does (the default has no contract).
     together: Together,
+    write_together: WriteTogether,
 }
 
 /// How the fake answers `read_batch_together`.
@@ -98,6 +99,20 @@ pub(crate) enum Together {
     NotOneRequest,
     /// Read like `read_batch` (logged as `R:` too).
     Fits,
+}
+
+/// How the fake answers `write_batch_together`.
+#[derive(Debug, Clone, Default)]
+pub(crate) enum WriteTogether {
+    #[default]
+    NoContract,
+    /// Give this answer without reading or writing, after asking `may_write`
+    /// if `asks`.
+    Answer { asks: bool, answer: TogetherWrite },
+    /// Read the items first if `reads` (logged as `R:`), ask `may_write`, and
+    /// write them like `write_batch` (logged as `W:`). An item error of the
+    /// write is `Uncertain`.
+    Fits { reads: bool },
 }
 
 /// The fake device - see the module doc. Cheap to clone (`Arc`); every clone
@@ -174,6 +189,11 @@ impl FakePlc {
     /// What `read_batch_together` does from now on.
     pub(crate) fn set_together(&self, together: Together) {
         self.lock().together = together;
+    }
+
+    /// What `write_batch_together` does from now on.
+    pub(crate) fn set_write_together(&self, write_together: WriteTogether) {
+        self.lock().write_together = write_together;
     }
 
     fn log_call<'a>(&self, kind: &str, addresses: impl Iterator<Item = &'a str>) {
@@ -414,6 +434,42 @@ impl Session for FakeSession {
                 results.pop();
             }
             Ok(results)
+        })
+    }
+
+    fn write_batch_together<'a>(
+        &'a mut self,
+        items: &'a [WriteItem],
+        may_write: &'a mut (dyn FnMut() -> bool + Send),
+    ) -> BoxFuture<'a, Result<Option<TogetherWrite>, FatalError>> {
+        let behaviour = self.plc.lock().write_together.clone();
+        Box::pin(async move {
+            let reads = match behaviour {
+                WriteTogether::NoContract => return Ok(None),
+                WriteTogether::Answer { asks, answer } => {
+                    if asks {
+                        may_write();
+                    }
+                    return Ok(Some(answer));
+                }
+                WriteTogether::Fits { reads } => reads,
+            };
+            if reads {
+                let specs: Vec<TagSpec> = items.iter().map(|i| i.spec.clone()).collect();
+                self.read_batch(&specs).await?;
+            }
+            if !may_write() {
+                return Ok(Some(TogetherWrite::Held));
+            }
+            let failed = self
+                .write_batch(items)
+                .await?
+                .into_iter()
+                .find_map(Result::err);
+            Ok(Some(match failed {
+                Some(error) => TogetherWrite::Uncertain(error),
+                None => TogetherWrite::Written,
+            }))
         })
     }
 

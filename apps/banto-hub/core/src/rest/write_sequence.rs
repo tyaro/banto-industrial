@@ -14,9 +14,9 @@ use crate::api_keys::HubScopeChecks;
 use crate::write_path::sequence::{
     execute_write_sequence, SequenceEntry, SequenceInvalid, SequenceReport, SequenceRequest,
 };
-use crate::write_path::{ExternalChannel, WriteDeps, WriteMeta};
+use crate::write_path::{ExternalChannel, RequestedValue, WriteDeps, WriteMeta};
 
-/// タグと値の組(`writes` の 1 件と `only_if`)。
+/// タグと値の組(`writes` の 1 件と `only_if`)。1 回の要求で書く口も使う。
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct SequenceTagValue {
@@ -109,14 +109,54 @@ impl From<SequenceReport> for WriteSequenceResponse {
 
 /// 終了中の 503。共用の応答には `error` が無く、呼び手(`banto-tagclient`)が「何も
 /// 送っていない」と判別できないので、この口は機械コードを付ける。
-fn shutting_down() -> Response {
+pub(super) fn shutting_down() -> Response {
     let body = serde_json::json!({ "error": "shutting_down", "detail": "Hub の終了中です" });
     (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response()
 }
 
-fn invalid_response(invalid: SequenceInvalid) -> Response {
+pub(super) fn invalid_response(invalid: SequenceInvalid) -> Response {
     let body = serde_json::json!({ "error": invalid.error, "detail": invalid.detail });
     (StatusCode::UNPROCESSABLE_ENTITY, Json(body)).into_response()
+}
+
+impl SequenceTagValue {
+    pub(super) fn into_pair(self) -> (String, Option<RequestedValue>) {
+        let value = parse_requested_value(&self.v);
+        (self.tag, value)
+    }
+}
+
+/// 1 件でも書込みのスコープが無ければ、まとめ書きと同じく全体を断る応答。足りない件は
+/// 監査に残す。
+pub(super) fn missing_scope_response<'a>(
+    state: &WriteState,
+    ctx: &ApiKeyContext,
+    tags: impl Iterator<Item = &'a str>,
+    meta: &WriteMeta,
+) -> Option<Response> {
+    let mut scope_missing = false;
+    for tag in tags.filter(|tag| !ctx.has_write_scope(tag)) {
+        scope_missing = true;
+        crate::write_path::record_missing_write_scope(
+            state.manager.as_ref(),
+            &state.write_audit,
+            ctx,
+            ExternalChannel::Rest,
+            tag,
+            meta,
+        );
+    }
+    scope_missing.then(missing_write_scope_response)
+}
+
+/// 切り離した書込みのタスクが panic した。
+pub(super) fn aborted_response(err: tokio::task::JoinError) -> Response {
+    eprintln!("banto-hub: 書込みの処理が異常終了しました: {err}");
+    let body = serde_json::json!({
+        "error": "internal",
+        "detail": "書込みの処理が異常終了しました。書けたかどうかは監査と読取りで確かめてください",
+    });
+    (StatusCode::INTERNAL_SERVER_ERROR, Json(body)).into_response()
 }
 
 /// `POST /api/v1/values/sequence` - 要求の順に 1 件ずつ書き、失敗したら止める。
@@ -152,33 +192,19 @@ pub(super) async fn v1_write_values_sequence(
             return (StatusCode::UNPROCESSABLE_ENTITY, Json(rejection.to_json())).into_response()
         }
     };
-    let pair = |entry: SequenceTagValue| {
-        let value = parse_requested_value(&entry.v);
-        (entry.tag, value)
-    };
     let request = match SequenceRequest::new(
-        body.writes.into_iter().map(pair).collect(),
-        body.only_if.map(pair),
+        body.writes
+            .into_iter()
+            .map(SequenceTagValue::into_pair)
+            .collect(),
+        body.only_if.map(SequenceTagValue::into_pair),
     ) {
         Ok(request) => request,
         Err(invalid) => return invalid_response(invalid),
     };
 
-    // 1 件でもスコープが無ければ、まとめ書きと同じく全体を断り、足りない件を監査に残す。
-    let mut scope_missing = false;
-    for tag in request.write_tags().filter(|tag| !ctx.has_write_scope(tag)) {
-        scope_missing = true;
-        crate::write_path::record_missing_write_scope(
-            state.manager.as_ref(),
-            &state.write_audit,
-            &ctx,
-            ExternalChannel::Rest,
-            tag,
-            &meta,
-        );
-    }
-    if scope_missing {
-        return missing_write_scope_response();
+    if let Some(refused) = missing_scope_response(&state, &ctx, request.write_tags(), &meta) {
+        return refused;
     }
     if request
         .condition_tag()
@@ -204,13 +230,6 @@ pub(super) async fn v1_write_values_sequence(
     match run.await {
         Ok(Ok(report)) => Json(WriteSequenceResponse::from(report)).into_response(),
         Ok(Err(invalid)) => invalid_response(invalid),
-        Err(err) => {
-            eprintln!("banto-hub: 順番書きの処理が異常終了しました: {err}");
-            let body = serde_json::json!({
-                "error": "internal",
-                "detail": "書込みの処理が異常終了しました。書けたかどうかは監査と読取りで確かめてください",
-            });
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(body)).into_response()
-        }
+        Err(err) => aborted_response(err),
     }
 }

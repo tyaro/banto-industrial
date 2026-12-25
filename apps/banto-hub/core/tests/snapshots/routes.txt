@@ -127,6 +127,7 @@ POST /api/v1/ingest/{id}/values
 POST /api/v1/values/batch
 POST /api/v1/values/read-now
 POST /api/v1/values/sequence
+POST /api/v1/values/write-together
 POST /api/v1/values/{tag}
 POST /api/word-blocks
 POST /api/write-audit/list

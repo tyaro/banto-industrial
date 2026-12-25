@@ -142,6 +142,10 @@ async fn heartbeats_list_is_all_for_admin_and_scope_filtered_for_api_keys() {
             "/api/v1/values/sequence",
             json!({"writes":[{"tag":"hb-line.g.alive2","v":1}]}),
         ),
+        (
+            "/api/v1/values/write-together",
+            json!({"writes":[{"tag":"hb-line.g.alive2","v":1}]}),
+        ),
     ] {
         let (status, result) = admin_post(router, url, reader["key"].as_str().unwrap(), body).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{result}");

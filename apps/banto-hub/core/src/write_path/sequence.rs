@@ -3,49 +3,27 @@
 //!
 //! 関門・監査の行・送る項目の組み立て・結果の分類は、まとめ書き
 //! ([`super::execute_write_batch`])と同じ関数を使い、ここには実装しない。ここが持つのは
-//! 順番書きだけの規則: 要求の形([`SequenceRequest::new`])、全件が同じ 1 つの PLC 接続で
-//! あること、先頭の条件(`only_if`)の解決、全件の監査の行を作ってから送ること、
-//! 「送っていない」件の区別。順番と停止そのものは broker の 1 ジョブ
+//! 順番書きだけの規則: 先頭の条件(`only_if`)の解決と、「送っていない」件の区別。要求の形・
+//! 全件が同じ 1 つの PLC 接続であること・全件の監査の行を作ってから送ることは、1 回の要求で
+//! 書く口([`super::together`])と共用する([`super::group`])。順番と停止そのものは broker の 1 ジョブ
 //! (`BrokerHandle::write_sequence`)が守る。受理の後に書込みの受付停止か Hub の終了が始まったら、
 //! まだ送っていない件は送らない([`send_gate`])。
 //!
 //! キーのスコープ(`write:{tag}` と条件のタグの読取り)は、単票・まとめ書きと同じく
 //! 口の側([`crate::rest`])が先に確かめる。
 
-use std::sync::Arc;
+use banto_broker::{NotSentReason, SequenceGuard, SequenceItem};
 
-use banto_broker::{NotSentReason, SendGate, SendRefusal, SequenceGuard, SequenceItem};
-
+use super::group::{
+    build_items, check_writes, insert_rows, not_sent_text, same_connection, send_gate,
+    settle_not_sent, settle_row, Refusal, CONNECTION_MISMATCH, NOT_PLC_BACKED,
+};
 use super::*;
-use crate::detached::DetachedTasks;
-use crate::write_control::WriteAdmission;
+
+pub use super::group::GroupInvalid as SequenceInvalid;
 
 /// 1 回の要求の `writes` の上限。1 件ずつ送る間、同じ接続の収集も待つので小さくする。
 pub const MAX_SEQUENCE_WRITES: usize = 16;
-
-/// 要求の形の誤り(REST: 422)。監査に残さず、何も送らない。
-#[derive(Debug, Clone, PartialEq)]
-pub struct SequenceInvalid {
-    pub error: &'static str,
-    pub detail: String,
-}
-
-impl SequenceInvalid {
-    fn new(error: &'static str, detail: impl Into<String>) -> Self {
-        Self {
-            error,
-            detail: detail.into(),
-        }
-    }
-
-    /// `only_if` の値が合わない。語は書込みの値の誤りと同じ。
-    fn condition_value(rejection: &WriteRejection) -> Self {
-        let detail = rejection
-            .detail()
-            .unwrap_or_else(|| "値の型が合いません".to_string());
-        Self::new(rejection.rest_error_code(), format!("only_if: {detail}"))
-    }
-}
 
 /// 形を確かめた要求。
 #[derive(Debug, Clone, PartialEq)]
@@ -61,27 +39,12 @@ impl SequenceRequest {
         writes: Vec<(String, Option<RequestedValue>)>,
         only_if: Option<(String, Option<RequestedValue>)>,
     ) -> Result<Self, SequenceInvalid> {
-        if writes.is_empty() || writes.len() > MAX_SEQUENCE_WRITES {
-            return Err(SequenceInvalid::new(
-                "invalid_sequence",
-                format!("writes は 1〜{MAX_SEQUENCE_WRITES} 件にしてください"),
-            ));
-        }
-        for (index, (tag, _)) in writes.iter().enumerate() {
-            if writes[..index].iter().any(|(earlier, _)| earlier == tag) {
-                return Err(SequenceInvalid::new(
-                    "duplicate_tag_in_batch",
-                    format!("writes の中でタグ '{tag}' が重複しています"),
-                ));
-            }
-        }
+        check_writes(&writes, MAX_SEQUENCE_WRITES, "invalid_sequence")?;
         let only_if = match only_if {
             None => None,
             Some((tag, Some(value))) => Some((tag, value)),
             Some((_, None)) => {
-                return Err(SequenceInvalid::condition_value(
-                    &WriteRejection::UnsupportedValueType(None),
-                ))
+                return Err(condition_value(&WriteRejection::UnsupportedValueType(None)))
             }
         };
         Ok(Self { writes, only_if })
@@ -157,35 +120,6 @@ pub struct SequenceReport {
     pub writes: Vec<SequenceEntry>,
 }
 
-/// 何も送らずに断る、全体の理由。
-struct Refusal {
-    error: &'static str,
-    detail: Option<String>,
-}
-
-impl Refusal {
-    fn new(error: &'static str, detail: &str) -> Self {
-        Self {
-            error,
-            detail: Some(detail.to_string()),
-        }
-    }
-
-    /// 監査の `detail` に書く理由。
-    fn text(&self) -> &str {
-        self.detail.as_deref().unwrap_or(self.error)
-    }
-}
-
-impl From<WriteRejection> for Refusal {
-    fn from(rejection: WriteRejection) -> Self {
-        Self {
-            error: rejection.rest_error_code(),
-            detail: rejection.detail(),
-        }
-    }
-}
-
 enum GuardError {
     Invalid(SequenceInvalid),
     Refused(Refusal),
@@ -197,16 +131,20 @@ impl From<WriteRejection> for GuardError {
     }
 }
 
+/// `only_if` の値が合わない。語は書込みの値の誤りと同じ。
+fn condition_value(rejection: &WriteRejection) -> SequenceInvalid {
+    let detail = rejection
+        .detail()
+        .unwrap_or_else(|| "値の型が合いません".to_string());
+    SequenceInvalid::new(rejection.rest_error_code(), format!("only_if: {detail}"))
+}
+
 /// 公開を応答の前に確かめ直すための、解決した条件のタグ。
 struct ResolvedGuard {
     tag: String,
     ids: (i64, i64, i64),
     guard: SequenceGuard,
 }
-
-const NOT_PLC_BACKED: &str = "not_plc_backed";
-const CONNECTION_MISMATCH: &str = "connection_mismatch";
-const SHUTTING_DOWN: &str = "shutting_down";
 
 /// 順番書きの本体。`Err` は要求の形の誤り(条件の型は catalog を引いて初めて分かる)。
 ///
@@ -281,42 +219,27 @@ pub async fn execute_write_sequence(
     };
 
     // log-before-write: 全件の行ができるまで何も送らない。
-    for (entry, p) in entries.iter_mut().zip(&prepared) {
-        let row = p.audit_row(key, WriteAuditResult::Ok, &claim);
-        match deps.write_audit.insert_pending(&row).await {
-            Ok(id) => {
-                entry.audit_id = Some(id);
-                #[cfg(test)]
-                test_hooks::after_verify(&format!("sequence-row:{:p}", deps.manager)).await;
-            }
-            Err(err) => {
-                eprintln!("banto-hub: 書き込み監査(log-before-write、順番書き)の記録に失敗しました: {err}");
-                let refusal = Refusal::new(
-                    WriteRejection::AuditWriteFailed.rest_error_code(),
-                    "監査の行を作れませんでした",
-                );
-                return Ok(refuse_audited(deps, entries, &prepared, refusal).await);
-            }
-        }
+    let ids = entries.iter_mut().map(|entry| &mut entry.audit_id);
+    let hook = "sequence-row";
+    if let Err(refusal) = insert_rows(deps, key, &prepared, &claim, ids, hook).await {
+        return Ok(refuse_audited(deps, entries, &prepared, refusal).await);
     }
 
-    let mut items = Vec::with_capacity(prepared.len());
-    for (index, p) in prepared.iter().enumerate() {
-        match p.build_item(deps.manager.registry(), &conn) {
-            Ok(item) => items.push(item),
-            Err(rejection) => {
-                for (other, entry) in entries.iter_mut().enumerate() {
-                    entry.refuse(if other == index {
-                        &rejection
-                    } else {
-                        &WriteRejection::BatchAborted
-                    });
-                }
-                settle_not_sent(deps, &entries, &prepared, Refusal::from(rejection).text()).await;
-                return Ok(rejected(entries));
+    let items = match build_items(deps, &prepared, &conn) {
+        Ok(items) => items,
+        Err((index, rejection)) => {
+            for (other, entry) in entries.iter_mut().enumerate() {
+                entry.refuse(if other == index {
+                    &rejection
+                } else {
+                    &WriteRejection::BatchAborted
+                });
             }
+            let refusal = Refusal::from(rejection);
+            settle_not_sent(deps, audit_ids(&entries), &prepared, &refusal).await;
+            return Ok(rejected(entries));
         }
-    }
+    };
 
     // T15-4: 新しいセッションは張らない(`super` の doc)。
     let Some(handle) = deps.manager.write_broker_handle_peek(conn.id) else {
@@ -360,25 +283,6 @@ pub async fn execute_write_sequence(
     Ok(report)
 }
 
-/// 送る直前の確認: 控えた受付が続いていて、Hub の終了が始まっていないこと。
-fn send_gate(admission: WriteAdmission, detached: DetachedTasks) -> SendGate {
-    Arc::new(move || {
-        if !admission.is_current() {
-            return Err(SendRefusal {
-                code: WriteRejection::WritesDisabled.rest_error_code(),
-                detail: "書込みの受付が停止されました".into(),
-            });
-        }
-        if detached.is_closed() {
-            return Err(SendRefusal {
-                code: SHUTTING_DOWN,
-                detail: "Hub の終了が始まりました".into(),
-            });
-        }
-        Ok(())
-    })
-}
-
 impl SequenceEntry {
     /// 送る前の拒否(状態は `not_sent` のまま、理由だけ付ける)。
     fn refuse(&mut self, rejection: &WriteRejection) {
@@ -412,26 +316,6 @@ impl SequenceEntry {
             }
         }
     }
-}
-
-/// 全件が PLC タグで、同じ接続であること。
-fn same_connection(prepared: &[PreparedWrite]) -> Result<&banto_tags::PlcConnection, Refusal> {
-    let mut first: Option<&banto_tags::PlcConnection> = None;
-    for p in prepared {
-        let Some(conn) = &p.conn else {
-            return Err(Refusal::new(
-                NOT_PLC_BACKED,
-                &format!("'{}' は PLC のタグではありません", p.tag_name),
-            ));
-        };
-        if first.get_or_insert(conn).id != conn.id {
-            return Err(Refusal::new(
-                CONNECTION_MISMATCH,
-                "writes は全部、同じ 1 つの PLC 接続のタグにしてください",
-            ));
-        }
-    }
-    Ok(first.expect("SequenceRequest has at least one write"))
 }
 
 /// `only_if` を、書込みと同じ公開範囲・同じ接続の、生の値の比較にする。書込み可は求めない。
@@ -500,7 +384,7 @@ async fn resolve_guard(
             "only_if で比べられるのは、bit と、スケーリングの無い 16・32 bit の整数のタグだけです",
         )));
     }
-    let invalid = |rejection| GuardError::Invalid(SequenceInvalid::condition_value(&rejection));
+    let invalid = |rejection| GuardError::Invalid(condition_value(&rejection));
     let expected = match convert_value(&entry, requested).map_err(invalid)? {
         ConvertedValue::Numeric(DataType::Bit, value) => Value::Bit(value != 0.0),
         ConvertedValue::Numeric(data_type, value) => {
@@ -571,10 +455,6 @@ fn reason_text(reason: &NotSentReason) -> String {
     }
 }
 
-fn not_sent_text(reason: &str) -> String {
-    format!("送っていません: {reason}")
-}
-
 /// 何も送らなかった結果。理由は件ごとにある。
 fn rejected(writes: Vec<SequenceEntry>) -> SequenceReport {
     SequenceReport {
@@ -595,6 +475,10 @@ fn refused(writes: Vec<SequenceEntry>, refusal: Refusal) -> SequenceReport {
     }
 }
 
+fn audit_ids(entries: &[SequenceEntry]) -> impl Iterator<Item = Option<i64>> + '_ {
+    entries.iter().map(|entry| entry.audit_id)
+}
+
 /// [`refused`] に加えて、もう作った監査の行を確定する。
 async fn refuse_audited(
     deps: &WriteDeps<'_>,
@@ -602,44 +486,6 @@ async fn refuse_audited(
     prepared: &[PreparedWrite],
     refusal: Refusal,
 ) -> SequenceReport {
-    settle_not_sent(deps, &entries, prepared, refusal.text()).await;
+    settle_not_sent(deps, audit_ids(&entries), prepared, &refusal).await;
     refused(entries, refusal)
-}
-
-async fn settle_not_sent(
-    deps: &WriteDeps<'_>,
-    entries: &[SequenceEntry],
-    prepared: &[PreparedWrite],
-    reason: &str,
-) {
-    let text = not_sent_text(reason);
-    for (entry, p) in entries.iter().zip(prepared) {
-        settle_row(
-            deps,
-            entry.audit_id,
-            p,
-            WriteAuditResult::Failed,
-            Some(&text),
-        )
-        .await;
-    }
-}
-
-/// 監査の行を確定する。行が無い件(作れなかった後)は何もしない。
-async fn settle_row(
-    deps: &WriteDeps<'_>,
-    audit_id: Option<i64>,
-    p: &PreparedWrite,
-    result: WriteAuditResult,
-    failure: Option<&str>,
-) {
-    let Some(audit_id) = audit_id else { return };
-    let detail = write_target_detail(p.target, failure);
-    if let Err(err) = deps
-        .write_audit
-        .set_result(audit_id, result, detail.as_deref())
-        .await
-    {
-        eprintln!("banto-hub: 書き込み監査の確定(順番書き)に失敗しました: {err}");
-    }
 }

@@ -640,6 +640,7 @@ struct AdminCatalogTagEntry {
     configured_simulation: bool,
     effective_simulation: bool,
     value_source: String,
+    write_together: bool,
 }
 
 impl From<CatalogTagEntry> for AdminCatalogTagEntry {
@@ -665,6 +666,7 @@ impl From<CatalogTagEntry> for AdminCatalogTagEntry {
             configured_simulation: entry.configured_simulation,
             effective_simulation: entry.effective_simulation,
             value_source: entry.value_source,
+            write_together: entry.write_together,
         }
     }
 }

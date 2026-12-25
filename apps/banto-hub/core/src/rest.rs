@@ -280,6 +280,7 @@ mod tag_space;
 mod word_range;
 mod write;
 mod write_sequence;
+mod write_together;
 use admin_status::{
     __path_v1_events, admin_status_router, admin_tag_stream_router, v1_events, EventEntry,
     EventsResponse, ADMIN_TAG_STREAM_PATH,
@@ -314,6 +315,10 @@ use write::{
 use write_sequence::{
     __path_v1_write_values_sequence, v1_write_values_sequence, SequenceEntryResponse,
     SequenceTagValue, WriteSequenceRequest, WriteSequenceResponse,
+};
+use write_together::{
+    __path_v1_write_values_together, v1_write_values_together, TogetherEntryResponse,
+    WriteTogetherRequest, WriteTogetherResponse,
 };
 
 // 式チェック・関数表（#342）、OpenAPI（`ApiDoc`）、ローカル管理モード/ロックダウンは
