@@ -218,7 +218,7 @@ pub(crate) async fn send_write(
 
 /// Read at most [`MAX_ERROR_BODY_BYTES`] of the body. `None` when it could not
 /// be read or was larger than the limit.
-async fn read_limited_body(response: &mut reqwest::Response) -> Option<Vec<u8>> {
+pub(crate) async fn read_limited_body(response: &mut reqwest::Response) -> Option<Vec<u8>> {
     let mut buffer = Vec::new();
     loop {
         match response.chunk().await {

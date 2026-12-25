@@ -11,6 +11,7 @@ use crate::endpoint::Endpoint;
 use crate::error::{Error, ErrorKind, Result};
 use crate::handle::{validate_start_requests, TagClientHandle};
 use crate::pinned_tls::PinnedHubTls;
+use crate::read_now::ReadNowValue;
 use crate::secret::SecretApiKey;
 use crate::types::{CatalogSnapshot, HubStatus, ValuesSnapshot};
 use crate::write::{send_write, validate_write_name, RequestedValue, WriteOptions, WriteReceipt};
@@ -292,6 +293,39 @@ impl RestClient {
             &options,
         )
         .await
+    }
+
+    /// Have the Hub read one tag from the device now (#1670,
+    /// `GET /api/v1/values/{external_name}/read-now`), without its collection
+    /// cache. One request, never retried. The name is checked as for
+    /// [`Self::write_tag`] ([`ErrorKind::InvalidTagSelection`], nothing sent).
+    /// Only [`Self::with_request_timeout`] bounds the wait.
+    ///
+    /// **Ordering**: a read-now issued after [`Self::write_tag`] returned `Ok`
+    /// returns a value read from the PLC later than that write, when both tags
+    /// are on the same connection of the same Hub. It does **not** promise
+    /// that the value equals what was written, that the PLC program has
+    /// already reacted to the write, anything after
+    /// [`ErrorKind::WriteUncertain`], anything for a concurrent write or a
+    /// write through another connection or Hub, or anything when the tag's
+    /// connection or address was changed in between. See the
+    /// [`crate::read_now`] module doc.
+    ///
+    /// The returned `t` is the Hub's clock when it built the response, not the
+    /// PLC's sampling time, and two read-nows are not one instant.
+    ///
+    /// [`ErrorKind::InvalidTagSelection`]: crate::ErrorKind::InvalidTagSelection
+    /// [`ErrorKind::WriteUncertain`]: crate::ErrorKind::WriteUncertain
+    pub async fn read_tag_now(&self, external_name: &str) -> Result<ReadNowValue> {
+        validate_write_name(external_name)?;
+        let url = self.endpoint.read_now_url(external_name);
+        let response = self
+            .secret
+            .apply_authorization(self.http.get(url))
+            .send()
+            .await
+            .map_err(|error| self.log_send_failure("read_tag_now", &error))?;
+        crate::read_now::handle_response(&self.endpoint, external_name, response).await
     }
 
     /// Connect the stream using this client's endpoint and secret.

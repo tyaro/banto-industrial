@@ -33,6 +33,10 @@
 //! because the Hub version string cannot tell whether the #1201 write contract
 //! is available (an older Hub omits `capabilities`, which means unsupported).
 //!
+//! [`RestClient::read_tag_now`] (#1670) has the Hub read one tag from the
+//! device now, bypassing its collection cache; the [`read_now`] module doc
+//! says what that does and does not guarantee after a write.
+//!
 //! [`RestClient::write_tag`] is deliberately independent of `worker.rs`'s
 //! reconnect/backoff supervisor: it is a single request that never retries
 //! automatically (2026-09-01 owner decision), because resending a write the
@@ -90,6 +94,7 @@ pub mod endpoint;
 pub mod error;
 mod handle;
 mod pinned_tls;
+pub mod read_now;
 pub mod rest;
 pub mod secret;
 #[cfg(test)]
@@ -111,6 +116,7 @@ pub use endpoint::{Endpoint, RestUrls};
 pub use error::{Error, ErrorKind, Result, WriteErrorDetail};
 pub use handle::TagClientHandle;
 pub use pinned_tls::PinnedHubTls;
+pub use read_now::{ReadNowValue, ReadValue};
 pub use rest::RestClient;
 pub use secret::{SecretApiKey, SecretError};
 pub use types::{

@@ -1,7 +1,7 @@
 # banto-tagclient 設計
 
 作成日: 2026-08-29
-状態: **2026-12-05: ChronoGazer は #1324 段 5 で banto-tagclient の利用者ではなくなった（Hub 経由のつなぎを消し、OPC UA に替えた）。以下の ChronoGazer の記述は alpha.6 までの記録。利用者は Hub のシェルの health probe・Sink・SCADA の設計。2026-11-26: Live・Unbound の間はアプリ層の `ping` で接続の生存を見張り、期限までに何も受信が無ければ切って再接続に乗せる（`RestClient::with_liveness`、既定 10 秒・5 秒、#1294）。2026-11-26: 書込みの `Err` から Hub の理由の code・`audit_id`・`correlation_id` を読めるようにし（`WriteErrorDetail`、`Error` は `Copy` でなくなった）、502 `write_failed` を新設の `ErrorKind::WriteFailed` に分けた（#1293）。2026-11-19: §4.4 の書込みを SCADA 向けの契約に合わせて実装した（#1202）。2026-11-18: §4.4 の書込みに SCADA 向けの変更（#1177、2026-11-18 オーナー決定、tag-server-design.md §6.6）を足した。#682（2026-10-31〜11-01、PR-1〜PR-3 で実装。§3.1・§4・§5 は反映済み）: 部分 Binding 解決（未解決名があっても解決できた名前だけで購読し、未解決は個別診断）と、同一世代の catalog / 解決結果 / current を 1 つの snapshot で公開する契約拡張は [banto-tagclient-partial-binding-design.md](banto-tagclient-partial-binding-design.md) が正。本書と食い違う所があれば同書を正とする。**
+状態: **2026-12-25: PLC からその場で読む `RestClient::read_tag_now` を足し、書込みとの順序の契約を書いた（§4.6、#1670）。2026-12-05: ChronoGazer は #1324 段 5 で banto-tagclient の利用者ではなくなった（Hub 経由のつなぎを消し、OPC UA に替えた）。以下の ChronoGazer の記述は alpha.6 までの記録。利用者は Hub のシェルの health probe・Sink・SCADA の設計。2026-11-26: Live・Unbound の間はアプリ層の `ping` で接続の生存を見張り、期限までに何も受信が無ければ切って再接続に乗せる（`RestClient::with_liveness`、既定 10 秒・5 秒、#1294）。2026-11-26: 書込みの `Err` から Hub の理由の code・`audit_id`・`correlation_id` を読めるようにし（`WriteErrorDetail`、`Error` は `Copy` でなくなった）、502 `write_failed` を新設の `ErrorKind::WriteFailed` に分けた（#1293）。2026-11-19: §4.4 の書込みを SCADA 向けの契約に合わせて実装した（#1202）。2026-11-18: §4.4 の書込みに SCADA 向けの変更（#1177、2026-11-18 オーナー決定、tag-server-design.md §6.6）を足した。#682（2026-10-31〜11-01、PR-1〜PR-3 で実装。§3.1・§4・§5 は反映済み）: 部分 Binding 解決（未解決名があっても解決できた名前だけで購読し、未解決は個別診断）と、同一世代の catalog / 解決結果 / current を 1 つの snapshot で公開する契約拡張は [banto-tagclient-partial-binding-design.md](banto-tagclient-partial-binding-design.md) が正。本書と食い違う所があれば同書を正とする。**
 **2026-09-30 オーナー決定（docs/scada/scada-design.md §9.6）で、bindingと書き込みの同一性を
 Hub内部の数値ID（`StableTagId`）から外部名（`external_name`）に変更した（§3.1・§4.4。
 SDKと呼び出し側は追従済み）。改名でbindingがunresolvedになるのは仕様。**
@@ -220,6 +220,8 @@ impl RestClient {
 	// W1（2026-09-01、Issue #123）: 単一タグ書き込み。§4.4参照。
 	// 2026-09-30: 外部名で書く（catalogは取得しない）。
 	pub async fn write_tag(&self, external_name: &str, value: RequestedValue) -> Result<()>;
+	// #1670: 収集を待たず PLC から読む。§4.6参照。
+	pub async fn read_tag_now(&self, external_name: &str) -> Result<ReadNowValue>;
 	pub fn start(self, requests: Vec<BindingRequest>) -> Result<TagClientHandle>;
 }
 
@@ -422,13 +424,76 @@ log-before-write）と衝突する。監査行をバッチ単位でまとめる�
   書き込み完了で成功を返すが、Hub の current 値は**次回ポーリングで更新される**。
   収集周期が 1000ms なら最大1周期ぶん遅れるため、書き込み → 即読み戻しで一致を
   期待する検証は失敗する。読み戻しは収集周期を跨いで行う（`real_hub_smoke` は
-  この前提で待ち時間を入れている）。
+  この前提で待ち時間を入れている）。収集周期を待たずに PLC の値を読むには
+  `read_tag_now`（§4.6）を使う。
 - **書き込みは自動リトライしない**（§4.4）。PLC の観点から書き込みは冪等でなく、
   再送は二重書き込みになる。タイムアウト等で結果が不明なときの再試行判断は
   利用側が値を読み戻して行う。読み戻しには上記の周期遅れが効く。
 - **生存信号（ハートビート）も `write_tag` で書く。** 専用の口は無く、Hub のタグの設定だけで
   決まる。周期・失敗したときの扱い・まとめ書きに混ぜない理由は
   [hub-heartbeat-write-design.md §11](../hub/hub-heartbeat-write-design.md#11-利用側のアプリへの説明段-32026-12-17)。
+
+### 4.6 その場読み `read_tag_now`（#1670、2026-12-25）
+
+`GET /api/v1/values/{external_name}/read-now` を呼び、Hub の収集キャッシュを使わず PLC から読む。
+1 回の呼び出しは 1 要求で、自動の再試行はしない。worker の再接続とは別の経路。
+複数タグの一括読みと、ワード列の範囲読みは無い。
+
+```rust
+pub async fn read_tag_now(&self, external_name: &str) -> Result<ReadNowValue>;
+
+pub struct ReadNowValue { /* value() -> &ReadValue, t() -> i64 */ } // non_exhaustive
+pub enum ReadValue { Num(f64), Bool(bool), Text(String) }           // non_exhaustive
+```
+
+- 名前の検査は `write_tag` と同じ。空・空白だけ・カンマ入りは、送る前に `InvalidTagSelection`。
+- 待ち時間の上限は `with_request_timeout` を使ったときだけ付く。
+- 200 の本文は 1 MiB まで読む。`tag` が要求と違う、`v` が数値・真偽・文字列以外、`q` が `good` 以外、
+  `t` が無い、JSON でない、上限を超える場合は `ProtocolError`。本文の途中の切断と時間切れは `Transport`。
+  値はログに出さない。
+
+失敗の分類（コードは失敗の本文の `error`。404 だけは `kind` も見る。Hub は無いタグを
+`{"kind":"not_found",...}` で返すため）:
+
+| ステータス              | コード                                                      | `ErrorKind`        |
+| ----------------------- | ----------------------------------------------------------- | ------------------ |
+| 401                     | -                                                           | `Unauthorized`     |
+| 403                     | `key_tripped`                                               | `KeyTripped`       |
+| 403                     | 上記以外・読めない                                          | `ReadForbidden`    |
+| 404                     | `not_found`                                                 | `ReadNotFound`     |
+| 404                     | 上記以外・読めない（経路の無い古い Hub、プロキシ）          | `ProtocolError`    |
+| 422                     | `not_plc_backed` / `invalid_address` / `invalid_word_range` | `ReadNotSupported` |
+| 501                     | `read_unsupported_protocol`                                 | `ReadNotSupported` |
+| 422 / 501               | 上記以外・読めない                                          | `ProtocolError`    |
+| 503                     | `no_session`                                                | `ReadUnavailable`  |
+| 503                     | 上記以外・読めない                                          | `Transport`        |
+| 502                     | `read_failed`                                               | `ReadFailed`       |
+| 502                     | 上記以外・読めない                                          | `Transport`        |
+| 429・500・504・他の 5xx | -                                                           | `Transport`        |
+| リダイレクト            | -                                                           | `InvalidEndpoint`  |
+| 上記以外                | -                                                           | `ProtocolError`    |
+
+ワード列は範囲なしで読めないので、`invalid_word_range` で `ReadNotSupported` になる。
+
+**書込みとの順序の契約**:
+
+**書込みの成功（200、`write_tag` が `Ok`）を受け取ってから出した read-now は、その書込みより後に
+PLC から読んだ値を返す。書いたタグと読むタグが、同じ Hub の同じ接続にある場合に限る。**
+根拠: Hub の broker は接続ごとに 1 タスクで、ジョブを到着順に 1 件ずつ、応答まで待って処理する。
+read-now は収集のキャッシュを使わず、OPC UA の購読方式の接続でも直接 Read（maxAge 0）する。
+
+約束しないこと:
+
+1. 書いた値と同じ値が返ること（PLC のプログラムや別の書き手が間に変えることがある）。
+2. PLC のプログラムが書込みに反応し終えていること。指示の bit を書いた直後の状態の bit は、
+   次のスキャンの前なら古いまま。時間をおいて読み直すのは呼出側。
+3. `WriteUncertain` の後の順序（遅れて届いた書込みが、read-now の後に効くことがある）。
+4. 書込みと並行に出した read-now、別の接続・別の Hub を通る書込み。
+5. 間に Hub の設定（タグの接続・アドレス）が変わったとき。同じ名前でも別の場所を読むことがある。
+
+`t` は Hub が読み終えて応答を作った時刻（Hub の時計、ミリ秒 epoch）で、PLC が値を採った時刻では
+ない。購読の値の `t`（採取時刻）とは意味が違う。1 件ずつの読取りなので、2 つのタグの read-now は
+同じ瞬間の値ではない。モードの複数の bit を 1 件ずつ読んで食い違ったら、反映の成功と判断しない。
 
 ## 5. 状態機械と再接続
 

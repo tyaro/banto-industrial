@@ -83,6 +83,8 @@ banto-driver-opcua = { path = "../../../crates/banto-driver-opcua" }
 banto-driver-conformance = { path = "../../../crates/banto-driver-conformance", version = "0.3.0" }
 banto-opcua-server = { workspace = true }
 banto-api-keys = { path = "../../../crates/banto-api-keys" }
+# #1670: `tests/t20_read_now.rs` が SDK の write → read-now を実物の Hub に通す。
+banto-tagclient = { path = "../../../crates/banto-tagclient" }
 sha2 = { workspace = true }
 tempfile = "3"
 # H2: `tests/t12_slmp_wasm_clock` が時計合わせに渡す現地時刻を差し替える（core と

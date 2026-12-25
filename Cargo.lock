@@ -1223,6 +1223,7 @@ dependencies = [
  "banto-plc-write",
  "banto-safe-root",
  "banto-server",
+ "banto-tagclient",
  "banto-tags",
  "banto-tstore",
  "chrono",

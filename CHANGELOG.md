@@ -4,6 +4,14 @@ banto-industrial のリリースノート。日付は JST。バージョンは [
 
 ## 未リリース
 
+利用側のアプリ向けの SDK（`banto-tagclient`）に PLC からその場で読む口を、警報サーバーに種別ごとに履歴を引く口を足しました。Hub の変更はありません。
+
+### banto-tagclient
+
+追加
+
+- `RestClient::read_tag_now` で、収集を待たずに 1 タグを PLC から読めます。書込みの成功を受け取った後に呼ぶと、同じ Hub の同じ接続では、その書込みより後の値が返ります。PLC のプログラムが反応し終えていることまでは約束しません（[契約と失敗の分類](docs/crates/banto-tagclient-design.md)、#1670）。
+
 ### 警報サーバー
 
 追加

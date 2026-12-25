@@ -102,6 +102,15 @@ impl Endpoint {
             .push(external_name);
         url
     }
+
+    /// `GET /api/v1/values/{external_name}/read-now` (#1670).
+    pub(crate) fn read_now_url(&self, external_name: &str) -> Url {
+        let mut url = self.value_url(external_name);
+        url.path_segments_mut()
+            .expect("HTTP URLs always support path segment mutation")
+            .push("read-now");
+        url
+    }
 }
 
 fn append_path(base: &Url, leaf: &str) -> Url {
