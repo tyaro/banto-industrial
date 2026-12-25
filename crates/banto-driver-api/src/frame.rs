@@ -235,7 +235,7 @@ pub enum TogetherProgress {
     Rejected(Vec<ItemError>),
     /// A step that changes nothing in the device, before or after the write.
     Read(Planned),
-    /// The write request. At most once.
+    /// The write request. At most once. Its covers are all the items.
     Write(Planned),
     /// The end: the write succeeded. Only after [`Write`](Self::Write).
     Written,

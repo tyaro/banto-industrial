@@ -984,26 +984,63 @@ impl Core {
                 ));
             }
             self.check_write_covers("write_together_next", &planned, items.len())?;
-            if is_write {
-                // 送れない step で `may_write` を呼ばないよう、先に確かめる。
-                self.validate_step(&planned.step)?;
-                if !may_write() {
-                    return Ok(Some(TogetherWrite::Held));
+            // 重複と範囲外は上で断ったので、件数が合えば全件。
+            if is_write && planned.covers.len() != items.len() {
+                return Err(self.violation_fatal(
+                    "C10",
+                    format!(
+                        "write_together_next の Write の covers が全件でない（{} 件、items は {} 件）",
+                        planned.covers.len(),
+                        items.len()
+                    ),
+                ));
+            }
+            let events = self.events.clone();
+            let record_write_step = move || {
+                if let Some(events) = &events {
+                    events.record(EngineEvent::WriteStep(planned.covers.clone()));
                 }
+            };
+            if is_write {
+                // 送らなかった step はイベントに残さないので、記録は関門の中。
+                let mut may_send = || {
+                    let allowed = may_write();
+                    if allowed {
+                        record_write_step();
+                    }
+                    allowed
+                };
+                let Some(response) = self.exchange_if(&planned.step, Some(&mut may_send)).await?
+                else {
+                    return Ok(Some(TogetherWrite::Held));
+                };
+                previous = Some(response);
                 written = true;
+            } else {
+                record_write_step();
+                previous = Some(self.exchange(&planned.step).await?);
             }
-            if let Some(events) = &self.events {
-                events.record(EngineEvent::WriteStep(planned.covers.clone()));
-            }
-            previous = Some(self.exchange(&planned.step).await?);
         }
         unreachable!()
     }
 
     async fn exchange(&mut self, step: &Step) -> Result<Vec<u8>, FatalError> {
+        let response = self.exchange_if(step, None).await?;
+        Ok(response.expect("関門の無い step は必ず送る"))
+    }
+
+    /// `may_send` があれば、送る前の待ち（フレーム間の無音、データグラムの破棄）がすべて済んだ後、
+    /// 送る直前（間に await を挟まない）に 1 回だけ呼ぶ。`false` なら何も送らず `Ok(None)`。
+    /// 送れない step と、待ちで失敗した step では呼ばない。呼んで `true` の後の `Err` は、
+    /// 相手に届いたかもしれない。
+    async fn exchange_if(
+        &mut self,
+        step: &Step,
+        may_send: Option<&mut (dyn FnMut() -> bool + Send)>,
+    ) -> Result<Option<Vec<u8>>, FatalError> {
         self.validate_step(step)?;
-        if let Some(events) = &self.events {
-            events.record(EngineEvent::StepStarted(step.clone()));
+        if may_send.is_none() {
+            self.record_started(step);
         }
         // 期限は待ちの前に決める。フレーム間の無音（設計 §7.3.1）の待ちも step の応答の期限 T の中
         // （長さは MAX_INTER_FRAME_GAP 以下）。broker の外側の上限 `2T × step 上限 + 1 秒` の前提を保つ。
@@ -1026,6 +1063,12 @@ impl Core {
                 .await
                 .map_err(|_| FatalError::Timeout)?;
         }
+        if let Some(may_send) = may_send {
+            if !may_send() {
+                return Ok(None);
+            }
+            self.record_started(step);
+        }
         // tx_time の見積もりの起点は、待ちの後の時刻。
         let send_start = Instant::now();
         timeout_at(deadline, self.transport.send(&step.send))
@@ -1035,10 +1078,10 @@ impl Core {
         let sent_at = Instant::now().max(send_start + self.transport.tx_time(step.send.len()));
         self.last_quiet_from = Some(sent_at);
         if matches!(step.expect, FrameRule::None) {
-            return Ok(Vec::new());
+            return Ok(Some(Vec::new()));
         }
         if datagram {
-            return self.receive_datagram(step, deadline).await;
+            return self.receive_datagram(step, deadline).await.map(Some);
         }
         let mut buf = Vec::new();
         loop {
@@ -1068,7 +1111,7 @@ impl Core {
                     return Err(FatalError::Framing("応答が max_len を超えた".into()));
                 }
                 buf.truncate(len);
-                return Ok(buf);
+                return Ok(Some(buf));
             }
             if buf.len() >= step.max_len as usize {
                 return Err(FatalError::Framing(
@@ -1077,6 +1120,13 @@ impl Core {
             }
         }
     }
+
+    fn record_started(&self, step: &Step) {
+        if let Some(events) = &self.events {
+            events.record(EngineEvent::StepStarted(step.clone()));
+        }
+    }
+
     /// データグラムの通信路の受信: 1 データグラム = 1 応答（io-design §7.6）。再送も、次の受信の
     /// 足し込みもしない。フレーム規則はこのデータグラム単体に当て、`max_len` 超過・足りない・
     /// 余りがあるはフレーム不正（接続を閉じる。同じ相手への次の接続は直前のポートを使わないので、遅れた応答はそこに届かない）。

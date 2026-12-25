@@ -1907,12 +1907,57 @@ async fn write_together_asks_once_right_before_the_write() {
     }
 }
 
+/// 無音の待ちの間に許可が取り消されたら送らない。待ちが失敗するなら訊かない。
+#[tokio::test(start_paused = true)]
+async fn write_together_asks_after_the_quiet_wait() {
+    let gap = Duration::from_millis(4);
+    let stats = Arc::<Stats>::default();
+    let events = Arc::<Recorder>::default();
+    let mut conn = Conn::new(stats.clone());
+    conn.gap = gap;
+    conn.together = vec![
+        TogetherProgress::Write(together_step(&[0])),
+        TogetherProgress::Written,
+    ];
+    let mut s = session(conn.clone(), Wire::new(stats.clone()), events.clone());
+    let start = Instant::now();
+    s.core.as_mut().unwrap().last_quiet_from = Some(start);
+    let allowed = std::sync::atomic::AtomicBool::new(true);
+    let mut asked = None;
+    let mut may_write = || {
+        asked = Some(start.elapsed());
+        allowed.load(Ordering::SeqCst)
+    };
+    let items = [item()];
+    let (outcome, ()) = tokio::join!(s.write_batch_together(&items, &mut may_write), async {
+        tokio::time::sleep(gap / 2).await;
+        allowed.store(false, Ordering::SeqCst);
+    });
+    assert_eq!(outcome, Ok(Some(TogetherWrite::Held)));
+    assert!(asked.unwrap() >= gap, "{asked:?}");
+    assert_eq!(stats.sends.load(Ordering::SeqCst), 0);
+    assert!(s.is_connected() && events.0.lock().unwrap().is_empty());
+
+    conn.gap = MAX_INTER_FRAME_GAP + Duration::from_millis(1);
+    let mut s = session(conn, Wire::new(stats.clone()), Arc::default());
+    let mut may_write = || panic!("nothing to send");
+    let outcome = s.write_batch_together(&items, &mut may_write).await;
+    assert!(
+        matches!(outcome, Err(FatalError::Protocol(_))),
+        "{outcome:?}"
+    );
+    assert_eq!(stats.sends.load(Ordering::SeqCst), 0);
+}
+
 #[tokio::test(start_paused = true)]
 async fn write_together_contract_violations_are_fatal() {
     use TogetherProgress::*;
-    let (read, write) = (|| Read(together_step(&[0])), || Write(together_step(&[0])));
+    let (read, write) = (
+        || Read(together_step(&[0])),
+        || Write(together_step(&[0, 1])),
+    );
     let error = || ItemError::Rejected("x".into());
-    let bad_step = || Planned::new(Step::new(vec![1], FrameRule::Fixed(1), 0), vec![0]);
+    let bad_step = || Planned::new(Step::new(vec![1], FrameRule::Fixed(1), 0), vec![0, 1]);
     for (answers, check, sends, asked) in [
         (vec![write(), write()], "C10", 1, 1),
         (vec![write(), NotOneRequest], "C10", 1, 1),
@@ -1925,6 +1970,8 @@ async fn write_together_contract_violations_are_fatal() {
         (vec![read(), Written], "C10", 1, 0),
         (vec![Rejected(vec![error()])], "C3", 0, 0),
         (vec![Write(together_step(&[2]))], "C10", 0, 0),
+        // Write の covers は全件。
+        (vec![Write(together_step(&[0])), Written], "C10", 0, 0),
         (vec![Read(together_step(&[0, 0]))], "C10", 0, 0),
         (vec![Write(bad_step())], "C9", 0, 0),
         // 3 × 2 件 + 8 step まで。
