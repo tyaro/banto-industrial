@@ -108,6 +108,11 @@ impl Endpoint {
         self.value_url("sequence")
     }
 
+    /// `POST /api/v1/values/write-together` (#1668).
+    pub(crate) fn write_together_url(&self) -> Url {
+        self.value_url("write-together")
+    }
+
     /// `POST /api/v1/values/read-now` (#1670).
     pub(crate) fn read_together_url(&self) -> Url {
         self.value_url("read-now")

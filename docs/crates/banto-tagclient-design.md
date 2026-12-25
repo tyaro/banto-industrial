@@ -1,7 +1,7 @@
 # banto-tagclient 設計
 
 作成日: 2026-08-29
-状態: **2026-12-26: 複数のタグを PLC への 1 回の要求で読む `RestClient::read_tags_now` を足した（§4.8、#1670）。2026-12-25: 要求の順に書き、失敗したら止める `RestClient::write_sequence` を足した（§4.7、#1669）。PLC からその場で読む `RestClient::read_tag_now` を足し、書込みとの順序の契約を書いた（§4.6、#1670）。2026-12-05: ChronoGazer は #1324 段 5 で banto-tagclient の利用者ではなくなった（Hub 経由のつなぎを消し、OPC UA に替えた）。以下の ChronoGazer の記述は alpha.6 までの記録。利用者は Hub のシェルの health probe・Sink・SCADA の設計。2026-11-26: Live・Unbound の間はアプリ層の `ping` で接続の生存を見張り、期限までに何も受信が無ければ切って再接続に乗せる（`RestClient::with_liveness`、既定 10 秒・5 秒、#1294）。2026-11-26: 書込みの `Err` から Hub の理由の code・`audit_id`・`correlation_id` を読めるようにし（`WriteErrorDetail`、`Error` は `Copy` でなくなった）、502 `write_failed` を新設の `ErrorKind::WriteFailed` に分けた（#1293）。2026-11-19: §4.4 の書込みを SCADA 向けの契約に合わせて実装した（#1202）。2026-11-18: §4.4 の書込みに SCADA 向けの変更（#1177、2026-11-18 オーナー決定、tag-server-design.md §6.6）を足した。#682（2026-10-31〜11-01、PR-1〜PR-3 で実装。§3.1・§4・§5 は反映済み）: 部分 Binding 解決（未解決名があっても解決できた名前だけで購読し、未解決は個別診断）と、同一世代の catalog / 解決結果 / current を 1 つの snapshot で公開する契約拡張は [banto-tagclient-partial-binding-design.md](banto-tagclient-partial-binding-design.md) が正。本書と食い違う所があれば同書を正とする。**
+状態: **2026-12-26: 離れた番地の複数のタグを PLC への 1 回の要求で書く `RestClient::write_together` を足した（§4.9、#1668）。2026-12-26: 複数のタグを PLC への 1 回の要求で読む `RestClient::read_tags_now` を足した（§4.8、#1670）。2026-12-25: 要求の順に書き、失敗したら止める `RestClient::write_sequence` を足した（§4.7、#1669）。PLC からその場で読む `RestClient::read_tag_now` を足し、書込みとの順序の契約を書いた（§4.6、#1670）。2026-12-05: ChronoGazer は #1324 段 5 で banto-tagclient の利用者ではなくなった（Hub 経由のつなぎを消し、OPC UA に替えた）。以下の ChronoGazer の記述は alpha.6 までの記録。利用者は Hub のシェルの health probe・Sink・SCADA の設計。2026-11-26: Live・Unbound の間はアプリ層の `ping` で接続の生存を見張り、期限までに何も受信が無ければ切って再接続に乗せる（`RestClient::with_liveness`、既定 10 秒・5 秒、#1294）。2026-11-26: 書込みの `Err` から Hub の理由の code・`audit_id`・`correlation_id` を読めるようにし（`WriteErrorDetail`、`Error` は `Copy` でなくなった）、502 `write_failed` を新設の `ErrorKind::WriteFailed` に分けた（#1293）。2026-11-19: §4.4 の書込みを SCADA 向けの契約に合わせて実装した（#1202）。2026-11-18: §4.4 の書込みに SCADA 向けの変更（#1177、2026-11-18 オーナー決定、tag-server-design.md §6.6）を足した。#682（2026-10-31〜11-01、PR-1〜PR-3 で実装。§3.1・§4・§5 は反映済み）: 部分 Binding 解決（未解決名があっても解決できた名前だけで購読し、未解決は個別診断）と、同一世代の catalog / 解決結果 / current を 1 つの snapshot で公開する契約拡張は [banto-tagclient-partial-binding-design.md](banto-tagclient-partial-binding-design.md) が正。本書と食い違う所があれば同書を正とする。**
 **2026-09-30 オーナー決定（docs/scada/scada-design.md §9.6）で、bindingと書き込みの同一性を
 Hub内部の数値ID（`StableTagId`）から外部名（`external_name`）に変更した（§3.1・§4.4。
 SDKと呼び出し側は追従済み）。改名でbindingがunresolvedになるのは仕様。**
@@ -561,6 +561,43 @@ pub struct ReadTogetherValues { /* values() -> &[ReadValue], t() -> i64 */ } // 
 - `ReadNotOneRequest` は何も読んでいない。
 - `ReadTargetChanged` は、適用していない設定の変更があるか、読む間に設定か運転が変わった。値は返らない。
 - 口の無い古い Hub は、コードの無い（または別のコードの）422 を返すので `ProtocolError`。
+
+### 4.9 複数タグの 1 回の書込み `write_together`（#1668、2026-12-26）
+
+`POST /api/v1/values/write-together` を 1 回呼び、同じ接続のタグを、PLC への 1 回の書込み要求で書けるときだけ
+書かせる。口の契約と約束しないことの正は [write-together-design.md](../hub/write-together-design.md)。
+
+```rust
+pub async fn write_together(&self, writes: &[(&str, RequestedValue)], options: WriteOptions) -> Result<TogetherReport>;
+
+pub enum TogetherOutcome { Completed, Rejected, Uncertain } // non_exhaustive
+// TogetherReport: outcome(), is_completed(), code(), writes() -> &[TogetherEntry]
+// TogetherEntry: tag(), code(), audit_id()
+```
+
+使う順:
+
+1. `HubStatus::supports_write_together()`（`write_together_v1`）。
+2. 書くタグの `CatalogTag::write_together`（欄の無い古い Hub では `false`）。接続の種類の対応だけを表し、
+   書込みの可否・権限は表さない。`true` でも、組がまとまらなければ断られる。
+3. `write_together` を呼ぶ。
+4. `is_completed()` を見る。**`Ok` は、書けたという意味ではない。**
+
+- 自動の再試行はしない。`Uncertain` と `Err(WriteUncertain)`（時間切れを含む）では自動で再送しない。古い値が
+  読めても、書かれなかった証拠にはならない（§4.7 と同じ）。
+- `Rejected` は書込みの要求を送っていない。`Uncertain` は送ったが成功と言えず、一部を含めて書かれたかもしれない。
+- 送る前に断る（`InvalidTagSelection`）: 0 件、同じ名前が 2 回、`write_tag` が断る名前。件数の上限 64・同じ接続か
+  どうか・1 回にまとまるかは Hub が決める（`WriteRejected`、または `Rejected` の報告）。
+- 200 の本文は 1 MiB まで読み、厳密に確かめる。JSON でない、上限を超える、切れた、件数・順番・タグ名が要求と違う、
+  知らない `outcome`、`outcome` と中身の矛盾は `WriteUncertain`。矛盾は、`completed` なのに全体か件に `error` が
+  ある、`uncertain` なのに全体の `error` が無い、`completed`・`uncertain` なのに `audit_id` の無い件がある、
+  `rejected` なのに全体にも件にも `error` が無い、`rejected` なのに、送った後の結果不明を示すコード
+  （`plc_error`・`verification_failed`・`write_uncertain`）が全体か件にある、の 5 つ。200 以外の 2xx も `WriteUncertain`。
+- 200 以外の分類は §4.4 の表と同じ。
+- 口の無い古い Hub では単票の口（`/values/{tag}`）に当たり、本文の形が合わず 422（`WriteRejected`）。何も書かれない。
+- Hub の `detail` は持たない（コードだけ）。`plc_error` の終了コードは Hub の監査で見る。
+- 模擬の接続は書く範囲の重なりと 1402 の上限を調べないので、`completed` でも、実機の接続で 1 回にまとまる保証には
+  ならない。
 
 ## 5. 状態機械と再接続
 

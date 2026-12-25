@@ -251,12 +251,12 @@ pub(crate) async fn send_sequence(
     }
 }
 
-fn uncertain(endpoint: &Endpoint, status: StatusCode) -> Error {
+pub(crate) fn uncertain(endpoint: &Endpoint, status: StatusCode) -> Error {
     tracing::warn!(
         host = ?endpoint.host(),
         port = ?endpoint.port(),
         status = u64::from(status.as_u16()),
-        "banto-hub write sequence response was not usable"
+        "banto-hub multi-tag write response was not usable"
     );
     Error::new(ErrorKind::WriteUncertain)
 }

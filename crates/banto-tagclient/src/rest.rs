@@ -17,6 +17,7 @@ use crate::secret::SecretApiKey;
 use crate::types::{CatalogSnapshot, HubStatus, ValuesSnapshot};
 use crate::write::{send_write, validate_write_name, RequestedValue, WriteOptions, WriteReceipt};
 use crate::write_sequence::{send_sequence, SequenceReport, WriteSequence};
+use crate::write_together::{send_together, TogetherReport};
 use crate::ws_transport::WebSocketConnection;
 
 /// A banto-hub REST client that connects directly to its endpoint, without
@@ -345,6 +346,49 @@ impl RestClient {
         options: WriteOptions,
     ) -> Result<SequenceReport> {
         send_sequence(&self.http, &self.endpoint, &self.secret, sequence, &options).await
+    }
+
+    /// Write several tags of one connection with one write request to the PLC,
+    /// or nothing (#1668, `POST /api/v1/values/write-together`,
+    /// docs/hub/write-together-design.md): one request, never retried. Check
+    /// [`HubStatus::supports_write_together`](crate::HubStatus::supports_write_together)
+    /// and each tag's
+    /// [`CatalogTag::write_together`](crate::types::CatalogTag::write_together)
+    /// first. `options` are as for [`Self::write_tag`].
+    ///
+    /// **`Ok` does not mean that anything was written**: check
+    /// [`TogetherReport::is_completed`].
+    ///
+    /// After [`TogetherOutcome::Uncertain`] or
+    /// [`ErrorKind::WriteUncertain`] (a timeout included) do not resend
+    /// automatically. A read that shows the old value does not prove that
+    /// nothing was written: the Hub may still be writing. The Hub's audit, or
+    /// a PLC response specific to the request, can settle it.
+    ///
+    /// Writing a bit inside a word (or a bit device together with words) is a
+    /// read and write back by the driver and can lose a change the PLC made in
+    /// between. Nothing is promised about one PLC scan. A simulated connection
+    /// checks neither overlapping ranges nor the limits of the real request,
+    /// so `Completed` there does not promise that a real connection can write
+    /// the same set.
+    ///
+    /// Refused before anything is sent ([`ErrorKind::InvalidTagSelection`]):
+    /// no write, the same tag written twice, or a name that
+    /// [`Self::write_tag`] would refuse. The other rules (at most 64 writes,
+    /// one connection) are the Hub's: [`ErrorKind::WriteRejected`] or a
+    /// `Rejected` report. A Hub without the route answers
+    /// [`ErrorKind::WriteRejected`].
+    ///
+    /// [`TogetherOutcome::Uncertain`]: crate::TogetherOutcome::Uncertain
+    /// [`ErrorKind::InvalidTagSelection`]: crate::ErrorKind::InvalidTagSelection
+    /// [`ErrorKind::WriteRejected`]: crate::ErrorKind::WriteRejected
+    /// [`ErrorKind::WriteUncertain`]: crate::ErrorKind::WriteUncertain
+    pub async fn write_together(
+        &self,
+        writes: &[(&str, RequestedValue)],
+        options: WriteOptions,
+    ) -> Result<TogetherReport> {
+        send_together(&self.http, &self.endpoint, &self.secret, writes, &options).await
     }
 
     /// Have the Hub read one tag from the device now (#1670,
