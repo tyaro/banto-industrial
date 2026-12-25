@@ -1,6 +1,27 @@
 import unittest
 
-from .metrics import summarize_events, summarize_group
+from .metrics import summarize_events, summarize_group, summarize_lateness
+
+
+class LatenessMetrics(unittest.TestCase):
+    def test_counts_pairs_and_keeps_unclosed(self):
+        entered, cleared = "collection_late_entered", "collection_late_cleared"
+        self.assertEqual(summarize_lateness([
+            (10, "a", entered),             # 開始時点で続いている
+            (110, "b", entered), (130, "a", cleared), (150, "b", cleared),
+            (160, "b", cleared),            # 対応する開始なし
+            (170, "a", entered), (180, None, "collection_started"),
+            (190, "a", entered),
+        ], 100), {
+            "entered": 3, "open_at_start": 1, "max_duration_ms": 120,
+            "unclosed_since_ms": [170, 190], "unmatched_cleared": 1,
+        })
+
+    def test_no_events_and_open_only_before_the_window(self):
+        self.assertIsNone(summarize_lateness([], 0)["max_duration_ms"])
+        result = summarize_lateness([(10, "a", "collection_late_entered")], 100)
+        self.assertEqual((result["entered"], result["open_at_start"], result["unclosed_since_ms"]),
+                         (0, 1, [10]))
 
 
 class GroupMetrics(unittest.TestCase):

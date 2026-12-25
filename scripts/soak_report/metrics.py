@@ -191,3 +191,48 @@ def summarize_events(rows: Iterable[tuple[int, str | None, str]], exclusions: In
         else:
             raise ValueError("接続イベントの種類が不正です")
     return result
+
+
+def summarize_lateness(rows: Iterable[tuple[int, str | None, str]], start_ms: int) -> dict:
+    """収集の遅れの開始と復帰を接続ごとに古い順で組にする。
+
+    rows には開始時点で続いていた遅れが分かるよう、start_ms より前の出来事も含める。
+    出来事の詳細（グループ名）は回収しないので、グループは区別しない。
+    """
+    pending: dict[str, list[int]] = {}
+    unclosed = []
+    entered = unmatched = 0
+    longest = open_at_start = None
+
+    def still_open():
+        return sorted(since for values in pending.values() for since in values)
+
+    for ts, key, kind in rows:
+        inside = ts >= start_ms
+        if inside and open_at_start is None:
+            open_at_start = len(still_open())
+        if kind in ("collection_started", "abnormal_end"):
+            # 収集が作り直されたら、残っていた遅れに復帰の記録は来ない。
+            if inside:
+                unclosed.extend(still_open())
+            pending.clear()
+        elif kind == "collection_late_entered":
+            entered += inside
+            pending.setdefault(key, []).append(ts)
+        elif kind == "collection_late_cleared":
+            if pending.get(key):
+                since = pending[key].pop(0)
+                if inside:
+                    longest = max(longest or 0, ts - since)
+            elif inside:
+                unmatched += 1
+    if open_at_start is None:
+        open_at_start = len(still_open())
+    unclosed.extend(still_open())
+    return {
+        "entered": entered,
+        "open_at_start": open_at_start,
+        "max_duration_ms": longest,
+        "unclosed_since_ms": unclosed,
+        "unmatched_cleared": unmatched,
+    }

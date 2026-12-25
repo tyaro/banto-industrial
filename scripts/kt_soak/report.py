@@ -146,6 +146,10 @@ def build(args):
                       "Hub・ChronoGazer の周期枠と遅延は参考値です")
     if args.duration_secs < 86400:
         alerts.append("短縮集計。24 時間の運転結果として扱えません")
+    # 前後の余裕は 120 秒。10 分を超える差は --duration-secs の指定違いとみなす。
+    if meta["duration_seconds"] - args.duration_secs > 600:
+        alerts.append(f"監視の予定 {meta['duration_seconds']} 秒より短い {args.duration_secs} 秒だけの集計。"
+                      "--duration-secs を測定の計画に合わせてください（72 時間は 259200）")
     if meta["status"] != "completed" or meta["elapsed_ms"] < duration or end - start < duration:
         alerts.append("監視の完了または予定時間の到達を確認できません")
     if meta["clock_changed"] is not False or abs(end - start - meta["elapsed_ms"]) > 2000:

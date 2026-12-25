@@ -1,14 +1,21 @@
-# KT-J4125 での Hub・ChronoGazer 24 時間運転
+# KT-J4125 での Hub・ChronoGazer の連続運転（24 時間・72 時間）
 
-**`0.3.0-alpha.10` の公開前の検証版を使う手順**。両セットアップのビルド元は `cd8d3a43` で、2026-12-24 に公開した `v0.3.0-alpha.10`（`ade36bd4`）とは別のビルド。この検証版での結果は、公開版の受入にはならない。配布・本番導入や 72 時間の出荷判定は対象外。
+24 時間と 72 時間の両方に使う手順。**72 時間は公開版 `v0.3.0-alpha.11` の配布セットアップを使う。24 時間は検証版 `cd8d3a43` で 2026-12-24 に合格済み**（検証版の結果は、公開版の受入にはならない）。`v0.3.0-alpha.11` のビルド元のコミットとハッシュは、公開後にリリースの `SHA256SUMS-hub.txt`・`SHA256SUMS-chronogazer.txt` と照合する。本番導入は対象外。出荷の判定（#210）は [72 時間の記録のひな形](hub-soak-72h-record-template.md) を使う。A（模擬の PLC）と B（実機）の両方が要り、この手順の運転だけでは判定できない。
+
+| 運転    | 測定（`-DurationSeconds`） | 集計（`--duration-secs`） |
+| ------- | -------------------------- | ------------------------- |
+| 24 時間 | `86520`                    | `86400`                   |
+| 72 時間 | `259320`                   | `259200`                  |
+
+以下のコマンドは 72 時間の値で書く。測定は、集計する時間に前後の余裕 120 秒を足した長さ。72 時間では日別 DB が 4〜5 日分になるので、**始める前に両製品の保持期間（それより長いこと）と空き容量を確かめる**。容量は、前回の `resources.csv` のデータの増え方を目安に、余裕をもって見積もる。
 
 試験 PC は Windows x64。管理者として開いた 64 ビット版のシェルを使う。資源監視は Windows PowerShell 5.1 と PowerShell 7.7.0 で検証済み。回収には Windows PowerShell 5.1 を使う。回収処理は .NET の `Add-Type` による C# のコンパイルと Windows の `winsqlite3.dll` を利用する。PowerShell の実行ポリシーとコード実行は環境の規定に従い、許可されない場合は中断する。集計は開発 PC の Python 3.11 以上で行う。
 
-**同じ検証環境での再測定**では、前回のキット・測定結果・製品データを保持する。修正版を別の場所に展開し、ハッシュを照合する。前回と同じ試験専用サービス・設定・保存先で両製品が稼働中なら、再導入・再設定・運用モードの再切替は不要。前回の測定が終了していることを確認し、§1 の変数に実際の保存先と新しい測定先・回収先（例 `measure-02`、`export-02`）を指定する。§2 の承認と稼働・記録、空き容量を確認してから、修正版で全期間を測り直す。
+**同じ版のままの再測定**では、前回のキット・測定結果・製品データを保持する。キットは別の場所に展開し、ハッシュを照合する。前回と同じ試験専用サービス・設定・保存先で両製品が稼働中なら、再導入・再設定・運用モードの再切替は不要。前回の測定が終了していることを確認し、§1 の変数に実際の保存先と新しい測定先・回収先（例 `measure-02`、`export-02`）を指定する。§2 の承認と稼働・記録、空き容量を確認してから、全期間を測り直す。検証版が入った PC を公開版へ上げる場合は、§1 の「検証版が入った PC を公開版へ上書きする」に従う。
 
 ## 1. 新規の試験専用 PC で準備する
 
-試験 LAN を外した状態で始める。**既存の製品、サービス、プロファイルまたはデータがあれば中断する**。上書きや削除で準備しない。「アプリと機能」と次の出力を確認する。
+試験 LAN を外した状態で始める。**既存の製品、サービス、プロファイルまたはデータがあれば中断する**。上書きや削除で準備しない（この試験の検証版が入った専用 PC を上げる場合だけは、後の節に従う）。「アプリと機能」と次の出力を確認する。
 
 ```powershell
 Get-CimInstance Win32_Service -Filter "Name='BantoHub' OR Name='ChronoGazer'" |
@@ -25,16 +32,44 @@ Test-Path "$env:ProgramData\ChronoGazer"
 $hubRoot = "$env:ProgramData\BantoHub\profiles\default"
 $hubData = "$hubRoot\data"
 $hubDb = "$hubRoot\config\banto-hub.sqlite3"
-$chronoData = "$env:ProgramData\ChronoGazer\data"
-$measurement = 'C:\KT-Soak\measure-01'
-$export = 'C:\KT-Soak\export-01'
+$chronoData = "$env:ProgramData\ChronoGazer\data\history"
+$measurement = 'C:\KT-Soak\measure-72h-01'
+$export = 'C:\KT-Soak\export-72h-01'
 ```
 
+`$chronoData` は ChronoGazer の時系列の保存先（設定 `data.dir`、既定は `data\history`）。日別 DB と `events\events.sqlite3` がこの下にある。
+
 `C:\KT-Soak` はアクセスを試験担当者に限定した作業用の親フォルダーとして用意する。測定先・回収先には毎回別の未作成のパスを使い、製品の保存先の外に置く。
+
+### 検証版が入った PC を公開版へ上書きする
+
+アンインストールせず、上書きで更新する。途中で想定と違えば中断し、削除や作り直しで進めない。
+
+1. 前回の測定と回収が終わっていること、回収先と集計結果を控えたこと、`Banto-KT-Soak` のタスクを解除したことを確かめる。
+2. 各画面で収集・記録を停止して画面を閉じ、§3 の手順で両サービスを正常停止する。両方が `Stopped` であることを確かめる。
+3. 設定 DB とデータを控える。控えには資格情報が含まれるので、試験 PC のアクセスを限ったフォルダーに置き、持ち出さない。保存先を変えている場合は、実際の場所を控える。
+
+```powershell
+$backup = 'C:\KT-Soak\backup-before-alpha11'
+if (Test-Path -LiteralPath $backup) { throw '未作成の控え先を指定してください。' }
+foreach ($product in 'BantoHub','ChronoGazer') {
+    robocopy "$env:ProgramData\$product" "$backup\$product" /E /R:0 /XJ /NFL /NDL
+    if ($LASTEXITCODE -ge 8) { throw "$product の控えに失敗しました" }
+}
+```
+
+4. 公開版の Hub と ChronoGazer のセットアップ 2 本の `Get-FileHash -Algorithm SHA256` を、リリースの `SHA256SUMS-hub.txt`・`SHA256SUMS-chronogazer.txt` と照合する。キットは §1 の手順 1 と同じく照合して、新しいフォルダーに展開する。
+5. Hub、ChronoGazer の順にセットアップを実行して上書きする。
+6. 「アプリと機能」の版、両サービスの登録・実行パス・状態を確かめる。手順 2 で止めたサービスは `Stopped` のままになるので、`Start-Service -Name BantoHub,ChronoGazer` で起動する。
+7. 次を確かめ直す。運用モードであること、収集・記録が動いていること（止まっていれば画面から開始する）、接続と `Read1s`（1000 ms）の設定、D10000〜D10015 の 16 点の値と品質、Hub の書き込み受付が無効で全点が読取専用、生存信号や時計合わせが無いこと、実際の保存先（§1 の変数）。
+8. **毎秒 `.000` の記録になっていることを、短い試し測定で確かめる。** 2 分以上暖機してから、§2 の起動を `-OutputDir 'C:\KT-Soak\probe-01' -DurationSeconds 120` で行い、終了後にタスクを解除し、§3 の手順で両サービスを止めて `C:\KT-Soak\probe-export-01` に回収する。開発 PC で `python -X utf8 -m scripts.kt_soak.inspect_run <回収先> --duration-secs 60` を実行し、両製品の「暖機の基準」の下 3 桁が `000`、「最大ずれ（位相幅）」が 0 ms であることを確かめる。違えば測定を始めない。確かめたら両サービスを起動し、収集・記録を再開する。
+9. 本番の測定は、新しい測定先・回収先（例 `measure-72h-01`、`export-72h-01`）で §2 から行う。更新で記録時刻の位相（秒の中の位置）が変わるので、**更新前と更新後の記録をつなげない**。
 
 ## 2. 承認後にだけ接続して測定する
 
 **利用者と設備担当者が試験専用 R08ENCPU の対象、読取範囲、空きポート、同時接続と運転期間を確認し、承認するまで、配線・接続テスト・収集を行わない。** 書込み、生存信号、時計合わせ、意図的な断線は行わない。
+
+**合格の条件は、始める前に決めて記録する**（欠測、遅れ、切断、再起動、メモリの増え方など）。終わった後に変えない。
 
 承認後は `config/README.md` の手順で両製品から別ポートで直接収集する。各製品の試験設定を保存してから、試験 PC のデスクトップアプリで管理者として次の操作を行う。ブラウザーからは切り替えられない。
 
@@ -85,12 +120,16 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy RemoteSigned
 ```powershell
 .\Start-SoakTask.ps1 -HubService BantoHub -ChronoService ChronoGazer `
     -HubDataDir $hubData -ChronoDataDir $chronoData -OutputDir $measurement `
-    -DurationSeconds 86520 -IntervalSeconds 60
+    -DurationSeconds 259320 -IntervalSeconds 60
 ```
 
-測定は 24 時間と前後の余裕計 120 秒。タスクスケジューラに `\Banto-KT-Soak` をトリガーなしで登録し、その場で 1 回起動する。現在の管理者の対話ログオンで Windows 標準の PowerShell 5.1 を使い、パスワードは保存しない。実行上限は測定時間に 1 時間を加えた長さ。既存の同名タスクや測定先には上書きしない。
+測定は 72 時間と前後の余裕計 120 秒（24 時間は `-DurationSeconds 86520`）。タスクスケジューラに `\Banto-KT-Soak` をトリガーなしで登録し、その場で 1 回起動する。現在の管理者の対話ログオンで Windows 標準の PowerShell 5.1 を使い、パスワードは保存しない。実行上限は測定時間に 1 時間を加えた長さ。既存の同名タスクや測定先には上書きしない。
 
 初回採取が表示されたら起動用の窓や Codex は閉じてよい。**Windows からサインアウトせず、スリープ・再起動・時計変更を避ける**。設定や展開先を変更しない。自動再実行は行わず、異常・中断時も別の運転とつなぎ合わせない。
+
+### 画面の「収集の遅れ」を控える
+
+暖機後の測定開始時と、§3 で収集を停止する前の 2 回、時刻と一緒に「最大の遅れ」「遅れた回数」「記録できなかった回数」を両製品で控える。場所は Hub が「状態」、ChronoGazer が「設定 → 収集」。**収集の再起動や接続の構成変更で 0 に戻る**ので、停止してからでは読めない。「遅れた回数」は遅れた読み取りの数で、集計の「遅れが始まった回数」とは数え方が違う。
 
 ### 進捗と異常時の確認
 
@@ -112,7 +151,7 @@ Get-ScheduledTaskInfo -TaskPath '\' -TaskName Banto-KT-Soak | Select-Object Last
 
 ## 3. 正常停止して回収する
 
-`status` が `completed`、`clock_changed` が `false` で、予定時間を満たすか確認する。結果と終了時刻を控え、各画面で収集・記録を停止して画面を閉じる。対象が上で確認した試験専用サービスと一致することを再確認し、正常停止する。
+`status` が `completed`、`clock_changed` が `false` で、予定時間を満たすか確認する。結果と終了時刻、画面の「収集の遅れ」の値を控え、各画面で収集・記録を停止して画面を閉じる。対象が上で確認した試験専用サービスと一致することを再確認し、正常停止する。
 
 ```powershell
 Stop-Service -Name ChronoGazer
@@ -145,13 +184,13 @@ Get-Service -Name BantoHub,ChronoGazer
 リポジトリのルートで実行する。日別 DB の `tstore_groups` で `Read1s` の `group_key` と `period_ms=1000` を照合する。専用コマンドには周期を付けず、各製品の実際のキーを渡す。時刻はすべて UTC epoch ミリ秒。
 
 ```powershell
-$copy = 'D:\KT-Soak\export-01'
-python -X utf8 -m scripts.kt_soak.inspect_run $copy
+$copy = 'D:\KT-Soak\export-72h-01'
+python -X utf8 -m scripts.kt_soak.inspect_run $copy --duration-secs 259200
 ```
 
-測定開始以降の最初の収集予定時刻を製品ごとに指定する。暖機中の予定時刻に 1000 ms の整数倍を足して求める。実測の先頭行に合わせ直すと冒頭の欠測や遅延を見落とす。刻みにそろえて記録する版（[設計](../crates/banto-collect-clock-grid-design.md)）では、予定時刻は毎秒ちょうどなので、測定開始以降の最初の秒を指定し、`--estimated-starts` は使わない。この版の遅延の欄は 0 になるので、遅れは収集の遅れのイベントで見る。
+初回予定時刻は製品ごとに指定する。刻みにそろえて記録する版（[設計](../crates/banto-collect-clock-grid-design.md)。公開版 `v0.3.0-alpha.11` はこちら）では、**予定時刻は毎秒ちょうどなので、測定開始以降の最初の秒を指定し、`--estimated-starts` は使わない**。実測の先頭行に合わせ直すと冒頭の欠測を見落とす。この版では集計の「遅延」の欄は 0 になる。遅れは収集の遅れのイベント（集計の「収集の遅れ」）と画面の値で見る。
 
-予定が不明な場合は上のコマンドが監視開始前 60 秒の記録から推定した起点を使い、下のコマンドの `--duration-secs 86400` の後ろに **`--estimated-starts` を追加**する。両製品の枠と遅延は参考値として扱う。推定できない場合は時刻を補わず未測定と記録する。
+刻みにそろえる前の版（検証版 `cd8d3a43` を含む）では、暖機中の予定時刻に 1000 ms の整数倍を足して求める。予定が不明な場合は上のコマンドが監視開始前 60 秒の記録から推定した起点を使い、下のコマンドの `--duration-secs` の指定の後ろに **`--estimated-starts` を追加**する。両製品の枠と遅延は参考値として扱う。推定できない場合は時刻を補わず未測定と記録する。
 
 ```powershell
 $hubStart = Read-Host 'Hub の初回予定 (ms)'
@@ -164,7 +203,7 @@ try {
     [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
     $result = python -X utf8 -m scripts.kt_soak.report $copy `
         --hub-start-ms $hubStart --chrono-start-ms $chronoStart `
-        --hub-group $hubGroup --chrono-group $chronoGroup --late-ms $late --duration-secs 86400
+        --hub-group $hubGroup --chrono-group $chronoGroup --late-ms $late --duration-secs 259200
     if ($LASTEXITCODE -ne 0) { throw '集計に失敗しました' }
 } finally {
     [Console]::OutputEncoding = $savedEncoding
@@ -172,13 +211,19 @@ try {
 $result | Set-Content -Encoding UTF8 -LiteralPath "$copy\report.md"
 ```
 
-両製品とも初回予定から 86,400 秒間（終端を含まない）。資源は余裕時間を含む監視全体を使用する。監視期間外はその製品を未測定とする。短縮・中断・監視の欠け、停止や再起動、時計のずれ、収集の欠測と重複、遅延、接続イベント、1 時間後からのメモリ推移を確認し、異常時刻と対応を追記する。NULL を含む行と行のない枠は別集計。監視点の間の短い停止を含め、観測だけでは断定できないことを残す。終了コード 0 は集計処理の終了を示し、合否は判定しない。
+両製品とも初回予定から 259,200 秒間（24 時間は 86,400 秒間。終端を含まない）。`--duration-secs` を測定の計画より 10 分を超えて短くすると、集計の「要確認」に出る。資源は余裕時間を含む監視全体を使用する。監視期間外はその製品を未測定とする。短縮・中断・監視の欠け、停止や再起動、時計のずれ、収集の欠測と重複、遅延、接続イベント、1 時間後からのメモリ推移を確認し、異常時刻と対応を追記する。NULL を含む行と行のない枠は別集計。監視点の間の短い停止を含め、観測だけでは断定できないことを残す。終了コード 0 は集計処理の終了を示し、合否は判定しない。
+
+結果の記録では、次を分けて書く。
+
+- **欠測**は、開始直後と運転中に分ける。どこまでを開始直後とするかは、合格の条件と一緒に始める前に決める。分けた数が要るときは、同じ回収先を区切りの時刻の前と後で 2 回集計する。
+- **遅れのイベント**（集計の「収集の遅れ」。回数、最長の継続時間、未復帰）、**画面の値**（開始時と停止前）、**保存行数**は、それぞれ別に書く。
+- 監査ログ、品質 Bad の行数、アプリのログのエラーなど、このキットが測らない項目は「未測定」と書く。NULL を含む行の数から、品質 Bad の行数は確定できない。
 
 D10001 は各製品の測定期間で値の変化回数と最長同値期間を確認する。65535 → 0 は通常の変化として数える。欠測枠・NULL をまたがず、比較できる記録がないときや列がないときは未測定とする。両製品の採取時刻は独立しているため、行単位の一致は求めない。
 
 ## 5. 開発側でキットを再生成する
 
-開発 PC のリポジトリ直下で次の試験を行う。サービス照会は模擬し、PLC や実サービスは操作しない。結合試験は日付をまたぐ 24 時間分の模擬データを使う。
+開発 PC のリポジトリ直下で次の試験を行う。サービス照会は模擬し、PLC や実サービスは操作しない。結合試験は日付をまたぐ 24 時間分と 72 時間分の模擬データを使う。
 
 ```powershell
 node --test scripts/kt_soak/config/test-config.mjs
@@ -190,16 +235,19 @@ powershell.exe -NoProfile -File scripts/kt_soak/Test-Export.ps1
 powershell.exe -NoProfile -File scripts/kt_soak/Test-Kit.ps1
 ```
 
-セットアップを作り直す場合は、指定したビルド元の作業ツリーで `scripts/build-release.ps1` と `scripts/build-release-chronogazer.ps1` をこの順に PowerShell 7 で実行する。それぞれ `-OutDir` で別々の空の出力先を指定する。
+公開版のキットは、GitHub のリリースから取得したセットアップ 2 本で作る。`SHA256SUMS-hub.txt`・`SHA256SUMS-chronogazer.txt` と照合し、ビルド元にはリリースのタグのコミットを指定する（タグは公開後にできる）。
 
-同じビルド元の検証用セットアップ 2 本を用意し、手順・設定・スクリプトを含むリポジトリのルートで実行する。再生成先は未作成のディレクトリにする。
+検証版のセットアップを作り直す場合は、指定したビルド元の作業ツリーで `scripts/build-release.ps1` と `scripts/build-release-chronogazer.ps1` をこの順に PowerShell 7 で実行する。それぞれ `-OutDir` で別々の空の出力先を指定する。
+
+同じ版のセットアップ 2 本を用意し、手順・設定・スクリプトを含むリポジトリのルートで実行する。再生成先は未作成のディレクトリにする。
 
 ```powershell
-$source = git rev-parse 'cd8d3a43^{commit}'
+git fetch --tags
+$source = git rev-parse 'v0.3.0-alpha.11^{commit}'   # 検証版なら、そのビルド元
 $hubSetup = Read-Host 'Hub セットアップの絶対パス'
 $chronoSetup = Read-Host 'ChronoGazer セットアップの絶対パス'
 .\scripts\kt_soak\New-Kit.ps1 -HubSetup $hubSetup -ChronoSetup $chronoSetup `
-    -SourceCommit $source -OutDir 'D:\KT-Soak\kit-01'
+    -SourceCommit $source -OutDir 'D:\KT-Soak\kit-alpha11'
 ```
 
 出力は `KT-J4125-soak.zip` と `KT-J4125-soak.zip.sha256`。再生成のたびにハッシュを取り直し、使用した版とともに保存する。

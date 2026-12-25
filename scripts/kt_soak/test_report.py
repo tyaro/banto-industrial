@@ -60,6 +60,25 @@ class ReportTest(unittest.TestCase):
         for text in ("行の無い枠 | 86398", "再接続回数 | 1", "遅延枠数 | 1"):
             self.assertEqual(result.count(text), 2)
         self.assertNotIn("短縮集計", result)
+        self.assertNotIn("秒より短い", result)
+        self.assertEqual(result.count("遅れが始まった回数 | 0"), 2)
+
+    def test_lateness_is_counted_per_product_or_unmeasured(self):
+        (self.folder / "hub" / "events.sqlite3").unlink()
+        make_hub(self.folder / "hub" / "events.sqlite3", [
+            (2000, "conn:1", "collection_late_entered"), (64000, "conn:1", "collection_late_cleared"),
+            (70000, "conn:1", "collection_late_entered")])
+        (self.folder / "chrono" / "events.sqlite3").unlink()
+        _, hub, chrono = self.cli().split("の収集・接続")
+        for text in ("遅れが始まった回数 | 2", "最長の継続時間 (ms) | 62000", "未復帰 70000"):
+            self.assertIn(text, hub)
+        self.assertIn("### 収集の遅れ\n\n未測定", chrono)
+        self.assertNotIn("遅れが始まった回数", chrono)
+
+    def test_short_aggregation_of_a_longer_plan_is_flagged(self):
+        self.meta["duration_seconds"] = 259320
+        self.assertIn("監視の予定 259320 秒より短い 86400 秒", self.cli())
+        self.assertNotIn("秒より短い", self.cli(259200))
 
     def test_incomplete_and_restart(self):
         self.rows[2].update(stopped=1, state="Stopped", pid="", started_ms="", error="secret-message")

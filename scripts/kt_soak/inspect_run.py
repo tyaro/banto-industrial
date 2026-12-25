@@ -61,7 +61,13 @@ def inspect_product(directory, role, start):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, help="停止後の回収ディレクトリ")
+    parser.add_argument("--duration-secs", type=int, default=86400,
+                        help="集計する秒数。監視期間が足りるかの確認に使う")
     args = parser.parse_args()
+    if args.duration_secs <= 0:
+        parser.error("秒数は正にしてください")
+    hours, rest = divmod(args.duration_secs, 3600)
+    length = f"{args.duration_secs} 秒" if rest else f"{hours} 時間"
     try:
         with (args.directory / "measurement.json").open(encoding="utf-8-sig") as stream:
             meta = json.load(stream)
@@ -83,8 +89,8 @@ def main():
                 lines.append("参考起点を提示できません。")
                 ready = False
             elif (type(meta.get("end_ms")) is not int or type(meta.get("duration_seconds")) is not int
-                  or origin + 86_400_000 > min(meta["end_ms"], start + meta["duration_seconds"] * 1000)):
-                lines.append("この起点から 24 時間分の監視期間を確認できません。")
+                  or origin + args.duration_secs * 1000 > min(meta["end_ms"], start + meta["duration_seconds"] * 1000)):
+                lines.append(f"この起点から {length}分の監視期間を確認できません。")
     except (OSError, ValueError, sqlite3.Error, OverflowError):
         print("測定情報、日別 DB とグループの構成を確認してください。", file=sys.stderr)
         return 2

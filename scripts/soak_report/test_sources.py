@@ -132,6 +132,7 @@ class SourcesTest(unittest.TestCase):
             self.assertEqual(rows, [
                 expected[0], (1, None, "collection_started"),
                 (2, None, "collection_stopped"), expected[1],
+                (4, "conn:1", "collection_late_entered"),
             ])
             self.assertEqual(len(warnings), 4)
             self.assertNotIn("SECRET", repr(warnings))

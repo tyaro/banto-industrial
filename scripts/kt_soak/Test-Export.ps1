@@ -46,13 +46,16 @@ for product in ('hub','chrono'):
     make_tstore(p/product/'19700101-001.sqlite3', [(1000,1,2)])
     make_tstore(p/product/'19700102-001.sqlite3', [(86400000,1,2)])
     (p/product/'other.sqlite3').write_bytes(b'SECRET')
-make_hub(p/'settings.sqlite3', [(1000,'conn:1','plc_disconnected')])
+late = ['collection_late_entered', 'collection_late_cleared']
+make_hub(p/'settings.sqlite3', [(1000,'conn:1','plc_disconnected'),
+    (1200,'conn:1',late[0]), (1250,'conn:1',late[1])])
 with sqlite3.connect(p/'settings.sqlite3') as db:
     db.execute("CREATE TABLE settings AS SELECT 'SECRET' AS private")
 make_historian(p/'chrono/events/events.sqlite3', [
     (1000,'conn:2','plc_disconnected'), (1100,'conn:2','plc_disconnected'),
     (1300,'conn:2','plc_reconnected'), (1400,'conn:2','plc_connected'),
-    (1500,'conn:2','plc_connected'), (1600,'conn:2','plc_connected')])
+    (1500,'conn:2','plc_connected'), (1600,'conn:2','plc_connected'),
+    (1700,'conn:2',late[0]), (1800,'conn:2',late[1])])
 with sqlite3.connect(p/'chrono/events/events.sqlite3') as db:
     db.executescript("""
       UPDATE events SET replaces_seq=1 WHERE seq=2;
@@ -97,12 +100,16 @@ for name in ('measurement.json','resources.csv'):
     assert (out/name).read_bytes() == (p/'measure'/name).read_bytes()
 for product in ('hub','chrono'):
     assert list(samples(out/product/'data','grp:1',1000,0,90000000)) == [(1000,False),(86400000,False)]
-assert events(out/'hub/events.sqlite3',0,3000) == ('hub',[(1000,'conn:1','plc_disconnected')],[],False)
+late = ['collection_late_entered', 'collection_late_cleared']
+source, rows, warnings, gaps = events(out/'hub/events.sqlite3',0,3000)
+assert source == 'hub' and not gaps
+assert rows == [(1000,'conn:1','plc_disconnected'),(1200,'conn:1',late[0]),(1250,'conn:1',late[1])], rows
 source, rows, warnings, gaps = events(out/'chrono/events.sqlite3',0,3000)
 assert source == 'chronogazer' and gaps and warnings
-assert rows == [(1100,'conn:2','plc_disconnected'),(1300,'conn:2','plc_reconnected')]
+assert rows == [(1100,'conn:2','plc_disconnected'),(1300,'conn:2','plc_reconnected'),
+                (1700,'conn:2',late[0]),(1800,'conn:2',late[1])], rows
 with sqlite3.connect(out/'chrono/events.sqlite3') as db:
-    assert db.execute('SELECT count(*) FROM events').fetchone()[0] == 2
+    assert db.execute('SELECT count(*) FROM events').fetchone()[0] == 4
     assert db.execute('SELECT count(*) FROM event_gaps').fetchone()[0] == 1
 assert not any(p.rglob('*-shm'))
 '@ | python -B - $root

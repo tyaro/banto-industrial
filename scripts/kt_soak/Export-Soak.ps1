@@ -165,7 +165,8 @@ foreach ($role in 'hub','chrono') {
 # 自由記述・名前・詳細・設定は転送しない。集計用の抜粋であり、復元用 DB ではない。
 $kinds = "('plc_connected','plc_disconnected','plc_reconnected','collection_started',
            'collection_stopped','clock_regression_entered','clock_regression_cleared',
-           'append_failure_entered','append_failure_cleared','abnormal_end')"
+           'append_failure_entered','append_failure_cleared','collection_late_entered',
+           'collection_late_cleared','abnormal_end')"
 $null = [KtSoakSqlite]::Run("$out\hub\events.sqlite3", "$hubSql
     CREATE TABLE collect_events AS SELECT id,ts,kind,connection_key FROM src.collect_events
     WHERE kind IN $kinds;")
