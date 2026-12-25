@@ -12,6 +12,7 @@ use crate::error::{Error, ErrorKind, Result};
 use crate::handle::{validate_start_requests, TagClientHandle};
 use crate::pinned_tls::PinnedHubTls;
 use crate::read_now::ReadNowValue;
+use crate::read_together::ReadTogetherValues;
 use crate::secret::SecretApiKey;
 use crate::types::{CatalogSnapshot, HubStatus, ValuesSnapshot};
 use crate::write::{send_write, validate_write_name, RequestedValue, WriteOptions, WriteReceipt};
@@ -377,6 +378,41 @@ impl RestClient {
             .await
             .map_err(|error| self.log_send_failure("read_tag_now", &error))?;
         crate::read_now::handle_response(&self.endpoint, external_name, response).await
+    }
+
+    /// Have the Hub read several tags with one request to the PLC (#1670,
+    /// `POST /api/v1/values/read-now`,
+    /// docs/hub/read-now-together-design.md). One request, never retried.
+    ///
+    /// Check [`HubStatus::supports_read_together`] first: an older Hub refuses
+    /// the request.
+    ///
+    /// Values are returned only when every tag was read with one request to
+    /// the PLC and one response; any failure fails the whole call, without
+    /// saying which tag caused it. They are **not** promised to be from one
+    /// PLC scan. See the [`crate::read_together`] module doc, and
+    /// [`crate::read_now`] for the ordering after a write.
+    ///
+    /// Refused before anything is sent ([`ErrorKind::InvalidTagSelection`]):
+    /// no name, the same name twice, or a name that [`Self::write_tag`] would
+    /// refuse. The limit on the number of tags (64) is the Hub's and fails with
+    /// the same kind.
+    ///
+    /// [`ErrorKind::InvalidTagSelection`]: crate::ErrorKind::InvalidTagSelection
+    pub async fn read_tags_now(&self, external_names: &[&str]) -> Result<ReadTogetherValues> {
+        let body = crate::read_together::request_body(external_names)?;
+        let request = self
+            .http
+            .post(self.endpoint.read_together_url())
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body);
+        let response = self
+            .secret
+            .apply_authorization(request)
+            .send()
+            .await
+            .map_err(|error| self.log_send_failure("read_tags_now", &error))?;
+        crate::read_together::handle_response(&self.endpoint, external_names, response).await
     }
 
     /// Connect the stream using this client's endpoint and secret.
