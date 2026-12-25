@@ -1672,3 +1672,84 @@ async fn clock_read_without_the_contract_sends_nothing_but_a_read_only_connectio
     assert_eq!(stats.clock_read_calls.load(Ordering::SeqCst), 3);
     assert_eq!(stats.sends.load(Ordering::SeqCst), 2);
 }
+
+/// `read_batch_together` は計画が 1 step で全件を覆うときだけ送り、それ以外は送らずに接続を保つ。
+#[tokio::test(start_paused = true)]
+async fn read_together_sends_exactly_one_step_or_nothing() {
+    let unsupported = |r: &Result<Value, ItemError>| matches!(r, Err(ItemError::Unsupported(_)));
+    let rejected = |r: &Result<Value, ItemError>| matches!(r, Err(ItemError::Rejected(_)));
+    for (covers, sends) in [
+        (vec![vec![1, 0]], 1),
+        (vec![vec![0], vec![1]], 0),
+        // 2 件目を覆う step が無い。
+        (vec![vec![0]], 0),
+        (vec![], 0),
+    ] {
+        let stats = Arc::<Stats>::default();
+        let mut conn = Conn::new(stats.clone());
+        let step = conn.step.clone();
+        let plan = |c: &Vec<u32>| Planned::new(step.clone(), c.clone());
+        conn.plan = Some(covers.iter().map(plan).collect());
+        let mut s = session(conn, Wire::new(stats.clone()), Arc::default());
+        let read = s.read_batch_together(&[spec(), spec()]).await.unwrap();
+        match (covers.len(), sends, read.unwrap()) {
+            (1, 1, TogetherRead::Read(r)) => assert_eq!(r, vec![Ok(Value::F64(7.0)); 2]),
+            (2, 0, TogetherRead::NotOneRequest) => {}
+            (1, 0, TogetherRead::Read(r)) => assert!(rejected(&r[0]) && unsupported(&r[1])),
+            (0, 0, TogetherRead::Read(r)) => assert!(r.len() == 2 && r.iter().all(unsupported)),
+            (_, _, other) => panic!("{covers:?}: {other:?}"),
+        }
+        assert_eq!(stats.sends.load(Ordering::SeqCst), sends, "{covers:?}");
+        assert!(s.is_connected());
+    }
+}
+
+/// 診断で範囲外と分かっているタグがあれば、ほかのタグも読まない。
+#[tokio::test(start_paused = true)]
+async fn read_together_refuses_a_tag_the_diagnostic_put_outside() {
+    let stats = Arc::<Stats>::default();
+    let mut s = session(
+        Conn::new(stats.clone()),
+        Wire::new(stats.clone()),
+        Arc::default(),
+    );
+    let (inside, mut outside) = (spec(), spec());
+    outside.address.canonical = "y".into();
+    let report = DiagnosticReport {
+        model: None,
+        model_reason: None,
+        counts: Vec::new(),
+        tags: vec![banto_driver_api::TagDiagnostic {
+            address: "y".into(),
+            verdict: banto_driver_api::TagVerdict::Outside("configured-count".into()),
+        }],
+    };
+    s.accept_diagnostic(std::slice::from_ref(&outside), &report);
+    let read = s.read_batch_together(&[inside, outside]).await.unwrap();
+    assert!(matches!(
+        read,
+        Some(TogetherRead::Read(r))
+            if matches!(r[..], [Err(ItemError::Rejected(_)), Err(ItemError::Unsupported(_))])
+    ));
+    assert_eq!(stats.sends.load(Ordering::SeqCst), 0);
+}
+
+/// 計画と応答の契約違反は、普通の読取りと同じく接続を閉じる。
+#[tokio::test(start_paused = true)]
+async fn read_together_keeps_the_plan_and_response_checks_fatal() {
+    for bad_cover in [true, false] {
+        let stats = Arc::<Stats>::default();
+        let events = Arc::<Recorder>::default();
+        let mut conn = Conn::new(stats.clone());
+        if bad_cover {
+            conn.plan = Some(vec![Planned::new(conn.step.clone(), vec![0, 0])]);
+        } else {
+            conn.decode_count = Some(0);
+        }
+        let mut s = session(conn, Wire::new(stats.clone()), events.clone());
+        let error = s.read_batch_together(&[spec()]).await.unwrap_err();
+        assert!(matches!(error, FatalError::Protocol(_)), "{error:?}");
+        assert!(events.has("C3") && !s.is_connected());
+        assert_eq!(stats.sends.load(Ordering::SeqCst), usize::from(!bad_cover));
+    }
+}

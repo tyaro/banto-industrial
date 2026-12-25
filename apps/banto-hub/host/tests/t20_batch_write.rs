@@ -64,6 +64,9 @@ use common::TempEnv;
 #[path = "t20_batch_write/sequence.rs"]
 mod sequence;
 
+#[path = "t20_batch_write/read_together.rs"]
+mod read_together;
+
 /// Temp-dir prefix passed to `TempEnv::new` (see `tests/common/mod.rs`).
 const TEMP_ENV_PREFIX: &str = "banto-hub-t20-batch-it";
 

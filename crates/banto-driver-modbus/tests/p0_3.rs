@@ -45,14 +45,16 @@
 //! #5 (`collection_over_several_periods_uses_exactly_one_socket`) is
 //! `banto-collect`'s, over the broker's frame-type registration (3c-join).
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use banto_driver_api::{
     ConnectContext, DataType, DriverAddress, DriverBase, FatalError, ItemError, Session, Settings,
-    StringEncoding, TagKind, TagSpec, Value, WriteItem,
+    StringEncoding, TagKind, TagSpec, TogetherRead, Value, WriteItem,
 };
 use banto_driver_engine::transport::TransportSpec;
-use banto_driver_engine::FrameSession;
+use banto_driver_engine::{EngineEvent, EngineEvents, FrameSession};
 use banto_driver_modbus::ModbusDriver;
 use banto_plc::modbus::simulator::Simulator;
 
@@ -834,4 +836,60 @@ mod writes {
         session.disconnect().await;
         sim.stop();
     }
+}
+
+/// Counts the steps the engine sends.
+#[derive(Default)]
+struct Steps(AtomicUsize);
+impl EngineEvents for Steps {
+    fn record(&self, event: EngineEvent) {
+        if matches!(event, EngineEvent::StepStarted(_)) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// #1670: registers are read together only when the planner makes one read of
+/// them; otherwise not a single request leaves.
+#[tokio::test]
+async fn tags_are_read_together_in_one_request_or_not_at_all() {
+    let sim = Simulator::start().await;
+    sim.set_holding_register(9, 0b1010);
+    sim.set_holding_register(12, 12);
+    let transport = TransportSpec::Tcp {
+        host: sim.addr.ip().to_string(),
+        port: sim.addr.port(),
+    };
+    let cx = ConnectContext::new("p0-3", Duration::from_secs(2), Duration::from_secs(5));
+    let steps = Arc::<Steps>::default();
+    let events: Arc<dyn EngineEvents> = steps.clone();
+    let mut session = FrameSession::connect(
+        &ModbusDriver,
+        &settings(&sim),
+        &transport,
+        &cx,
+        Some(events),
+    )
+    .await
+    .unwrap();
+    let (bit, word) = (DataType::Bit, DataType::U16);
+    let on = |v: bool| Ok(Value::Bit(v));
+    for (tags, expected) in [
+        (
+            vec![("40010.1", bit), ("40010.2", bit), ("40013", word)],
+            Some(vec![on(true), on(false), Ok(Value::F64(12.0))]),
+        ),
+        (vec![("40010", word), ("40110", word)], None),
+        (vec![("40010", word), ("00001", bit)], None),
+    ] {
+        let specs: Vec<TagSpec> = tags.iter().map(|(a, t)| spec(a, n(*t))).collect();
+        let before = steps.0.load(Ordering::SeqCst);
+        let read = session.read_batch_together(&specs).await.unwrap();
+        let sent = steps.0.load(Ordering::SeqCst) - before;
+        assert_eq!(sent, usize::from(expected.is_some()), "{tags:?}");
+        let expected = expected.map_or(TogetherRead::NotOneRequest, TogetherRead::Read);
+        assert_eq!(read, Some(expected), "{tags:?}");
+    }
+    session.disconnect().await;
+    sim.stop();
 }

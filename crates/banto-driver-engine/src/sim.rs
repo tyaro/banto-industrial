@@ -35,7 +35,8 @@ use std::time::{Duration, Instant};
 
 use crate::decode::{decode_string, encoding_table};
 use banto_driver_api::{
-    BoxFuture, DataType, FatalError, ItemError, Session, TagKind, TagSpec, Value, WriteItem,
+    BoxFuture, DataType, FatalError, ItemError, Session, TagKind, TagSpec, TogetherRead, Value,
+    WriteItem,
 };
 
 /// 生成値が変わる間隔。
@@ -310,6 +311,14 @@ impl Session for SimSession {
                 })
                 .collect())
         })
+    }
+
+    /// 1 回の呼び出しで全件を作るので、いつも 1 つの要求とみなす。
+    fn read_batch_together<'a>(
+        &'a mut self,
+        specs: &'a [TagSpec],
+    ) -> BoxFuture<'a, Result<Option<TogetherRead>, FatalError>> {
+        Box::pin(async move { Ok(Some(TogetherRead::Read(self.read_batch(specs).await?))) })
     }
 
     fn write_batch<'a>(
@@ -589,6 +598,16 @@ mod tests {
         assert_eq!(r.len(), 3);
         assert_eq!(r[0], Ok(Value::F64(7.0)));
         assert_eq!(r[2], Ok(Value::F64(7.0)));
+    }
+
+    #[tokio::test]
+    async fn read_together_always_fits_in_one_request() {
+        let mut s = SimDevice::new().connect();
+        let specs = [num("D0", DataType::U16), num("M9000", DataType::Bit)];
+        match s.read_batch_together(&specs).await.unwrap() {
+            Some(TogetherRead::Read(r)) => assert!(r.len() == 2 && r.iter().all(Result::is_ok)),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[tokio::test]

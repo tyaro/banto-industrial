@@ -2440,6 +2440,62 @@
         ],
         "type": "object"
       },
+      "ReadTogetherRequest": {
+        "additionalProperties": false,
+        "description": "`POST /api/v1/values/read-now` の request body。",
+        "properties": {
+          "tags": {
+            "description": "外部名 `{connection}.{group}.{tag}`。1〜64 件、重複なし、同じ 1 つの PLC 接続の\nタグだけ。",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 64,
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "tags"
+        ],
+        "type": "object"
+      },
+      "ReadTogetherResponse": {
+        "description": "`POST /api/v1/values/read-now` の応答。",
+        "properties": {
+          "t": {
+            "description": "Hub が読み終えて応答を作った時刻(ミリ秒 epoch)。PLC が値を採った時刻ではない。",
+            "format": "int64",
+            "type": "integer"
+          },
+          "values": {
+            "description": "要求の順で、必ず全件。",
+            "items": {
+              "$ref": "#/components/schemas/ReadTogetherValue"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "t",
+          "values"
+        ],
+        "type": "object"
+      },
+      "ReadTogetherValue": {
+        "properties": {
+          "tag": {
+            "type": "string"
+          },
+          "v": {
+            "description": "単票の `GET .../read-now` の `v` と同じ(数値は工学値)。"
+          }
+        },
+        "required": [
+          "tag",
+          "v"
+        ],
+        "type": "object"
+      },
       "ResolutionInput": {
         "additionalProperties": false,
         "properties": {
@@ -5374,6 +5430,59 @@
           }
         },
         "summary": "`POST /api/v1/values/batch` - レシピ一括書き込み（T20-3a）。",
+        "tags": [
+          "tag-space"
+        ]
+      }
+    },
+    "/api/v1/values/read-now": {
+      "post": {
+        "description": "1 回にまとまらないとき、1 件でも読めないタグがあるときは、何も読まずに断る。一部だけ\n読めた場合も値は返さない。約束するのは 1 回の要求と応答で読んだことまでで、PLC の同じ\nスキャンの値であることは約束しない。権限と公開の扱いは `GET /api/v1/values/{tag}/read-now`\nと同じ。失敗の本文は `error`・`detail` と、原因が 1 件に決まるときは `tag`。",
+        "operationId": "v1_values_read_together",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReadTogetherRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReadTogetherResponse"
+                }
+              }
+            },
+            "description": "全部のタグの値"
+          },
+          "403": {
+            "description": "読取りの権限が無い"
+          },
+          "404": {
+            "description": "not_found（無い、または公開していないタグ）"
+          },
+          "409": {
+            "description": "read_target_changed（適用していない設定の変更があり何も読んでいない、または読む間に設定か運転が変わった）"
+          },
+          "422": {
+            "description": "invalid_read_tags（件数・重複・知らない欄）/ not_plc_backed / invalid_address / different_connections / not_one_request（1 回の要求にまとまらない。何も読んでいない）"
+          },
+          "501": {
+            "description": "read_unsupported_protocol / read_together_unsupported（接続のドライバが対応していない）"
+          },
+          "502": {
+            "description": "read_failed（PLC から読めない）"
+          },
+          "503": {
+            "description": "no_session（収集のセッションが無い）"
+          }
+        },
+        "summary": "`POST /api/v1/values/read-now` - 複数のタグを、PLC への 1 回の要求と応答で読めたときだけ返す。",
         "tags": [
           "tag-space"
         ]

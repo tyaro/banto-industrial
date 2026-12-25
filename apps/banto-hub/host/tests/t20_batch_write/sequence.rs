@@ -22,10 +22,12 @@ struct Hold {
     release: Arc<Notify>,
 }
 
-struct Relay {
-    port: u16,
+pub(super) struct Relay {
+    pub(super) port: u16,
     /// 届いた 1401 の(先頭の番号, 点数)。
     writes: Arc<Mutex<Vec<(u32, u16)>>>,
+    /// 届いた 0401 の(先頭の番号, 点数)。
+    reads: Arc<Mutex<Vec<(u32, u16)>>>,
     hold: Arc<Mutex<Option<Hold>>>,
 }
 
@@ -38,9 +40,12 @@ async fn frame(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
     Ok(data)
 }
 
-/// 1401 なら(先頭の番号, 点数)。番号の幅は iQ-R の形(サブコマンド 2・3)で 4、ほかは 3 バイト。
-fn written(request: &[u8]) -> Option<(u32, u16)> {
-    if request.get(15..17)? != [0x01, 0x14] {
+const BULK_READ: u16 = 0x0401;
+const BULK_WRITE: u16 = 0x1401;
+
+/// `command` なら(先頭の番号, 点数)。番号の幅は iQ-R の形(サブコマンド 2・3)で 4、ほかは 3 バイト。
+fn bulk(request: &[u8], command: u16) -> Option<(u32, u16)> {
+    if request.get(15..17)? != command.to_le_bytes() {
         return None;
     }
     let (number, count) = if request[17] & 2 != 0 {
@@ -55,17 +60,25 @@ fn written(request: &[u8]) -> Option<(u32, u16)> {
 }
 
 impl Relay {
-    async fn start(device: SocketAddr) -> Self {
+    pub(super) async fn start(device: SocketAddr) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let relay = Self {
             port: listener.local_addr().unwrap().port(),
             writes: Arc::default(),
+            reads: Arc::default(),
             hold: Arc::default(),
         };
-        let (writes, hold) = (relay.writes.clone(), relay.hold.clone());
+        let (writes, reads) = (relay.writes.clone(), relay.reads.clone());
+        let hold = relay.hold.clone();
         tokio::spawn(async move {
             while let Ok((hub, _)) = listener.accept().await {
-                tokio::spawn(pump(hub, device, writes.clone(), hold.clone()));
+                tokio::spawn(pump(
+                    hub,
+                    device,
+                    writes.clone(),
+                    reads.clone(),
+                    hold.clone(),
+                ));
             }
         });
         relay
@@ -74,19 +87,27 @@ impl Relay {
     fn writes(&self) -> Vec<(u32, u16)> {
         self.writes.lock().unwrap().clone()
     }
+
+    pub(super) fn reads(&self) -> Vec<(u32, u16)> {
+        self.reads.lock().unwrap().clone()
+    }
 }
 
 async fn pump(
     mut hub: TcpStream,
     device: SocketAddr,
     writes: Arc<Mutex<Vec<(u32, u16)>>>,
+    reads: Arc<Mutex<Vec<(u32, u16)>>>,
     hold: Arc<Mutex<Option<Hold>>>,
 ) {
     let Ok(mut device) = TcpStream::connect(device).await else {
         return;
     };
     while let Ok(request) = frame(&mut hub).await {
-        let write = written(&request);
+        if let Some(read) = bulk(&request, BULK_READ) {
+            reads.lock().unwrap().push(read);
+        }
+        let write = bulk(&request, BULK_WRITE);
         if let Some(write) = write {
             writes.lock().unwrap().push(write);
         }

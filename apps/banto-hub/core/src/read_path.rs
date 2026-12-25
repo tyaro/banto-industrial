@@ -61,6 +61,8 @@ use banto_tags::{scale_raw, Scaling, PLC_TAG_KIND};
 
 use crate::hub::CollectorManager;
 
+pub mod together;
+
 /// 拒否理由([`crate::write_path::WriteRejection`]の読み取り版)。監査・
 /// レート制限・writable/実効enabled検査は無い - このモジュールの doc
 /// comment参照。
@@ -181,13 +183,7 @@ async fn read_resolved(
     map: &crate::hub::TagMap,
     entry: &crate::hub::TagEntry,
 ) -> Result<ReadNowValue, ReadNowRejection> {
-    // gate 2: PLC タグのみ対象(このモジュールの doc comment参照) - internal/
-    // computed タグは PLC 接続を経由しないので、その場読みという概念自体が
-    // 意味を持たない(cache 読みを使うべき)。
-    if entry.tag_kind != PLC_TAG_KIND {
-        return Err(ReadNowRejection::NotPlcBacked);
-    }
-
+    require_plc_backed(entry)?;
     let (connection_id, _group_id, tag_id) = entry.ids;
 
     let conn = manager
@@ -236,12 +232,29 @@ async fn read_resolved(
         }
     };
 
-    // スケーリング(このモジュールの doc comment「スケーリング」節参照):
-    // 数値のみ cache 読みと同じ scale_raw を適用する。`Scaling::from_parts`
-    // は永続化済みの行に対しては到達不能な Err のみを返す - 防御的に
-    // no-scaling へフォールバックする(`crate::write_path::build_plc_write_request`
-    // の unscale と同じ流儀)。
-    let value = match value {
+    Ok(ReadNowValue {
+        tag: tag.to_string(),
+        value: engineering_value(&tag_row, value),
+    })
+}
+
+/// gate 2: PLC タグのみ対象(このモジュールの doc comment参照) - internal/
+/// computed タグは PLC 接続を経由しないので、その場読みという概念自体が
+/// 意味を持たない(cache 読みを使うべき)。
+fn require_plc_backed(entry: &crate::hub::TagEntry) -> Result<(), ReadNowRejection> {
+    if entry.tag_kind != PLC_TAG_KIND {
+        return Err(ReadNowRejection::NotPlcBacked);
+    }
+    Ok(())
+}
+
+/// スケーリング(このモジュールの doc comment「スケーリング」節参照):
+/// 数値のみ cache 読みと同じ scale_raw を適用する。`Scaling::from_parts`
+/// は永続化済みの行に対しては到達不能な Err のみを返す - 防御的に
+/// no-scaling へフォールバックする(`crate::write_path::build_plc_write_request`
+/// の unscale と同じ流儀)。
+fn engineering_value(tag_row: &banto_tags::Tag, value: PlcValue) -> PlcValue {
+    match value {
         PlcValue::F64(raw) => {
             let scaling = Scaling::from_parts(
                 tag_row.raw_lo,
@@ -258,12 +271,7 @@ async fn read_resolved(
             PlcValue::F64(scaled)
         }
         other => other,
-    };
-
-    Ok(ReadNowValue {
-        tag: tag.to_string(),
-        value,
-    })
+    }
 }
 
 /// R2b-2c(docs/hub/driver/banto-hub-driver-address-design.md §4.1・§4.2)/ R2b-3a-2

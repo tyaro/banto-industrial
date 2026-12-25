@@ -27,6 +27,7 @@ mod parse_addresses;
 mod postgres_connections;
 mod r2b1d_secrets;
 mod r2b1e_secrets;
+mod read_together;
 mod session_revocation;
 mod sink;
 mod store_retention;

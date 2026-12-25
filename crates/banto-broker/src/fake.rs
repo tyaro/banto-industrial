@@ -34,7 +34,8 @@ use std::time::Duration;
 use banto_driver_api::{
     AddressError, BoxFuture, Capabilities, ConnectContext, DataType, DriverAddress, DriverBase,
     DriverDescriptor, DriverEntry, DriverId, DriverRegistry, FatalError, FieldError, ItemError,
-    ReadQuality, Reading, Session, SessionDriver, Settings, TagKind, TagSpec, Value, WriteItem,
+    ReadQuality, Reading, Session, SessionDriver, Settings, TagKind, TagSpec, TogetherRead, Value,
+    WriteItem,
 };
 use tokio::sync::mpsc;
 
@@ -85,6 +86,18 @@ struct State {
     /// Runs once at the end of the next call that touches this address.
     after_call: HashMap<String, Box<dyn FnOnce() + Send>>,
     broken: bool,
+    /// What `read_batch_together` does (the default has no contract).
+    together: Together,
+}
+
+/// How the fake answers `read_batch_together`.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) enum Together {
+    #[default]
+    NoContract,
+    NotOneRequest,
+    /// Read like `read_batch` (logged as `R:` too).
+    Fits,
 }
 
 /// The fake device - see the module doc. Cheap to clone (`Arc`); every clone
@@ -156,6 +169,11 @@ impl FakePlc {
     /// Whether sessions report `is_broken` (a reconnect does not reset it).
     pub(crate) fn set_broken(&self, broken: bool) {
         self.lock().broken = broken;
+    }
+
+    /// What `read_batch_together` does from now on.
+    pub(crate) fn set_together(&self, together: Together) {
+        self.lock().together = together;
     }
 
     fn log_call<'a>(&self, kind: &str, addresses: impl Iterator<Item = &'a str>) {
@@ -341,6 +359,20 @@ impl Session for FakeSession {
                     })
                 })
                 .collect())
+        })
+    }
+
+    fn read_batch_together<'a>(
+        &'a mut self,
+        specs: &'a [TagSpec],
+    ) -> BoxFuture<'a, Result<Option<TogetherRead>, FatalError>> {
+        let together = self.plc.lock().together;
+        Box::pin(async move {
+            Ok(match together {
+                Together::NoContract => None,
+                Together::NotOneRequest => Some(TogetherRead::NotOneRequest),
+                Together::Fits => Some(TogetherRead::Read(self.read_batch(specs).await?)),
+            })
         })
     }
 

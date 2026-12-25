@@ -275,6 +275,7 @@ use sink::{sink_admin_router, sink_groups_router};
 mod admin_status;
 // #1280: 管理画面からの手動書き込みの口（`/api/tags/{id}/write-target`・`/api/tags/{id}/write`）。
 mod admin_write;
+mod read_together;
 mod tag_space;
 mod word_range;
 mod write;
@@ -288,6 +289,10 @@ mod log_feed;
 use log_feed::{
     __path_log_feed, log_feed_router, ConnectionLogEntry, LogFeedEntry, LogFeedResponse,
     OperationLogEntry, WriteLogEntry,
+};
+use read_together::{
+    __path_v1_values_read_together, v1_values_read_together, ReadTogetherRequest,
+    ReadTogetherResponse, ReadTogetherValue, READ_TOGETHER_PATH,
 };
 use tag_space::{
     __path_v1_status, __path_v1_tags, __path_v1_value_read_now, __path_v1_value_single,

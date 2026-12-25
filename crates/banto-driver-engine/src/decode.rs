@@ -1,6 +1,6 @@
 //! ドライバが返した生の値をホストの値へ写す。文字列のバイト順はドライバが揃える。
 
-use banto_driver_api::{DataType, ItemError, RawValue, StringEncoding, TagKind, Value};
+use banto_driver_api::{DataType, ItemError, RawValue, StringEncoding, TagKind, TagSpec, Value};
 
 /// `StringEncoding` に対応する `encoding_rs` の表。
 pub(crate) fn encoding_table(encoding: StringEncoding) -> &'static encoding_rs::Encoding {
@@ -20,6 +20,18 @@ pub fn decode_string(bytes: &[u8], encoding: StringEncoding) -> Result<String, I
     } else {
         Ok(text.into_owned())
     }
+}
+
+/// `specs` と同じ順の生の値を、件ごとに写す。
+pub(crate) fn decode_values(
+    specs: &[TagSpec],
+    values: Vec<Result<RawValue, ItemError>>,
+) -> Vec<Result<Value, ItemError>> {
+    specs
+        .iter()
+        .zip(values)
+        .map(|(spec, value)| value.and_then(|raw| decode_value(&spec.kind, raw)))
+        .collect()
 }
 
 /// 数値の整数精度は API の Value 契約どおり f64 に揃える。

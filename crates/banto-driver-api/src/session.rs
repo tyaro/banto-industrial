@@ -21,7 +21,7 @@ use std::time::Duration;
 use crate::driver::DriverBase;
 use crate::error::{FatalError, ItemError};
 use crate::settings::Settings;
-use crate::types::{Reading, TagSpec, Value, WriteItem};
+use crate::types::{Reading, TagSpec, TogetherRead, Value, WriteItem};
 
 /// A boxed, `Send` future - what keeps [`SessionDriver`] and [`Session`]
 /// object-safe. The same definition as `banto_plc::BoxFuture`.
@@ -163,6 +163,25 @@ pub trait Session: Send + 'static {
         })
     }
 
+    /// Read `specs` only if one request and its one response give every value
+    /// (#1670). `None` means the driver has no such contract, nothing was
+    /// sent. `Some(NotOneRequest)` means these tags need more than one
+    /// request, nothing was sent. `Err` is connection-fatal.
+    ///
+    /// In `Some(Read)` the results are `specs.len()`, in `specs` order. When a
+    /// tag cannot be read at all (no request can carry it), nothing is sent:
+    /// that tag has its own [`ItemError`] and every other tag is
+    /// [`ItemError::Rejected`].
+    ///
+    /// The values come from one request and one response. That they are from
+    /// the same scan of the device's program is **not** promised.
+    fn read_batch_together<'a>(
+        &'a mut self,
+        _specs: &'a [TagSpec],
+    ) -> BoxFuture<'a, Result<Option<TogetherRead>, FatalError>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// Write `items`, with the same contract as
     /// [`read_batch`](Self::read_batch). The default refuses with
     /// [`FatalError::Protocol`] (a read-only driver).
@@ -241,6 +260,12 @@ mod tests {
     fn default_read_clock_has_no_contract() {
         let mut s: Box<dyn Session> = Box::new(ReadOnly);
         assert_eq!(block_on_ready(s.read_clock()), Ok(None));
+    }
+
+    #[test]
+    fn default_read_batch_together_has_no_contract() {
+        let mut s: Box<dyn Session> = Box::new(ReadOnly);
+        assert_eq!(block_on_ready(s.read_batch_together(&[])), Ok(None));
     }
 
     #[test]
