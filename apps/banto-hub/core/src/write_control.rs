@@ -621,7 +621,8 @@ pub struct WriteControl {
     /// 停止の世代と、`op_lock` に並んでいる停止の数。ライブフラグの切り替えは
     /// このロックの中で行う (このモジュール doc「ロック順序」「並んでいる停止が
     /// あれば、再開は始めない」)。
-    stop_state: SyncMutex<StopState>,
+    /// 受付の控え ([`WriteAdmission`]) も同じものを見るので `Arc` で共有する。
+    stop_state: Arc<SyncMutex<StopState>>,
     /// 停止の知らせ。[`Self::disable`] が世代を進めたのと同じロックの中で
     /// `notify_waiters` する。再開は `op_lock` を持ったまま長く待つところ
     /// (遅れている停止の DB 書き込み・自分の DB 保存) でこれを待ち、停止が
@@ -654,6 +655,22 @@ struct StopState {
     /// ライブフラグを落としたが、まだ `op_lock` を取れていない停止の数
     /// ([`QueuedStop`])。0 より大きい間は、再開は「停止が来た」とみなす。
     queued: u64,
+}
+
+/// 受付中だった時点の控え ([`WriteControl::admit`])。その後に 1 度でも停止したら、
+/// 再開の後でも無効。複数件を順に送る書込みが、送る直前ごとに確かめる (#1669)。
+#[derive(Debug, Clone)]
+pub struct WriteAdmission {
+    stop_state: Arc<SyncMutex<StopState>>,
+    generation: u64,
+}
+
+impl WriteAdmission {
+    /// 控えてから停止していないか。フラグを落とすのは世代を進める
+    /// `disable_locked` だけなので、世代だけを比べる。
+    pub fn is_current(&self) -> bool {
+        lock_ignoring_poison(&self.stop_state).generation == self.generation
+    }
 }
 
 impl StopState {
@@ -882,7 +899,7 @@ impl WriteControl {
             was_enabled_before_restart: enabled,
             state_file,
             state_dir: None,
-            stop_state: SyncMutex::new(StopState::default()),
+            stop_state: Arc::new(SyncMutex::new(StopState::default())),
             stop_signal: Notify::new(),
             op_lock: AsyncMutex::new(()),
             persistence_warning: Arc::new(SyncMutex::new(WarningSlot { seq: 0, warning })),
@@ -930,6 +947,15 @@ impl WriteControl {
 
     pub fn is_enabled(&self) -> bool {
         self.enabled.load(Ordering::SeqCst)
+    }
+
+    /// 受付中なら、受付の有効と停止の世代を同じロックの中で読んで控える。停止中は `None`。
+    pub fn admit(&self) -> Option<WriteAdmission> {
+        let state = lock_ignoring_poison(&self.stop_state);
+        self.is_enabled().then(|| WriteAdmission {
+            stop_state: self.stop_state.clone(),
+            generation: state.generation,
+        })
     }
 
     /// 起動時に復元した値 (`GET /api/v1/status` の
@@ -1743,6 +1769,22 @@ mod tests {
         assert!(control.is_enabled());
         control.disable();
         assert!(!control.is_enabled());
+    }
+
+    /// 停止で無効になり、再開しても戻らない。停止中は取れない。
+    #[test]
+    fn an_admission_ends_at_the_first_stop() {
+        let control = WriteControl::new(false);
+        assert!(control.admit().is_none());
+        control.enable();
+        let before = control.admit().expect("enabled");
+        assert!(before.is_current());
+        control.disable();
+        assert!(!before.is_current());
+        assert!(control.admit().is_none());
+        control.enable();
+        assert!(!before.is_current(), "a resume does not revive it");
+        assert!(control.admit().expect("enabled again").is_current());
     }
 
     #[tokio::test]

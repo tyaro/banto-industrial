@@ -78,6 +78,13 @@ struct State {
     clock_sets: Vec<banto_driver_api::CivilTime>,
     clock_reading: Option<banto_driver_api::CivilTime>,
     clock_reads: usize,
+    /// Every read/write call: `R:` / `W:` and its addresses in call order.
+    calls: Vec<String>,
+    /// Addresses the device refuses, for reads and writes.
+    item_errors: HashMap<String, ItemError>,
+    /// Runs once at the end of the next call that touches this address.
+    after_call: HashMap<String, Box<dyn FnOnce() + Send>>,
+    broken: bool,
 }
 
 /// The fake device - see the module doc. Cheap to clone (`Arc`); every clone
@@ -123,6 +130,49 @@ impl FakePlc {
     pub(crate) fn batch_counts(&self) -> (usize, usize) {
         let state = self.lock();
         (state.read_batches, state.write_batches)
+    }
+
+    /// The driver calls since the last [`Self::clear_calls`], e.g. `"W:D1"`.
+    pub(crate) fn calls(&self) -> Vec<String> {
+        self.lock().calls.clone()
+    }
+
+    pub(crate) fn clear_calls(&self) {
+        self.lock().calls.clear();
+    }
+
+    /// Answer `error` for this address from now on.
+    pub(crate) fn refuse_item(&self, canonical: &str, error: ItemError) {
+        self.lock().item_errors.insert(canonical.to_string(), error);
+    }
+
+    /// Run `hook` once, at the end of the next call that touches this address.
+    pub(crate) fn after_call(&self, canonical: &str, hook: impl FnOnce() + Send + 'static) {
+        self.lock()
+            .after_call
+            .insert(canonical.to_string(), Box::new(hook));
+    }
+
+    /// Whether sessions report `is_broken` (a reconnect does not reset it).
+    pub(crate) fn set_broken(&self, broken: bool) {
+        self.lock().broken = broken;
+    }
+
+    fn log_call<'a>(&self, kind: &str, addresses: impl Iterator<Item = &'a str>) {
+        let addresses: Vec<&str> = addresses.collect();
+        self.lock()
+            .calls
+            .push(format!("{kind}:{}", addresses.join(",")));
+    }
+
+    fn run_hooks<'a>(&self, addresses: impl Iterator<Item = &'a str>) {
+        for address in addresses {
+            // Out of the lock: a hook may use this device.
+            let hook = self.lock().after_call.remove(address);
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
     }
 
     /// Completed send/receive phases in `Behaviour::Steps`.
@@ -225,6 +275,10 @@ struct FakeSession {
 }
 
 impl Session for FakeSession {
+    fn is_broken(&self) -> bool {
+        self.plc.lock().broken
+    }
+
     fn read_batch<'a>(
         &'a mut self,
         specs: &'a [TagSpec],
@@ -233,15 +287,22 @@ impl Session for FakeSession {
             // An await point inside the call, like a real wire round trip,
             // so the job loop's "one call at a time" is actually exercised.
             self.plc.lock().read_batches += 1;
+            self.plc
+                .log_call("R", specs.iter().map(|s| s.address.canonical.as_str()));
             tokio::task::yield_now().await;
             if let Some(err) = self.plc.take_fatal() {
                 return Err(err);
             }
             let short = self.plc.run_behaviour().await?;
+            self.plc
+                .run_hooks(specs.iter().map(|s| s.address.canonical.as_str()));
             let state = self.plc.lock();
             let mut results: Vec<Result<Value, ItemError>> = specs
                 .iter()
                 .map(|spec| {
+                    if let Some(error) = state.item_errors.get(&spec.address.canonical) {
+                        return Err(error.clone());
+                    }
                     let word = state
                         .words
                         .get(&spec.address.canonical)
@@ -289,15 +350,23 @@ impl Session for FakeSession {
     ) -> BoxFuture<'a, Result<Vec<Result<(), ItemError>>, FatalError>> {
         Box::pin(async move {
             self.plc.lock().write_batches += 1;
+            self.plc
+                .log_call("W", items.iter().map(|i| i.spec.address.canonical.as_str()));
             tokio::task::yield_now().await;
             if let Some(err) = self.plc.take_fatal() {
                 return Err(err);
             }
             let short = self.plc.run_behaviour().await?;
+            self.plc
+                .run_hooks(items.iter().map(|i| i.spec.address.canonical.as_str()));
             let mut state = self.plc.lock();
             let mut results: Vec<Result<(), ItemError>> = items
                 .iter()
                 .map(|item| {
+                    let canonical = &item.spec.address.canonical;
+                    if let Some(error) = state.item_errors.get(canonical) {
+                        return Err(error.clone());
+                    }
                     let word = match item.value {
                         Value::Bit(b) => u16::from(b),
                         Value::F64(v) => v as u16,

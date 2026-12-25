@@ -25,7 +25,8 @@
 //! - タスクの終わり（panic でも）で数を減らす。0 になれば待ち手を起こす。
 //!
 //! 使う側: API キーの変更・OPC UA 設定の PUT・時計合わせの PUT（保存）と POST（手動
-//! 実行、`crate::rest` の clock-sync）（`spawn`。終了中は 503）、取り込みの監査
+//! 実行、`crate::rest` の clock-sync）・順番書き（`crate::rest` の write_sequence。閉じた後は
+//! 送っていない件も送らない）（`spawn`。終了中は 503）、取り込みの監査
 //! （`crate::ingest::audit::record`）・取り込みの WS の接続ごとの監査の記録のタスク
 //! （`crate::ingest::audit::IngestAuditWriter`。WS が開いている間ずっと数える。終了は冒頭で
 //! WS を閉じさせる）と書込みの

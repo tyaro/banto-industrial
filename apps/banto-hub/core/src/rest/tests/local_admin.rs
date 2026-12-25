@@ -732,7 +732,11 @@ async fn lan_delivery_keeps_the_data_route_checks() {
         assert_eq!(admin_get(&lan, path, admin).await.0, StatusCode::FORBIDDEN);
         assert_eq!(admin_get(&lan, path, key).await.0, StatusCode::NOT_FOUND);
     }
-    for path in ["/api/v1/values/absent", "/api/v1/values/batch"] {
+    for path in [
+        "/api/v1/values/absent",
+        "/api/v1/values/batch",
+        "/api/v1/values/sequence",
+    ] {
         assert_eq!(
             admin_post(&lan, path, admin, json!({})).await.0,
             StatusCode::FORBIDDEN

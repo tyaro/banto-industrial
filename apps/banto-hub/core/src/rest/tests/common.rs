@@ -90,6 +90,8 @@ pub(super) struct TestEnv {
     /// 失敗注入、`crate::hub` 参照）を endpoint 越しのテストから
     /// 呼ぶために持つ。
     pub(super) manager: Arc<CollectorManager>,
+    /// router と同じ書込み監査(拒否の行は `write_pending` で書き出してから読む)。
+    pub(super) write_audit: crate::write_audit::WriteAuditService,
     pub(super) _dir: tempfile::TempDir,
 }
 
@@ -256,7 +258,7 @@ async fn test_env_on_pool(
         local_admin,
         tx,
         write_control,
-        write_audit,
+        write_audit.clone(),
         mqtt,
         grpc_server,
         crate::profile_paths::DEFAULT_PROFILE_ID.to_string(),
@@ -269,6 +271,7 @@ async fn test_env_on_pool(
         api_keys,
         pool,
         manager,
+        write_audit,
         _dir: dir,
     }
 }

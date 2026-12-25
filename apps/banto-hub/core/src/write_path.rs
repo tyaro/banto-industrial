@@ -244,6 +244,8 @@ use banto_broker::WriteTargetFingerprint;
 
 pub use crate::write_audit::ExternalChannel;
 
+pub(crate) mod sequence;
+
 impl ExternalChannel {
     fn publication_route(self) -> crate::hub::Route {
         match self {
@@ -1508,6 +1510,115 @@ async fn prepare_batch_entry(
     })
 }
 
+impl PreparedWrite {
+    /// この 1 件の監査の行(まとめ書きと順番書きが共有する)。
+    fn audit_row(
+        &self,
+        (ctx, channel): (&ApiKeyContext, ExternalChannel),
+        result: WriteAuditResult,
+        claim: &AuditClaim,
+    ) -> WriteAuditRow {
+        WriteAuditRow::new(
+            AuditPrincipal::api_key(channel, ctx.id, ctx.name.clone(), ctx.prefix.clone()),
+            self.tag_id,
+            self.tag_name.clone(),
+            WriteAuditAction::Write,
+            result,
+        )
+        .with_value_requested_opt(self.value.as_audit_value())
+        .with_value_requested_text(self.value.as_audit_text())
+        .with_claim(claim)
+    }
+
+    /// broker へ渡す 1 件。`conn` は照合した接続の行。
+    fn build_item(
+        &self,
+        registry: &banto_driver_api::DriverRegistry,
+        conn: &banto_tags::PlcConnection,
+    ) -> Result<WriteItem, WriteRejection> {
+        match &self.value {
+            ConvertedValue::Numeric(data_type, value) => build_plc_write_item(
+                registry,
+                conn,
+                &self.entry,
+                *data_type,
+                &self.tag_row,
+                *value,
+            ),
+            ConvertedValue::Str(text) => {
+                build_plc_string_write_item(registry, conn, &self.entry, &self.tag_row, text)
+            }
+        }
+    }
+}
+
+/// 複数件の書き込みの collection-running チェック(全体で 1 回)。コントローラが
+/// 無ければ `None`、運転中でなければその状態を返す。
+fn running_mode(deps: &WriteDeps<'_>) -> Result<Option<RunMode>, CollectionState> {
+    let Some(controller) = deps.collection_controller else {
+        return Ok(None);
+    };
+    let status = controller.status();
+    if status.state != CollectionState::Running {
+        return Err(status.state);
+    }
+    Ok(Some(status.mode))
+}
+
+/// 全エントリを [`prepare_batch_entry`] へ通し、定義上の拒否を監査へ残す
+/// (まとめ書きと順番書きが共有する)。結果は入力順。
+async fn prepare_entries(
+    map: &TagMap,
+    expected: &mut HashMap<i64, WriteTargetFingerprint>,
+    deps: &WriteDeps<'_>,
+    (ctx, channel): (&ApiKeyContext, ExternalChannel),
+    collection_mode: Option<RunMode>,
+    entries: &[(String, Option<RequestedValue>)],
+    claim: &AuditClaim,
+) -> Vec<Result<PreparedWrite, WriteRejection>> {
+    let mut results = Vec::with_capacity(entries.len());
+    let mut rejected = Vec::new();
+    for (tag, requested) in entries {
+        let prepared =
+            prepare_batch_entry(map, expected, deps, collection_mode, tag, requested.clone()).await;
+        if let Err(rejection) = &prepared {
+            if let Some(reason) = gate_rejection_reason(rejection, map, tag) {
+                rejected.push((tag.as_str(), reason));
+            }
+        }
+        results.push(prepared);
+    }
+    // 拒否の監査は、同じ公開範囲の snapshot を使い、表を 1 回だけ lock して全件を足す
+    // (DB を待たない。#945 の総点検)。
+    if !rejected.is_empty() {
+        deps.write_audit.record_rejections_claimed(
+            rejecting_key(ctx, channel),
+            rejected
+                .iter()
+                .map(|&(tag, reason)| (rejection_tag_id(map, tag), tag, reason)),
+            claim,
+        );
+    }
+    results
+}
+
+/// gate 5(受付 off)で全件を断ったときの監査の行(まとめ書きと順番書きが共有する)。
+async fn audit_writes_disabled(
+    deps: &WriteDeps<'_>,
+    key: (&ApiKeyContext, ExternalChannel),
+    prepared: &[PreparedWrite],
+    claim: &AuditClaim,
+) {
+    for p in prepared {
+        let row = p.audit_row(key, WriteAuditResult::SuppressedDisabled, claim);
+        if let Err(err) = deps.write_audit.insert_row(&row).await {
+            eprintln!(
+                "banto-hub: 書き込み監査(suppressed_disabled、バッチ)の記録に失敗しました: {err}"
+            );
+        }
+    }
+}
+
 /// #711(2026-10-29 オーナー決定): 定義上の拒否(catalog に無い・非公開・書込み不可・
 /// タグ無効・書き込み先の不一致)を書込み監査へ `rejected` として残す。以前は「監査不要」として
 /// 残していなかった。同じ(キー, タグ, 理由)は窓の中で 1 行にまとまる
@@ -2082,10 +2193,9 @@ pub async fn execute_write_batch(
     let (map, generation, _) = deps
         .manager
         .write_catalog(Some(channel.publication_route()));
-    let collection_mode = if let Some(controller) = deps.collection_controller {
-        let status = controller.status();
-        let state = status.state;
-        if state != CollectionState::Running {
+    let collection_mode = match running_mode(deps) {
+        Ok(mode) => mode,
+        Err(state) => {
             return entries
                 .into_iter()
                 .map(|(tag, _)| BatchEntryOutcome {
@@ -2094,43 +2204,22 @@ pub async fn execute_write_batch(
                 })
                 .collect();
         }
-        Some(status.mode)
-    } else {
-        None
     };
 
     // 2. 事前ゲート all-or-nothing: 全エントリを prepare_batch_entry
     // (resolve_write_target → convert_value)へ通す。
     let mut expected = HashMap::new();
-    let mut prepare_results = Vec::with_capacity(entries.len());
-    let mut rejected = Vec::new();
-    for (tag, requested) in &entries {
-        let prepared = prepare_batch_entry(
-            &map,
-            &mut expected,
-            deps,
-            collection_mode,
-            tag,
-            requested.clone(),
-        )
-        .await;
-        if let Err(rejection) = &prepared {
-            if let Some(reason) = gate_rejection_reason(rejection, &map, tag) {
-                rejected.push((tag.as_str(), reason));
-            }
-        }
-        prepare_results.push(prepared);
-    }
-    // 拒否の監査は、同じ公開範囲の snapshot を使い、表を 1 回だけ lock して全件を足す
-    // (DB を待たない。#945 の総点検)。
-    if !rejected.is_empty() {
-        deps.write_audit.record_rejections(
-            rejecting_key(ctx, channel),
-            rejected
-                .iter()
-                .map(|&(tag, reason)| (rejection_tag_id(&map, tag), tag, reason)),
-        );
-    }
+    let claim = AuditClaim::default();
+    let prepare_results = prepare_entries(
+        &map,
+        &mut expected,
+        deps,
+        (ctx, channel),
+        collection_mode,
+        &entries,
+        &claim,
+    )
+    .await;
 
     if prepare_results.iter().any(Result::is_err) {
         // 1件でも NG なら実書き込みを一切しない - 書込みの監査行も broker 呼び出し
@@ -2155,22 +2244,7 @@ pub async fn execute_write_batch(
 
     // 3. gate 5: write_control off なら全エントリ拒否(単票と同じ監査行)。
     if !deps.write_control.is_enabled() {
-        for p in &prepared {
-            let row = WriteAuditRow::new(
-                AuditPrincipal::api_key(channel, ctx.id, ctx.name.clone(), ctx.prefix.clone()),
-                p.tag_id,
-                p.tag_name.clone(),
-                WriteAuditAction::Write,
-                WriteAuditResult::SuppressedDisabled,
-            )
-            .with_value_requested_opt(p.value.as_audit_value())
-            .with_value_requested_text(p.value.as_audit_text());
-            if let Err(err) = deps.write_audit.insert_row(&row).await {
-                eprintln!(
-                    "banto-hub: 書き込み監査(suppressed_disabled、バッチ)の記録に失敗しました: {err}"
-                );
-            }
-        }
+        audit_writes_disabled(deps, (ctx, channel), &prepared, &claim).await;
         return prepared
             .into_iter()
             .map(|p| BatchEntryOutcome {
@@ -2270,15 +2344,7 @@ pub async fn execute_write_batch(
         let mut committed = Vec::with_capacity(group_indices.len());
         for &i in &group_indices {
             let p = &prepared[i];
-            let pending_row = WriteAuditRow::new(
-                AuditPrincipal::api_key(channel, ctx.id, ctx.name.clone(), ctx.prefix.clone()),
-                p.tag_id,
-                p.tag_name.clone(),
-                WriteAuditAction::Write,
-                WriteAuditResult::Ok,
-            )
-            .with_value_requested_opt(p.value.as_audit_value())
-            .with_value_requested_text(p.value.as_audit_text());
+            let pending_row = p.audit_row((ctx, channel), WriteAuditResult::Ok, &claim);
             match deps.write_audit.insert_pending(&pending_row).await {
                 Ok(audit_id) => {
                     committed.push((i, audit_id));
@@ -2304,24 +2370,7 @@ pub async fn execute_write_batch(
         for (i, audit_id) in committed {
             let p = &prepared[i];
             let conn = p.conn.as_ref().expect("group is keyed by connection id");
-            let request = match &p.value {
-                ConvertedValue::Numeric(data_type, value) => build_plc_write_item(
-                    deps.manager.registry(),
-                    conn,
-                    &p.entry,
-                    *data_type,
-                    &p.tag_row,
-                    *value,
-                ),
-                ConvertedValue::Str(text) => build_plc_string_write_item(
-                    deps.manager.registry(),
-                    conn,
-                    &p.entry,
-                    &p.tag_row,
-                    text,
-                ),
-            };
-            match request {
+            match p.build_item(deps.manager.registry(), conn) {
                 Ok(request) => {
                     requests.push(request);
                     sent_indices.push((i, audit_id));
@@ -2911,6 +2960,10 @@ mod admin_ui_target_tests;
 #[cfg(test)]
 #[path = "write_path/tests/heartbeat.rs"]
 mod heartbeat_tests;
+
+#[cfg(test)]
+#[path = "write_path/tests/sequence.rs"]
+mod sequence_tests;
 
 #[cfg(test)]
 mod tests {

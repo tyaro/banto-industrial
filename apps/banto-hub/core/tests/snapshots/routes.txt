@@ -125,6 +125,7 @@ POST /api/v1/datasets/{name}/rows
 POST /api/v1/db-commands/{name}/execute
 POST /api/v1/ingest/{id}/values
 POST /api/v1/values/batch
+POST /api/v1/values/sequence
 POST /api/v1/values/{tag}
 POST /api/word-blocks
 POST /api/write-audit/list

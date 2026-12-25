@@ -8,11 +8,12 @@
 use super::{
     __path_v1_events, __path_v1_status, __path_v1_tags, __path_v1_value_read_now,
     __path_v1_value_single, __path_v1_values, __path_v1_write_value, __path_v1_write_values_batch,
-    get, BatchWriteEntryRequest, BatchWriteEntryResponse, BatchWriteValueRequest,
-    BatchWriteValuesResponse, CatalogResponse, CatalogTagEntry, Config, ConnectionStatusEntry,
-    EventEntry, EventsResponse, GrpcStatusEntry, Json, MqttStatusEntry, OpenApi, ReadNowResponse,
-    Router, SingleValueResponse, State, StatusResponse, SwaggerUi, TagEntry, ValueEntry,
-    ValuesResponse, WriteValueRequest, WriteValueResponse,
+    __path_v1_write_values_sequence, get, BatchWriteEntryRequest, BatchWriteEntryResponse,
+    BatchWriteValueRequest, BatchWriteValuesResponse, CatalogResponse, CatalogTagEntry, Config,
+    ConnectionStatusEntry, EventEntry, EventsResponse, GrpcStatusEntry, Json, MqttStatusEntry,
+    OpenApi, ReadNowResponse, Router, SequenceEntryResponse, SequenceTagValue, SingleValueResponse,
+    State, StatusResponse, SwaggerUi, TagEntry, ValueEntry, ValuesResponse, WriteSequenceRequest,
+    WriteSequenceResponse, WriteValueRequest, WriteValueResponse,
 };
 use super::{config_bundle, datasets, db_commands, db_resources, word_block_admin};
 // #1253: 下のログのパネルの取得の口（GET /api/log-feed、画面のセッションだけ）。
@@ -86,6 +87,7 @@ use crate::clock_sync::{
         v1_value_read_now,
         v1_write_value,
         v1_write_values_batch,
+        v1_write_values_sequence,
         v1_status,
         v1_events,
         v1_ingest_values,
@@ -120,6 +122,10 @@ use crate::clock_sync::{
         BatchWriteValueRequest,
         BatchWriteEntryResponse,
         BatchWriteValuesResponse,
+        WriteSequenceRequest,
+        SequenceTagValue,
+        WriteSequenceResponse,
+        SequenceEntryResponse,
         IngestValuesMessage,
         IngestItem,
         IngestValuesResponse,

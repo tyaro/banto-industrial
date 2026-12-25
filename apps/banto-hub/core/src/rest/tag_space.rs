@@ -11,14 +11,14 @@ use super::{
     api_key_rejection_response, api_key_verdict, bearer_token, connections_with_collected_groups,
     effective_simulation_for_tag, extract_ws_protocol_token, forbidden_response, get, json,
     middleware, post, session_token_cannot_write_response, unauthorized_response, v1_events,
-    v1_write_value, v1_write_values_batch, value_source_for_tag, ApiError, ApiKeyContext,
-    ApiKeysService, ApplyReport, Arc, AuditEntry, AuditLogService, AuthState, BantoError,
-    BrokerConnectionStatus, CollectionController, CollectionState, CollectionStatus,
-    CollectorManager, ComputedEngine, ConnectionStatus, Db, Deserialize, Extension, HubSettingsExt,
-    IntoResponse, Json, ListParams, Method, MqttPublisher, Path, Query, Response, Router, RunMode,
-    Serialize, SettingsService, SinkStatusSnapshot, SinkStatusStore, State, StatusCode,
-    SystemInfoSampler, SystemInfoSnapshot, TagEntry, TagMap, ToSchema, WriteAuditService,
-    WriteControl, WriteState,
+    v1_write_value, v1_write_values_batch, v1_write_values_sequence, value_source_for_tag,
+    ApiError, ApiKeyContext, ApiKeysService, ApplyReport, Arc, AuditEntry, AuditLogService,
+    AuthState, BantoError, BrokerConnectionStatus, CollectionController, CollectionState,
+    CollectionStatus, CollectorManager, ComputedEngine, ConnectionStatus, Db, Deserialize,
+    Extension, HubSettingsExt, IntoResponse, Json, ListParams, Method, MqttPublisher, Path, Query,
+    Response, Router, RunMode, Serialize, SettingsService, SinkStatusSnapshot, SinkStatusStore,
+    State, StatusCode, SystemInfoSampler, SystemInfoSnapshot, TagEntry, TagMap, ToSchema,
+    WriteAuditService, WriteControl, WriteState,
 };
 use crate::api_keys::HubScopeChecks;
 
@@ -938,11 +938,14 @@ impl From<SinkStatusSnapshot> for SinkStatusEntry {
 ///   502 `write_uncertain`、確実に失敗したときは `write_failed` と区別する。
 /// - `word_blocks_v1`: #1583 の登録済み SLMP ワード列の範囲指定。
 ///   書込失敗時は確認済み、拒否、結果不明、未送信の語数を返す。
+/// - `write_sequence_v1`: #1669 の `POST /api/v1/values/sequence`。要求の順に 1 件ずつ
+///   書き、失敗したら残りを送らない。先頭の条件 `only_if` も含む。
 ///
 /// 一度出荷した名前は消さず、別の意味にも使い回さない。契約を変えるときは
 /// 新しい名前（例: `write_contract_v2`）を足す。古い Hub はこの欄自体を
 /// 返さないので、欄が無い＝未対応として扱う。
-pub(crate) const HUB_CAPABILITIES: &[&str] = &["write_contract_v1", "word_blocks_v1"];
+pub(crate) const HUB_CAPABILITIES: &[&str] =
+    &["write_contract_v1", "word_blocks_v1", "write_sequence_v1"];
 
 /// `GET /api/v1/status` の応答。T19 S5: `crate::mcp`の`get_server_status`
 /// ツールが[`compute_status`]をそのまま呼んで`serde_json::to_value`で
@@ -1502,6 +1505,7 @@ pub(super) fn tag_space_router(
         // タグは作れない(`banto_tags`のタグ名バリデーションに依存しない、
         // ルーティング層の静的優先で保証される)ので衝突しない。
         .route("/api/v1/values/batch", post(v1_write_values_batch))
+        .route("/api/v1/values/sequence", post(v1_write_values_sequence))
         .with_state(write_state);
 
     read_router
