@@ -189,7 +189,10 @@ async fn restrict_lan(
             | "/api/v1/values/{tag}/read-now"
             | "/api/v1/stream",
         )
-        | (&Method::POST, "/api/v1/values/{tag}" | "/api/v1/values/batch") => {
+        | (
+            &Method::POST,
+            "/api/v1/values/{tag}" | "/api/v1/values/batch" | "/api/v1/values/sequence",
+        ) => {
             request.extensions_mut().insert(ApiKeyOnly);
         }
         _ => return super::forbidden_response(),

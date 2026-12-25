@@ -229,10 +229,12 @@ use tokio::time::Instant;
 mod fake;
 #[cfg(test)]
 mod frame_tests;
+mod sequence;
 mod session;
 mod word_block;
 mod write_target;
 
+pub use sequence::{NotSentReason, SequenceGuard, SequenceItem};
 pub use session::{Connector, NoSecretOpener, SecretOpener};
 pub use word_block::{WordFailure, WordLimits, WordProgress, WordStep};
 pub use write_target::{
@@ -736,9 +738,11 @@ pub struct WriteExpectation {
 /// One thing a broker task can be asked to do, paired with where to send the
 /// result. Read, Diagnose and ReadClock are read-only; this is the read/write safety boundary a
 /// caller relies on: a caller that only ever gets a [`ReadOnlyHandle`] can
-/// never construct a `Write` or `SetClock` job.
+/// never construct a `Write`, `WriteSequence` or `SetClock` job.
 enum Job {
     WordBlock(Box<word_block::Request>),
+    /// #1669: ordered writes, one driver call each (module `sequence`).
+    WriteSequence(Box<sequence::Request>),
     RefreshDiagnostic {
         respond_to: oneshot::Sender<Result<(), BrokerError>>,
     },
@@ -1369,6 +1373,8 @@ pub fn spawn_test_handle_with_status(
         while let Some(job) = rx.recv().await {
             match job {
                 Job::WordBlock(request) => request.refuse(),
+                // No session fingerprint here: a confirmed target never matches.
+                Job::WriteSequence(request) => request.refuse(connection_id),
                 Job::RefreshDiagnostic { respond_to } => {
                     let _ = respond_to.send(Ok(()));
                 }
@@ -2203,6 +2209,9 @@ async fn run_broker_task(
                     Job::WordBlock(request) => request.run(
                         &mut state, write_target.as_ref(), shutdown_rx.clone(), stop_rx.clone()
                     ).await,
+                    Job::WriteSequence(request) => request.run(
+                        connection_id, &mut state, write_target.as_ref(), timeouts.response
+                    ).await,
                     Job::RefreshDiagnostic { respond_to } => {
                         if respond_to.is_closed() {
                             continue;
@@ -2311,9 +2320,7 @@ async fn run_broker_task(
                             if Some(&expected.target) != write_target.as_ref() {
                                 Some(target_changed(connection_id))
                             } else if expected.generation.is_some_and(|g| !g.is_current()) {
-                                Some(ItemError::TargetChanged(format!(
-                                    "接続 {connection_id} への書き込みを準備した後で設定の反映または運転の切り替えがありました"
-                                )))
+                                Some(generation_changed(connection_id))
                             } else {
                                 None
                             }
@@ -2435,6 +2442,14 @@ fn target_changed(connection_id: i64) -> ItemError {
     ))
 }
 
+/// The per-item answer of a write whose catalog/run generation is no longer
+/// the one it was prepared for ([`WriteGeneration`]).
+fn generation_changed(connection_id: i64) -> ItemError {
+    ItemError::TargetChanged(format!(
+        "接続 {connection_id} への書き込みを準備した後で設定の反映または運転の切り替えがありました"
+    ))
+}
+
 /// [`answer`]'s mapping without the send: the caller's result and whether it
 /// was fatal.
 fn settle<T>(
@@ -2473,6 +2488,7 @@ mod tests {
     use crate::fake::{self, Behaviour, FakeDriver, FakePlc};
 
     mod word_blocks;
+    mod write_sequence;
 
     const ID: &str = "fake";
 

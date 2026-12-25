@@ -61,6 +61,9 @@ use tower::ServiceExt;
 mod common;
 use common::TempEnv;
 
+#[path = "t20_batch_write/sequence.rs"]
+mod sequence;
+
 /// Temp-dir prefix passed to `TempEnv::new` (see `tests/common/mod.rs`).
 const TEMP_ENV_PREFIX: &str = "banto-hub-t20-batch-it";
 
