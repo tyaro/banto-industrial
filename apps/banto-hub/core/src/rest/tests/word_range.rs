@@ -118,12 +118,8 @@ async fn word_block_only_connection_starts_one_broker_and_returns_whole_ranges()
         (&env.viewer_token[..], 1),
     ] {
         let offset = 320016 - count;
-        let (status, body) = v1_get(
-            &env.router,
-            token,
-            &format!("{READ}?offset={offset}&wordCount={count}"),
-        )
-        .await;
+        let path = format!("{READ}?offset={offset}&wordCount={count}");
+        let (status, body) = retry_busy(async |_| v1_get(&env.router, token, &path).await).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(
             body,
@@ -145,6 +141,62 @@ async fn word_block_only_connection_starts_one_broker_and_returns_whole_ranges()
 }
 
 const WRITE: &str = "/api/v1/values/line.plan.rows";
+
+// 製品は 100 ms 以内に始められない、または収集までの余裕が足りないと
+// word_block_busy を返す。負荷が高いと起きるので、その応答だけをやり直す。
+async fn retry_busy(
+    mut send: impl AsyncFnMut(usize) -> (StatusCode, serde_json::Value),
+) -> (StatusCode, serde_json::Value) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut attempt = 0;
+    loop {
+        let (status, body) = send(attempt).await;
+        if status != StatusCode::SERVICE_UNAVAILABLE || body["error"] != "word_block_busy" {
+            return (status, body);
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "word_block_busy が続く: {body}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        attempt += 1;
+    }
+}
+
+// 監査は correlation_id ごとに 1 行なので、やり直しごとに別の ID を使う。
+// 戻り値の 3 つ目は最後に使った ID。
+async fn write_words(
+    env: &TestEnv,
+    router: &axum::Router,
+    key: &str,
+    data: serde_json::Value,
+    correlation: &str,
+) -> (StatusCode, serde_json::Value, String) {
+    let words = data["values"].as_array().unwrap().len();
+    let mut id = correlation.to_owned();
+    let (status, body) = retry_busy(async |attempt| {
+        if attempt > 0 {
+            id = format!("{correlation}-retry{attempt}");
+        }
+        let mut data = data.clone();
+        data["correlation_id"] = json!(id);
+        let (status, body) = admin_post(router, WRITE, key, data).await;
+        if body["error"] == "word_block_busy" {
+            let row = detail(env, &id).await;
+            for record in [&body, &row] {
+                assert_eq!(record["result"], "failed", "{record}");
+                assert_eq!(record["confirmedWords"], 0, "{record}");
+                assert_eq!(record["unknownWords"], 0, "{record}");
+                assert_eq!(record["rejectedWords"], 0, "{record}");
+                assert_eq!(record["unsentWords"], words, "{record}");
+            }
+            assert_eq!(row["reason"], "word_block_busy", "{row}");
+        }
+        (status, body)
+    })
+    .await;
+    (status, body, id)
+}
 
 async fn detail(env: &TestEnv, id: &str) -> serde_json::Value {
     let rows = sqlx::query_scalar::<_, String>(
@@ -278,11 +330,12 @@ async fn word_write_confirms_chunks_in_one_audit_and_requires_a_live_peer() {
     for (key, n) in [(token, 32usize), (legacy["key"].as_str().unwrap(), 961)] {
         let correlation = format!("rows-{n}");
         let offset = 320016 - n;
-        let (status, result) = admin_post(
+        let (status, result, correlation) = write_words(
+            &env,
             &router,
-            WRITE,
             key,
-            json!({"offset":offset,"values":vec![65535;n],"correlation_id":correlation}),
+            json!({"offset":offset,"values":vec![65535;n]}),
+            &correlation,
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{result}");
@@ -299,19 +352,20 @@ async fn word_write_confirms_chunks_in_one_audit_and_requires_a_live_peer() {
     }
     // 最初の確定と同じトランザクションでキーを停止。2 回目は送信前に拒否する。
     sqlx::query("CREATE TRIGGER trip_after_first_chunk AFTER UPDATE ON hub_write_audit
-        WHEN NEW.correlation_id='trip' AND NEW.word_pending=1 AND json_extract(NEW.detail,'$.confirmedWords')=960
+        WHEN (NEW.correlation_id='trip' OR NEW.correlation_id LIKE 'trip-retry%') AND NEW.word_pending=1 AND json_extract(NEW.detail,'$.confirmedWords')=960
         BEGIN UPDATE api_keys SET tripped_at=datetime('now') WHERE id=NEW.api_key_id; END")
         .execute(&env.pool).await.unwrap();
-    let (status, body) = admin_post(
+    let (status, body, correlation) = write_words(
+        &env,
         &router,
-        WRITE,
         legacy["key"].as_str().unwrap(),
-        json!({"offset":0,"values":vec![1;961],"correlation_id":"trip"}),
+        json!({"offset":0,"values":vec![1;961]}),
+        "trip",
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert_eq!(body["error"], "key_tripped");
-    let row = detail(&env, "trip").await;
+    let row = detail(&env, &correlation).await;
     assert_eq!(row["result"], "partial");
     assert_eq!(row["confirmedWords"], 960);
     assert_eq!(row["unsentWords"], 1);
@@ -373,16 +427,17 @@ async fn word_write_reconciles_only_the_acknowledged_chunk_after_audit_timeout()
         (PauseConfirmation::AfterSave, "after", 32, "failed"),
     ] {
         let paused = router.clone().layer(Extension(pause));
-        let (status, body) = admin_post(
+        let (status, body, last) = write_words(
+            &env,
             &paused,
-            WRITE,
             token,
-            json!({"offset":16,"values":vec![7;words],"correlation_id":correlation}),
+            json!({"offset":16,"values":vec![7;words]}),
+            correlation,
         )
         .await;
         assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{body}");
         assert_eq!(body["error"], "word_block_timeout");
-        let row = detail(&env, correlation).await;
+        let row = detail(&env, &last).await;
         assert_eq!(row["reason"], "word_block_timeout");
         for record in [&body, &row] {
             assert_eq!(record["result"], result);
@@ -392,11 +447,12 @@ async fn word_write_reconciles_only_the_acknowledged_chunk_after_audit_timeout()
             assert_eq!(record["unsentWords"], words.saturating_sub(960));
         }
         wait_connected(&env, id).await;
-        let (status, next) = admin_post(
+        let (status, next, _) = write_words(
+            &env,
             &router,
-            WRITE,
             token,
-            json!({"offset":4096,"values":[2],"correlation_id":format!("next-{correlation}")}),
+            json!({"offset":4096,"values":[2]}),
+            &format!("next-{correlation}"),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{next}");
@@ -406,18 +462,19 @@ async fn word_write_reconciles_only_the_acknowledged_chunk_after_audit_timeout()
     // 保存自体の失敗は中断と異なる。成功扱いせず、保留行を残して同じ接続を止める。
     sqlx::query(
         "CREATE TRIGGER fail_confirmation BEFORE UPDATE ON hub_write_audit
-        WHEN NEW.correlation_id='storage' AND json_extract(NEW.detail,'$.confirmedWords')>0
+        WHEN (NEW.correlation_id='storage' OR NEW.correlation_id LIKE 'storage-retry%') AND json_extract(NEW.detail,'$.confirmedWords')>0
         BEGIN SELECT RAISE(ABORT,'test storage error'); END",
     )
     .execute(&env.pool)
     .await
     .unwrap();
     for (correlation, confirmed) in [("storage", 1), ("blocked", 0)] {
-        let (status, body) = admin_post(
+        let (status, body, _) = write_words(
+            &env,
             &router,
-            WRITE,
             token,
-            json!({"offset":5000,"values":[8],"correlation_id":correlation}),
+            json!({"offset":5000,"values":[8]}),
+            correlation,
         )
         .await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
@@ -426,7 +483,8 @@ async fn word_write_reconciles_only_the_acknowledged_chunk_after_audit_timeout()
         assert_eq!(body["confirmedWords"], confirmed);
     }
     let pending: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM hub_write_audit WHERE correlation_id='storage'
+        "SELECT count(*) FROM hub_write_audit
+        WHERE (correlation_id='storage' OR correlation_id LIKE 'storage-retry%')
         AND word_pending=1 AND json_extract(detail,'$.unknownWords')=1",
     )
     .fetch_one(&env.pool)
@@ -494,16 +552,29 @@ async fn slow_word_read_interrupts_shared_heartbeat_until_explicit_write_after_r
     };
     let (status, body) = beat(1).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let (status, body) = timeout(
-        Duration::from_secs(5),
-        v1_get(
-            router,
-            token,
-            &format!("{READ}?offset=0&wordCount=8192&waitMs=1500"),
-        ),
-    )
-    .await
-    .unwrap();
+    let path = format!("{READ}?offset=0&wordCount=8192&waitMs=1500");
+    // 予約には新しい生存信号の成功が要るので、やり直しの前に送り直す。
+    // 1 秒空けるのは、生存信号が毎秒 2 件までのため。
+    let mut beats = 1u64;
+    let (status, body) = retry_busy(async |attempt| {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let (status, body) = beat(1).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            beats += 1;
+        }
+        let (status, body) = timeout(Duration::from_secs(5), v1_get(router, token, &path))
+            .await
+            .unwrap();
+        if body["error"] == "word_block_busy" {
+            // 2 つ目の分割の直前にも余裕を確かめるので、1 つ目を読んだ後の busy もある。
+            // 模擬は通算 2 つ目の分割で止まるため、やり直しの前に数を 0 に戻す。
+            let read = delay.chunks.swap(0, Ordering::SeqCst);
+            assert!(read <= 1, "2 つ目に入ったのに busy: {read} {body}");
+        }
+        (status, body)
+    })
+    .await;
     assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{body}");
     assert_eq!(body["error"], "word_block_timeout");
     assert!(body.get("values").is_none());
@@ -524,19 +595,19 @@ async fn slow_word_read_interrupts_shared_heartbeat_until_explicit_write_after_r
     assert_eq!(body["error"], "write_failed");
     let (status, failed) = v1_get(router, token, "/api/heartbeats").await;
     assert_eq!(status, StatusCode::OK, "{failed}");
-    assert_eq!(failed[0]["okCount"], 1);
+    assert_eq!(failed[0]["okCount"], beats);
     assert_eq!(failed[0]["consecutiveFailures"], 1);
     delay.reconnect.notify_one();
     wait_connected(&env, id).await;
     // 接続が戻っただけでは失敗分を再送しない。生存信号は毎秒 2 件まで。
     tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(delay.writes.load(Ordering::SeqCst), 1);
+    assert_eq!(delay.writes.load(Ordering::SeqCst), beats);
     let (status, body) = beat(0).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(delay.writes.load(Ordering::SeqCst), 2);
+    assert_eq!(delay.writes.load(Ordering::SeqCst), beats + 1);
     let (status, recovered) = v1_get(router, token, "/api/heartbeats").await;
     assert_eq!(status, StatusCode::OK, "{recovered}");
-    assert_eq!(recovered[0]["okCount"], 2);
+    assert_eq!(recovered[0]["okCount"], beats + 1);
     assert_eq!(recovered[0]["consecutiveFailures"], 0);
     assert_eq!(
         admin_post(router, "/api/collection/stop", admin, json!({}))
@@ -578,7 +649,7 @@ async fn word_read_waits_for_next_poll_without_yielding_its_reservation() {
         )
         .await
     };
-    let (status, body) = read(2000).await;
+    let (status, body) = retry_busy(async |_| read(2000).await).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let current = env.manager.current_values().unwrap();
     let key = format!("tag:{}", tag["id"]);
