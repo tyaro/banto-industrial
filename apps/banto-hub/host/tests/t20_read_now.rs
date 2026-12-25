@@ -36,6 +36,9 @@ use banto_hub_core::write_control::WriteControl;
 use banto_plc::slmp::address::SlmpDevice;
 use banto_plc_write::slmp::simulator::Simulator;
 use banto_server::{AuthState, Identity};
+use banto_tagclient::{
+    Endpoint, ErrorKind, ReadValue, RequestedValue, RestClient, SecretApiKey, WriteOptions,
+};
 use banto_tags::{
     CollectionGroupInput, CollectionGroupService, PlcConnectionInput, PlcConnectionService,
     TagInput, TagService, MEM_CONNECTION_NAME, VIRTUAL_PROTOCOL,
@@ -938,6 +941,130 @@ async fn read_now_is_503_when_the_broker_session_is_gone() {
         "a failed read-now must NOT have dialed a fresh session"
     );
 
+    sim.stop();
+}
+
+// ---------------------------------------------------------------------------
+// 利用側の SDK（banto-tagclient）との実物の往復（#1670）
+// ---------------------------------------------------------------------------
+
+/// `router` を空きポートで公開し、`key` を持つ SDK のクライアントを返す。
+async fn sdk_client(router: Router, key: String) -> (RestClient, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let client = RestClient::with_request_timeout(
+        Endpoint::new(format!("http://{address}")).unwrap(),
+        SecretApiKey::new(key).unwrap(),
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    (client, server)
+}
+
+/// 書込みの成功の後の read-now は、毎回いま書いた値を返す（同じ接続、ほかに
+/// 書き手は無い）。グループの周期は 60 秒なので、収集の値では合格できない。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sdk_read_now_after_write_returns_the_written_value() {
+    let app = test_app("read-now-sdk-roundtrip").await;
+    let sim = Simulator::start().await;
+
+    let conn = PlcConnectionService::new(app.pool.clone())
+        .create(slmp_conn_input("line1", sim.addr.port()))
+        .await
+        .unwrap();
+    let group = CollectionGroupService::new(app.pool.clone())
+        .create(group_input("slow", conn.id, 60_000))
+        .await
+        .unwrap();
+    TagService::new(app.pool.clone())
+        .create(tag_input("set01", group.id, "D100", "u16", true, true))
+        .await
+        .unwrap();
+    app.commit_and_start().await;
+    app.write_control.enable();
+
+    let name = "line1.slow.set01";
+    let key = common::legacy_key(
+        &app.pool,
+        "sdk",
+        &["read:line1.slow.set01", "write:line1.slow.set01"],
+    )
+    .await
+    .0;
+    let (client, server) = sdk_client(app.router.clone(), key).await;
+
+    for value in 1..=20u16 {
+        client
+            .write_tag(
+                name,
+                RequestedValue::Num(f64::from(value)),
+                WriteOptions::default(),
+            )
+            .await
+            .unwrap();
+        let read = client.read_tag_now(name).await.unwrap();
+        assert_eq!(read.value(), &ReadValue::Num(f64::from(value)));
+    }
+
+    // 購読・一覧が使うキャッシュは、直近の書込みに追いついていない。
+    let cached = client.fetch_values(&[name]).await.unwrap();
+    assert_ne!(cached.values[0].v, Some(20.0), "{cached:?}");
+
+    server.abort();
+    sim.stop();
+}
+
+/// 実物の Hub の失敗の応答が、SDK の分類に対応すること。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sdk_read_now_classifies_real_hub_failures() {
+    let app = test_app("read-now-sdk-failures").await;
+    let sim = Simulator::start().await;
+    let internal_name = make_internal_tag(&app, "counter01").await;
+    let (_tag_id, plc_name) = make_tag(
+        &app,
+        "line1",
+        sim.addr.port(),
+        "temp01",
+        "D100",
+        "u16",
+        false,
+        true,
+    )
+    .await;
+    let key = published_key(&app.router, &app.admin_token, "reader").await;
+    let (client, server) = sdk_client(app.router.clone(), key).await;
+
+    let error = client.read_tag_now("nope.nope.nope").await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::ReadNotFound);
+    let error = client.read_tag_now(&internal_name).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::ReadNotSupported);
+
+    let conn_id = PlcConnectionService::new(app.pool.clone())
+        .list(banto_core::ListParams::default())
+        .await
+        .unwrap()
+        .rows
+        .into_iter()
+        .find(|c| c.name == "line1")
+        .unwrap()
+        .id;
+    assert!(
+        wait_until(Duration::from_secs(10), || async {
+            app.sessions.connection_count() == 1
+        })
+        .await,
+        "収集の開始がちょうど 1 本の broker セッションを確立しているはず"
+    );
+    assert!(app.sessions.stop_and_join(conn_id).await);
+    let error = client.read_tag_now(&plc_name).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::ReadUnavailable);
+
+    server.abort();
     sim.stop();
 }
 

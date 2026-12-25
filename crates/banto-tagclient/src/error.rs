@@ -99,6 +99,25 @@ pub enum ErrorKind {
     /// should never receive). The Hub still said "this credential is no
     /// longer accepted", so the worker stops rather than reconnecting.
     CredentialRejected,
+    /// Read-now (#1670): 404 `not_found` - the Hub has no readable tag of
+    /// that name (also a tag that is not published to this API key). A 404
+    /// without that code is [`Self::ProtocolError`] (an older Hub without the
+    /// route, or a proxy).
+    ReadNotFound,
+    /// Read-now: 403 - this credential may not read the tag. A 403
+    /// `key_tripped` is [`Self::KeyTripped`].
+    ReadForbidden,
+    /// Read-now: the tag cannot be read this way - 422 `not_plc_backed`
+    /// (internal or computed tag), 422 `invalid_address`, 422
+    /// `invalid_word_range` (a word block, which needs a range this crate does
+    /// not send), or 501 `read_unsupported_protocol`.
+    ReadNotSupported,
+    /// Read-now: 503 `no_session` - the Hub has no PLC session (for example
+    /// collection is stopped). Nothing was read.
+    ReadUnavailable,
+    /// Read-now: 502 `read_failed` - the Hub tried to read the device and
+    /// failed.
+    ReadFailed,
 }
 
 impl ErrorKind {
@@ -130,6 +149,11 @@ impl ErrorKind {
             Self::KeyTripped => "key_tripped",
             Self::KeyNotFound => "key_not_found",
             Self::CredentialRejected => "credential_rejected",
+            Self::ReadNotFound => "read_not_found",
+            Self::ReadForbidden => "read_forbidden",
+            Self::ReadNotSupported => "read_not_supported",
+            Self::ReadUnavailable => "read_unavailable",
+            Self::ReadFailed => "read_failed",
         }
     }
 
