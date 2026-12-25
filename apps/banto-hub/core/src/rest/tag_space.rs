@@ -20,6 +20,7 @@ use super::{
     State, StatusCode, SystemInfoSampler, SystemInfoSnapshot, TagEntry, TagMap, ToSchema,
     WriteAuditService, WriteControl, WriteState,
 };
+use super::{v1_values_read_together, READ_TOGETHER_PATH};
 use crate::api_keys::HubScopeChecks;
 
 // --- /api/v1/* タグ空間 API（設計 §5.1） ------------------------------------
@@ -635,8 +636,15 @@ pub(super) fn read_now_rejection_response(
         .into_response();
     }
 
-    let status = match &rejection {
-        ReadNowRejection::NotFound => StatusCode::NOT_FOUND, // 上で早期returnされるが、network越しの二重呼び出し等に備え防御的に用意
+    (read_now_status(&rejection), Json(rejection.to_json())).into_response()
+}
+
+/// その場読みの拒否理由の HTTP ステータス(単票と `super::read_together` が共有する)。
+pub(super) fn read_now_status(rejection: &crate::read_path::ReadNowRejection) -> StatusCode {
+    use crate::read_path::ReadNowRejection;
+
+    match rejection {
+        ReadNowRejection::NotFound => StatusCode::NOT_FOUND,
         ReadNowRejection::NotPlcBacked | ReadNowRejection::InvalidAddress(_) => {
             StatusCode::UNPROCESSABLE_ENTITY
         }
@@ -644,8 +652,7 @@ pub(super) fn read_now_rejection_response(
         ReadNowRejection::NoSession => StatusCode::SERVICE_UNAVAILABLE,
         ReadNowRejection::ReadFailed(_) => StatusCode::BAD_GATEWAY,
         ReadNowRejection::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
-    };
-    (status, Json(rejection.to_json())).into_response()
+    }
 }
 
 /// `GET /api/v1/status` の `connections` 配列1件分。
@@ -940,12 +947,18 @@ impl From<SinkStatusSnapshot> for SinkStatusEntry {
 ///   書込失敗時は確認済み、拒否、結果不明、未送信の語数を返す。
 /// - `write_sequence_v1`: #1669 の `POST /api/v1/values/sequence`。要求の順に 1 件ずつ
 ///   書き、失敗したら残りを送らない。先頭の条件 `only_if` も含む。
+/// - `read_now_together_v1`: #1670 の `POST /api/v1/values/read-now`。複数のタグを PLC への
+///   1 回の要求と応答で読めたときだけ返す。
 ///
 /// 一度出荷した名前は消さず、別の意味にも使い回さない。契約を変えるときは
 /// 新しい名前（例: `write_contract_v2`）を足す。古い Hub はこの欄自体を
 /// 返さないので、欄が無い＝未対応として扱う。
-pub(crate) const HUB_CAPABILITIES: &[&str] =
-    &["write_contract_v1", "word_blocks_v1", "write_sequence_v1"];
+pub(crate) const HUB_CAPABILITIES: &[&str] = &[
+    "write_contract_v1",
+    "word_blocks_v1",
+    "write_sequence_v1",
+    "read_now_together_v1",
+];
 
 /// `GET /api/v1/status` の応答。T19 S5: `crate::mcp`の`get_server_status`
 /// ツールが[`compute_status`]をそのまま呼んで`serde_json::to_value`で
@@ -1315,8 +1328,10 @@ async fn require_tag_space_auth(
     // セッション token 不可）- パスは `/api/v1/values/{tag}` の
     // ちょうど1階層下なので、`/api/v1/values`（一括スナップショット）や
     // `/api/v1/values/{tag}` への GET とは POST であることで区別する。
-    let is_write_route =
-        req.method() == Method::POST && req.uri().path().starts_with("/api/v1/values/");
+    // #1670: `POST /api/v1/values/read-now` だけは読取りなので、GET の口と同じ扱い。
+    let is_write_route = req.method() == Method::POST
+        && req.uri().path().starts_with("/api/v1/values/")
+        && req.uri().path() != READ_TOGETHER_PATH;
 
     if token.starts_with("bh_") {
         // H10 ①: 期限切れ判定([`crate::api_keys::ApiKeysService::lookup`])
@@ -1486,6 +1501,9 @@ pub(super) fn tag_space_router(
             "/api/v1/values/{tag}/read-now",
             get(v1_value_read_now).layer(Extension(write_state.write_audit.clone())),
         )
+        // `batch` と同じく静的セグメントが `{tag}` に優先し、外部名は必ず `.` を含むので
+        // タグとは衝突しない。
+        .route(READ_TOGETHER_PATH, post(v1_values_read_together))
         .route("/api/v1/status", get(v1_status))
         .route("/api/v1/events", get(v1_events))
         // T1（設計 §5.2・§5.6の9番）: 認証は他の /api/v1/* と同一の

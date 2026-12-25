@@ -216,8 +216,8 @@ use std::time::Duration;
 
 use banto_driver_api::{
     CivilTime, ConnectContext, DataType, DiagnosticReport, DriverKind, DriverRegistry, FatalError,
-    ItemError, Reading, Session, SessionDriver, Settings, TagKind, TagSpec, Value, WordOrder,
-    WriteItem,
+    ItemError, Reading, Session, SessionDriver, Settings, TagKind, TagSpec, TogetherRead, Value,
+    WordOrder, WriteItem,
 };
 pub use banto_driver_engine::sim::SimDevice;
 use banto_tags::PlcConnection;
@@ -774,6 +774,12 @@ enum Job {
         specs: Vec<TagSpec>,
         respond_to: oneshot::Sender<ReadDetailedOutcome>,
     },
+    /// Like [`Job::Read`] but through `Session::read_batch_together` (#1670):
+    /// one request to the device, or nothing.
+    ReadTogether {
+        specs: Vec<TagSpec>,
+        respond_to: oneshot::Sender<ReadTogetherOutcome>,
+    },
     Write {
         items: Vec<WriteItem>,
         /// Checked immediately before handing the entire job to the session.
@@ -867,6 +873,12 @@ fn words_of(
 /// with its quality and the device's source time (see
 /// `Session::read_batch_detailed`). Same errors as [`ReadOutcome`].
 pub type ReadDetailedOutcome = Result<Vec<Result<Reading, ItemError>>, BrokerError>;
+
+/// What a read-together job answers. `Ok(None)`: this connection's driver
+/// cannot tell whether one request reads the tags, nothing was sent.
+/// `Ok(Some(Read))` has one result per spec, in order (see
+/// `Session::read_batch_together`). Same errors as [`ReadOutcome`].
+pub type ReadTogetherOutcome = Result<Option<TogetherRead>, BrokerError>;
 
 /// What a write job answers: one result per item, in order.
 pub type WriteOutcome = Result<Vec<Result<(), ItemError>>, BrokerError>;
@@ -1109,6 +1121,22 @@ impl BrokerHandle {
         })?
     }
 
+    /// #1670: read `specs` as one job and one request to the device, or read
+    /// nothing. The values come from one request and one response; the same
+    /// scan is not promised. Fails fast like [`read`](Self::read).
+    pub async fn read_together(&self, specs: Vec<TagSpec>) -> ReadTogetherOutcome {
+        let (respond_to, rx) = oneshot::channel();
+        self.tx
+            .send(Job::ReadTogether { specs, respond_to })
+            .await
+            .map_err(|_| BrokerError::TaskGone {
+                connection_id: self.connection_id,
+            })?;
+        rx.await.map_err(|_| BrokerError::TaskGone {
+            connection_id: self.connection_id,
+        })?
+    }
+
     /// #1334: read a block of one-word unsigned numbers as `u16`s - the
     /// `read` of `specs` (all `Numeric(U16)`, e.g. SLMP's `word_block_specs`
     /// or a Modbus holding-register run) with each `Value::F64` turned back
@@ -1306,6 +1334,11 @@ impl ReadOnlyHandle {
         self.inner.read(specs).await
     }
 
+    /// Identical to [`BrokerHandle::read_together`].
+    pub async fn read_together(&self, specs: Vec<TagSpec>) -> ReadTogetherOutcome {
+        self.inner.read_together(specs).await
+    }
+
     /// Identical to [`BrokerHandle::read_words`].
     pub async fn read_words(&self, specs: Vec<TagSpec>) -> Result<Vec<u16>, WordReadError> {
         self.inner.read_words(specs).await
@@ -1395,6 +1428,9 @@ pub fn spawn_test_handle_with_status(
                 }
                 Job::ReadDetailed { respond_to, .. } => {
                     let _ = respond_to.send(Ok(Vec::new()));
+                }
+                Job::ReadTogether { respond_to, .. } => {
+                    let _ = respond_to.send(Ok(None));
                 }
                 Job::Write {
                     items,
@@ -2112,13 +2148,17 @@ async fn bounded_job<T>(
     let results = tokio::time::timeout(limit, fut)
         .await
         .unwrap_or(Err(FatalError::Timeout))?;
-    if results.len() != expected {
+    check_count(expected, results.len())?;
+    Ok(results)
+}
+
+fn check_count(expected: usize, got: usize) -> Result<(), FatalError> {
+    if got != expected {
         return Err(FatalError::Protocol(format!(
-            "{expected} 件の要求に {} 件の結果が返りました",
-            results.len()
+            "{expected} 件の要求に {got} 件の結果が返りました"
         )));
     }
-    Ok(results)
+    Ok(())
 }
 
 /// One connection's broker loop: owns this connection's session end-to-end
@@ -2313,6 +2353,26 @@ async fn run_broker_task(
                         };
                         answer(connection_id, respond_to, outcome)
                     }
+                    Job::ReadTogether { specs, respond_to } => {
+                        let outcome = match &mut state {
+                            ConnState::Connected(session) => Some(
+                                tokio::time::timeout(
+                                    read_job_limit(specs.len(), timeouts.response),
+                                    session.read_batch_together(&specs),
+                                )
+                                .await
+                                .unwrap_or(Err(FatalError::Timeout))
+                                .and_then(|read| {
+                                    if let Some(TogetherRead::Read(results)) = &read {
+                                        check_count(specs.len(), results.len())?;
+                                    }
+                                    Ok(read)
+                                }),
+                            ),
+                            _ => None,
+                        };
+                        answer(connection_id, respond_to, outcome)
+                    }
                     Job::Write { items, expected, respond_to } => {
                         // #1280: compared here, in the task, right before the
                         // session gets the items (module `write_target`).
@@ -2485,7 +2545,7 @@ mod tests {
     use zeroize::Zeroizing;
 
     use super::*;
-    use crate::fake::{self, Behaviour, FakeDriver, FakePlc};
+    use crate::fake::{self, Behaviour, FakeDriver, FakePlc, Together};
 
     mod word_blocks;
     mod write_sequence;
@@ -3303,6 +3363,63 @@ mod tests {
         // And plain read is still the same after a detailed one.
         assert_eq!(handle.read(specs).await.unwrap(), plain);
 
+        drop(handle);
+        let _ = task.join_handle.await;
+    }
+
+    /// #1670: one job and at most one driver call, with the same results,
+    /// down and timeout handling as `read`.
+    #[tokio::test(start_paused = true)]
+    async fn read_together_is_one_job_that_reads_everything_or_nothing() {
+        let plc = FakePlc::new();
+        plc.set_word("D1", 11);
+        let timeouts = SessionTimeouts {
+            connect: Duration::from_secs(3),
+            response: Duration::from_millis(500),
+        };
+        let (handle, task, _shutdown) = spawn_task(plc.connector(), quick_backoff(), timeouts);
+        wait_connected(&handle).await;
+        let specs = vec![rspec("D2", DataType::U16), rspec("D1", DataType::U16)];
+        let read = || handle.read_together(specs.clone());
+
+        assert_eq!(read().await, Ok(None));
+        plc.set_together(Together::NotOneRequest);
+        assert_eq!(read().await, Ok(Some(TogetherRead::NotOneRequest)));
+        assert!(plc.calls().is_empty(), "nothing is read");
+        plc.set_together(Together::Fits);
+        let values = Ok(Some(TogetherRead::Read(vec![
+            Ok(Value::F64(0.0)),
+            Ok(Value::F64(11.0)),
+        ])));
+        assert_eq!(read().await, values);
+        assert_eq!(
+            handle.read_only().read_together(specs.clone()).await,
+            values
+        );
+        assert_eq!(plc.calls(), ["R:D2,D1", "R:D2,D1"]);
+
+        // A wrong count and a session that never answers drop the connection.
+        let failed = |reason: String| {
+            Err(BrokerError::ConnectionFailed {
+                connection_id: 1,
+                reason,
+            })
+        };
+        plc.set_behaviour(Behaviour::ShortCount);
+        assert_eq!(
+            read().await,
+            failed(check_count(2, 1).unwrap_err().to_string())
+        );
+        wait_connected(&handle).await;
+        plc.set_behaviour(Behaviour::Hang);
+        plc.refuse_connections(true);
+        let started = Instant::now();
+        assert_eq!(read().await, failed(FatalError::Timeout.to_string()));
+        assert_eq!(started.elapsed(), read_job_limit(2, timeouts.response));
+        assert!(matches!(
+            read().await,
+            Err(BrokerError::Disconnected { .. })
+        ));
         drop(handle);
         let _ = task.join_handle.await;
     }

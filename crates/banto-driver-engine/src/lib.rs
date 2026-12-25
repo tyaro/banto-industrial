@@ -30,8 +30,8 @@ use std::time::Duration;
 use banto_driver_api::{
     BoxFuture, CivilTime, ClockProgress, ClockReadProgress, ConnectContext, DiagnosticProgress,
     DiagnosticReport, FatalError, FrameCheck, FrameConnection, FrameDriver, FrameRule, ItemError,
-    PrefixEncoding, PrefixSpec, RawValue, Session, Settings, Step, TagSpec, Value, WriteItem,
-    WriteProgress,
+    Planned, PrefixEncoding, PrefixSpec, RawValue, Session, Settings, Step, TagSpec, TogetherRead,
+    Value, WriteItem, WriteProgress,
 };
 use tokio::time::{sleep_until, timeout, timeout_at, Instant};
 use transport::{Transport, TransportSpec};
@@ -195,6 +195,21 @@ impl FrameSession {
             .take()
             .ok_or_else(|| FatalError::Protocol("接続は破棄済みです".into()))
     }
+}
+
+const NOT_PLANNED: &str = "計画に含まれない";
+
+fn outside_error() -> ItemError {
+    ItemError::Unsupported("diagnostic proved tag outside the configured range".into())
+}
+
+/// 読めない件があり、まとめ読みを送らなかったときの結果。ほかの件は `Rejected`。
+fn refuse_together(errors: Vec<Option<ItemError>>) -> Vec<Result<RawValue, ItemError>> {
+    let not_sent = || ItemError::Rejected("ほかに読めないタグがあるため送っていません".into());
+    errors
+        .into_iter()
+        .map(|error| Err(error.unwrap_or_else(not_sent)))
+        .collect()
 }
 
 fn emit(events: &Option<Arc<dyn EngineEvents>>, event: EngineEvent) {
@@ -361,15 +376,32 @@ impl Session for FrameSession {
         specs: &'a [TagSpec],
     ) -> BoxFuture<'a, Result<Vec<Result<Value, ItemError>>, FatalError>> {
         Box::pin(async move {
-            self.read_raw_batch(specs).await.map(|values| {
-                specs
-                    .iter()
-                    .zip(values)
-                    .map(|(spec, value)| {
-                        value.and_then(|raw| decode::decode_value(&spec.kind, raw))
-                    })
-                    .collect()
-            })
+            self.read_raw_batch(specs)
+                .await
+                .map(|values| decode::decode_values(specs, values))
+        })
+    }
+
+    /// 計画が送る step 1 つのときだけ送る。
+    fn read_batch_together<'a>(
+        &'a mut self,
+        specs: &'a [TagSpec],
+    ) -> BoxFuture<'a, Result<Option<TogetherRead>, FatalError>> {
+        Box::pin(async move {
+            let mut core = self.take_core()?;
+            match core.read_together(specs).await {
+                Ok(values) => {
+                    self.core = Some(core);
+                    Ok(Some(match values {
+                        Some(values) => TogetherRead::Read(decode::decode_values(specs, values)),
+                        None => TogetherRead::NotOneRequest,
+                    }))
+                }
+                Err(error) => {
+                    core.close().await;
+                    Err(error)
+                }
+            }
         })
     }
 
@@ -643,19 +675,10 @@ impl Core {
         let active: Vec<(usize, TagSpec)> = specs
             .iter()
             .enumerate()
-            .filter(|(_, spec)| {
-                !self
-                    .outside
-                    .contains(&(spec.address.canonical.clone(), spec.kind.clone()))
-            })
+            .filter(|(_, spec)| !self.is_outside(spec))
             .map(|(index, spec)| (index, spec.clone()))
             .collect();
-        let mut results = vec![
-            Err(ItemError::Unsupported(
-                "diagnostic proved tag outside the configured range".into()
-            ));
-            specs.len()
-        ];
+        let mut results = vec![Err(outside_error()); specs.len()];
         if !active.is_empty() {
             let requested: Vec<_> = active.iter().map(|(_, spec)| spec.clone()).collect();
             let values = self.read_unchecked(&requested).await?;
@@ -670,6 +693,45 @@ impl Core {
         &mut self,
         specs: &[TagSpec],
     ) -> Result<Vec<Result<RawValue, ItemError>>, FatalError> {
+        let (planned, unplanned) = self.plan_read(specs)?;
+        self.run_read(specs, &planned, unplanned).await
+    }
+
+    /// 全件を 1 つの step で読む。`None` は 2 つ以上要るとき。読めない件があるときも含め、
+    /// 1 つの step で全件を覆えなければ何も送らない。
+    async fn read_together(
+        &mut self,
+        specs: &[TagSpec],
+    ) -> Result<Option<Vec<Result<RawValue, ItemError>>>, FatalError> {
+        let outside: Vec<_> = specs
+            .iter()
+            .map(|spec| self.is_outside(spec).then(outside_error))
+            .collect();
+        if outside.iter().any(Option::is_some) {
+            return Ok(Some(refuse_together(outside)));
+        }
+        let (planned, unplanned) = self.plan_read(specs)?;
+        if unplanned.iter().any(Option::is_some) {
+            return Ok(Some(refuse_together(unplanned)));
+        }
+        if planned.len() > 1 {
+            return Ok(None);
+        }
+        self.run_read(specs, &planned, unplanned).await.map(Some)
+    }
+
+    fn is_outside(&self, spec: &TagSpec) -> bool {
+        !self.outside.is_empty()
+            && self
+                .outside
+                .contains(&(spec.address.canonical.clone(), spec.kind.clone()))
+    }
+
+    /// 読取りの計画と、計画に含まれない件の理由（件ごと。`None` は計画に含まれる）。何も送らない。
+    fn plan_read(
+        &mut self,
+        specs: &[TagSpec],
+    ) -> Result<(Vec<Planned>, Vec<Option<ItemError>>), FatalError> {
         let planned = self
             .conn
             .plan_read(specs)
@@ -698,22 +760,35 @@ impl Core {
                 *slot = true;
             }
         }
-        let mut out: Vec<Result<RawValue, ItemError>> = specs
+        let unplanned = specs
             .iter()
             .zip(&seen)
             .map(|(spec, &covered)| {
-                if covered {
-                    // Overwritten by the decoded value below.
-                    return Err(ItemError::Unsupported("計画に含まれない".into()));
-                }
-                let reason = self
-                    .conn
-                    .unplanned_reason(spec)
-                    .unwrap_or_else(|| "計画に含まれない".into());
-                Err(ItemError::Unsupported(reason))
+                (!covered).then(|| {
+                    ItemError::Unsupported(
+                        self.conn
+                            .unplanned_reason(spec)
+                            .unwrap_or_else(|| NOT_PLANNED.into()),
+                    )
+                })
             })
             .collect();
-        for p in &planned {
+        Ok((planned, unplanned))
+    }
+
+    /// [`Self::plan_read`] の計画を送り、件ごとの結果にする。
+    async fn run_read(
+        &mut self,
+        specs: &[TagSpec],
+        planned: &[Planned],
+        unplanned: Vec<Option<ItemError>>,
+    ) -> Result<Vec<Result<RawValue, ItemError>>, FatalError> {
+        // 計画に含まれる件は、下で読んだ値に置き換わる。
+        let mut out: Vec<Result<RawValue, ItemError>> = unplanned
+            .into_iter()
+            .map(|error| Err(error.unwrap_or_else(|| ItemError::Unsupported(NOT_PLANNED.into()))))
+            .collect();
+        for p in planned {
             let response = self.exchange(&p.step).await?;
             let decoded = self
                 .conn

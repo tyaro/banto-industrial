@@ -179,14 +179,52 @@ pub(crate) struct WordDelay {
     pub reconnect: tokio::sync::Notify,
 }
 
+/// #1670: まとめ読みを試験から決められる偽の機器。`modbus-tcp` のセッションが使う。
+#[derive(Default)]
+pub(crate) struct TogetherDevice {
+    /// `None` はまとめ読みの契約が無いドライバ、`Some(false)` は 1 回の要求にまとまらない。
+    pub fits: std::sync::Mutex<Option<bool>>,
+    /// 読んだまとめ読み(1 回ごとの番地)。収集と単票の読取りは入らない。
+    pub calls: std::sync::Mutex<Vec<Vec<String>>>,
+    /// 番地ごとの答え(単票の読取りにも効く)。無い番地は普段の偽の値。
+    pub answers: std::sync::Mutex<
+        std::collections::HashMap<
+            String,
+            Result<banto_driver_api::Value, banto_driver_api::ItemError>,
+        >,
+    >,
+    /// 次のまとめ読みを、届いたと知らせてから止める。
+    pub hold: std::sync::Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
+}
+
+pub(crate) fn drivers_with_together(
+    device: std::sync::Arc<TogetherDevice>,
+) -> crate::broker_glue::HubDrivers {
+    drivers_with(None, Some(device))
+}
+
 pub(crate) fn drivers_with_word_delay(
     delay: Option<std::sync::Arc<WordDelay>>,
+) -> crate::broker_glue::HubDrivers {
+    drivers_with(delay, None)
+}
+
+fn drivers_with(
+    delay: Option<std::sync::Arc<WordDelay>>,
+    together: Option<std::sync::Arc<TogetherDevice>>,
 ) -> crate::broker_glue::HubDrivers {
     let mut registry = banto_driver_api::DriverRegistry::new();
     for protocol in ["modbus-tcp", "slmp"] {
         let mut driver = FakePlcDriver::new(protocol);
         if protocol == "slmp" {
             driver.delay = delay.clone();
+        } else {
+            driver.together = together.clone();
         }
         registry
             .register(banto_driver_api::DriverEntry::session(std::sync::Arc::new(
@@ -233,6 +271,7 @@ pub(crate) fn plc_conn(id: i64, protocol: &str, port: u16) -> banto_tags::PlcCon
 /// [`test_drivers`]).
 pub(crate) struct FakePlcDriver {
     delay: Option<std::sync::Arc<WordDelay>>,
+    together: Option<std::sync::Arc<TogetherDevice>>,
     descriptor: banto_driver_api::DriverDescriptor,
     /// Whose `banto_plc` address grammar [`Self::parse_address`] reads
     /// (`"modbus-tcp"` / `"slmp"`; anything else refuses). The id itself for
@@ -250,6 +289,7 @@ impl FakePlcDriver {
     pub(crate) fn with_grammar(protocol: &str, grammar: &str) -> Self {
         Self {
             delay: None,
+            together: None,
             descriptor: banto_driver_api::DriverDescriptor::new(
                 banto_driver_api::DriverId::new(protocol).expect("valid driver id"),
                 "0.0.0-test",
@@ -399,6 +439,7 @@ impl banto_driver_api::SessionDriver for FakePlcDriver {
         let host = settings.get("host").unwrap_or_default().to_string();
         let port = settings.get("port").and_then(|p| p.parse::<u16>().ok());
         let delay = self.delay.clone();
+        let together = self.together.clone();
         Box::pin(async move {
             let Some(port) = port else {
                 return Err(FatalError::InvalidConfig("fake driver: no port".into()));
@@ -422,6 +463,7 @@ impl banto_driver_api::SessionDriver for FakePlcDriver {
             Ok(Box::new(FakeSession {
                 _stream: stream,
                 delay,
+                together,
             }) as Box<dyn banto_driver_api::Session>)
         })
     }
@@ -441,6 +483,7 @@ pub(crate) const FAKE_WORD: f64 = 1234.0;
 struct FakeSession {
     _stream: tokio::net::TcpStream,
     delay: Option<std::sync::Arc<WordDelay>>,
+    together: Option<std::sync::Arc<TogetherDevice>>,
 }
 
 impl banto_driver_api::Session for FakeSession {
@@ -462,16 +505,49 @@ impl banto_driver_api::Session for FakeSession {
                     std::future::pending::<()>().await;
                 }
             }
+            let answer = |canonical: &str| {
+                let device = self.together.as_ref()?;
+                device.answers.lock().unwrap().get(canonical).cloned()
+            };
             Ok(specs
                 .iter()
-                .map(|spec| match spec.kind {
-                    TagKind::Numeric(DataType::Bit) => Ok(Value::Bit(true)),
-                    TagKind::Numeric(_) => Ok(Value::F64(FAKE_WORD)),
+                .map(|spec| match (answer(&spec.address.canonical), &spec.kind) {
+                    (Some(answer), _) => answer,
+                    (None, TagKind::Numeric(DataType::Bit)) => Ok(Value::Bit(true)),
+                    (None, TagKind::Numeric(_)) => Ok(Value::F64(FAKE_WORD)),
                     _ => Err(ItemError::Unsupported(
                         "fake driver: string reads are not supported".to_string(),
                     )),
                 })
                 .collect())
+        })
+    }
+
+    fn read_batch_together<'a>(
+        &'a mut self,
+        specs: &'a [banto_driver_api::TagSpec],
+    ) -> banto_driver_api::BoxFuture<
+        'a,
+        Result<Option<banto_driver_api::TogetherRead>, banto_driver_api::FatalError>,
+    > {
+        use banto_driver_api::TogetherRead;
+        Box::pin(async move {
+            let Some(device) = self.together.clone() else {
+                return Ok(None);
+            };
+            match *device.fits.lock().unwrap() {
+                None => return Ok(None),
+                Some(false) => return Ok(Some(TogetherRead::NotOneRequest)),
+                Some(true) => {}
+            }
+            let addresses = specs.iter().map(|s| s.address.canonical.clone()).collect();
+            device.calls.lock().unwrap().push(addresses);
+            let hold = device.hold.lock().unwrap().take();
+            if let Some((reached, resume)) = hold {
+                let _ = reached.send(());
+                let _ = resume.await;
+            }
+            Ok(Some(TogetherRead::Read(self.read_batch(specs).await?)))
         })
     }
 

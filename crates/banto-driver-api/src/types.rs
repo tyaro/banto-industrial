@@ -11,6 +11,7 @@
 //!   [`TagKind`], [`TagSpec`], [`WriteItem`].
 
 use crate::address::DriverAddress;
+use crate::error::ItemError;
 
 /// A tag's wire data type. Mirrors `banto-tags::ALLOWED_DATA_TYPES`
 /// (`"bit" | "i16" | "u16" | "i32" | "u32" | "f32" | "i64" | "u64" | "f64"`)
@@ -518,6 +519,22 @@ pub struct Reading {
     /// The device's source timestamp, in milliseconds since the UNIX epoch
     /// (UTC), when the device supplies one.
     pub source_time_ms: Option<i64>,
+}
+
+/// What [`Session::read_batch_together`](crate::Session::read_batch_together)
+/// did with a set of tags (#1670).
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "snake_case")
+)]
+#[non_exhaustive]
+pub enum TogetherRead {
+    /// The tags do not fit in one request. Nothing was sent.
+    NotOneRequest,
+    /// One result per spec, in order.
+    Read(Vec<Result<Value, ItemError>>),
 }
 
 impl Reading {

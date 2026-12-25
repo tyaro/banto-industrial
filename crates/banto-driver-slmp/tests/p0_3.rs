@@ -96,14 +96,16 @@
 //!
 //! `session.rs` held no test of its own.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use banto_driver_api::{
     ConnectContext, DataType, DriverAddress, DriverBase, FatalError, ItemError, Session, Settings,
-    StringEncoding, TagKind, TagSpec, Value, WriteItem,
+    StringEncoding, TagKind, TagSpec, TogetherRead, Value, WriteItem,
 };
 use banto_driver_engine::transport::TransportSpec;
-use banto_driver_engine::FrameSession;
+use banto_driver_engine::{EngineEvent, EngineEvents, FrameSession};
 use banto_driver_slmp::SlmpDriver;
 use banto_plc::slmp::address::SlmpDevice;
 use banto_plc::slmp::simulator::Simulator;
@@ -2327,6 +2329,93 @@ async fn ordinary_write_and_bit_in_word_write_coexist_in_one_batch() {
 
     assert_eq!(sim.get_word(SlmpDevice::D, 200), 42);
     assert_eq!(sim.get_word(SlmpDevice::D, 100), 1 << 5);
+    session.disconnect().await;
+    sim.stop();
+}
+
+/// Counts the steps the engine sends.
+#[derive(Default)]
+struct Steps(AtomicUsize);
+impl EngineEvents for Steps {
+    fn record(&self, event: EngineEvent) {
+        if matches!(event, EngineEvent::StepStarted(_)) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// #1670: tags are read together only when the planner makes one 0x0401 of
+/// them; otherwise not a single request leaves.
+#[tokio::test]
+async fn tags_are_read_together_in_one_request_or_not_at_all() {
+    let sim = Simulator::start().await;
+    for (number, value) in [(100, 0b101), (106, 6), (107, 7)] {
+        sim.set_word(SlmpDevice::D, number, value);
+    }
+    sim.set_bit(SlmpDevice::M, 103, true);
+    let host = sim.addr.ip().to_string();
+    let port = sim.addr.port();
+    let steps = Arc::<Steps>::default();
+    let mut session = FrameSession::connect(
+        &SlmpDriver,
+        &settings(&host, port, "r"),
+        &TransportSpec::Tcp { host, port },
+        &ConnectContext::new("p0-3", Duration::from_secs(2), Duration::from_secs(5)),
+        Some(steps.clone()),
+    )
+    .await
+    .unwrap();
+    let (bit, word) = (n(DataType::Bit), n(DataType::U16));
+    let on = |v: bool| Ok(Value::Bit(v));
+    let num = |v: f64| Ok(Value::F64(v));
+    let three_bits: &[(&str, &TagKind)] = &[("D100.0", &bit), ("D100.1", &bit), ("D100.2", &bit)];
+    for (tags, expected) in [
+        (three_bits, Some(vec![on(true), on(false), on(true)])),
+        // Five unread words between them, in the reverse order.
+        (
+            &[("D106", &word), ("D100", &word)],
+            Some(vec![num(6.0), num(5.0)]),
+        ),
+        (
+            &[("M100", &bit), ("M103", &bit)],
+            Some(vec![on(false), on(true)]),
+        ),
+        (&[("D100", &word), ("D107", &word)], None),
+        (&[("D100", &word), ("M100", &bit)], None),
+    ] {
+        let specs: Vec<TagSpec> = tags.iter().map(|(a, k)| spec(a, (*k).clone())).collect();
+        let before = steps.0.load(Ordering::SeqCst);
+        let read = session.read_batch_together(&specs).await.unwrap();
+        let sent = steps.0.load(Ordering::SeqCst) - before;
+        assert_eq!(sent, usize::from(expected.is_some()), "{tags:?}");
+        let expected = expected.map_or(TogetherRead::NotOneRequest, TogetherRead::Read);
+        assert_eq!(read, Some(expected), "{tags:?}");
+    }
+
+    // A tag no request can carry: nothing is sent, and it alone is to blame.
+    let before = steps.0.load(Ordering::SeqCst);
+    let specs = [spec("D100", word.clone()), unchecked("D50", bit.clone())];
+    let read = session.read_batch_together(&specs).await.unwrap();
+    assert!(
+        matches!(&read, Some(TogetherRead::Read(r))
+            if matches!(r[..], [Err(ItemError::Rejected(_)), Err(ItemError::Unsupported(_))])),
+        "{read:?}"
+    );
+    assert_eq!(steps.0.load(Ordering::SeqCst), before);
+
+    // The device refuses the one request: every tag has its end code.
+    sim.inject_end_code(SlmpDevice::D, 100, 0xC051);
+    let specs: Vec<TagSpec> = three_bits
+        .iter()
+        .map(|(a, k)| spec(a, (*k).clone()))
+        .collect();
+    let read = session.read_batch_together(&specs).await.unwrap();
+    assert!(
+        matches!(&read, Some(TogetherRead::Read(r)) if r.len() == 3
+            && r.iter().all(|r| matches!(r, Err(ItemError::Device(e)) if e.code == 0xC051))),
+        "{read:?}"
+    );
+    assert!(session.is_connected());
     session.disconnect().await;
     sim.stop();
 }
