@@ -136,6 +136,8 @@ struct Conn {
     stats: Arc<Stats>,
     step: Step,
     plan: Option<Vec<Planned>>,
+    /// `None` なら `plan_read` と同じ（trait の既定）。
+    plan_together: Option<Vec<Planned>>,
     raw: RawValue,
     decode_count: Option<usize>,
     handshake_steps: usize,
@@ -170,6 +172,7 @@ impl Conn {
             stats,
             step: Step::new(vec![1], FrameRule::Fixed(1), 32),
             plan: None,
+            plan_together: None,
             raw: RawValue::Uint(7),
             decode_count: None,
             handshake_steps: 0,
@@ -235,6 +238,12 @@ impl FrameConnection for Conn {
                 (0..specs.len() as u32).collect(),
             )]
         }))
+    }
+    fn plan_read_together(&mut self, specs: &[TagSpec]) -> Result<Vec<Planned>, FatalError> {
+        match &self.plan_together {
+            Some(plan) => Ok(plan.clone()),
+            None => self.plan_read(specs),
+        }
     }
     fn unplanned_reason(&self, _spec: &TagSpec) -> Option<String> {
         self.unplanned_reason.clone()
@@ -1702,6 +1711,25 @@ async fn read_together_sends_exactly_one_step_or_nothing() {
         assert_eq!(stats.sends.load(Ordering::SeqCst), sends, "{covers:?}");
         assert!(s.is_connected());
     }
+}
+
+/// `plan_read_together` の計画を使うのは `read_batch_together` だけ。
+#[tokio::test(start_paused = true)]
+async fn only_read_together_uses_the_plan_for_reading_together() {
+    let stats = Arc::<Stats>::default();
+    let mut conn = Conn::new(stats.clone());
+    let plan = |covers: &[u32]| Planned::new(conn.step.clone(), covers.to_vec());
+    let (ordinary, together) = (vec![plan(&[0]), plan(&[1])], vec![plan(&[0, 1])]);
+    conn.plan = Some(ordinary);
+    conn.plan_together = Some(together);
+    let mut s = session(conn, Wire::new(stats.clone()), Arc::default());
+    let specs = [spec(), spec()];
+    let values = vec![Ok(Value::F64(7.0)); 2];
+    assert_eq!(s.read_batch(&specs).await.unwrap(), values);
+    assert_eq!(stats.sends.load(Ordering::SeqCst), 2);
+    let read = s.read_batch_together(&specs).await.unwrap();
+    assert_eq!(read, Some(TogetherRead::Read(values)));
+    assert_eq!(stats.sends.load(Ordering::SeqCst), 3);
 }
 
 /// 診断で範囲外と分かっているタグがあれば、ほかのタグも読まない。

@@ -28,6 +28,8 @@ pub(super) struct Relay {
     writes: Arc<Mutex<Vec<(u32, u16)>>>,
     /// 届いた 0401 の(先頭の番号, 点数)。
     reads: Arc<Mutex<Vec<(u32, u16)>>>,
+    /// 届いた 0403 の(ワード, ダブルワード)の点数。
+    random_reads: Arc<Mutex<Vec<(u8, u8)>>>,
     hold: Arc<Mutex<Option<Hold>>>,
 }
 
@@ -41,6 +43,7 @@ async fn frame(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
 }
 
 const BULK_READ: u16 = 0x0401;
+const RANDOM_READ: u16 = 0x0403;
 const BULK_WRITE: u16 = 0x1401;
 
 /// `command` なら(先頭の番号, 点数)。番号の幅は iQ-R の形(サブコマンド 2・3)で 4、ほかは 3 バイト。
@@ -66,10 +69,11 @@ impl Relay {
             port: listener.local_addr().unwrap().port(),
             writes: Arc::default(),
             reads: Arc::default(),
+            random_reads: Arc::default(),
             hold: Arc::default(),
         };
         let (writes, reads) = (relay.writes.clone(), relay.reads.clone());
-        let hold = relay.hold.clone();
+        let (random_reads, hold) = (relay.random_reads.clone(), relay.hold.clone());
         tokio::spawn(async move {
             while let Ok((hub, _)) = listener.accept().await {
                 tokio::spawn(pump(
@@ -77,6 +81,7 @@ impl Relay {
                     device,
                     writes.clone(),
                     reads.clone(),
+                    random_reads.clone(),
                     hold.clone(),
                 ));
             }
@@ -91,6 +96,10 @@ impl Relay {
     pub(super) fn reads(&self) -> Vec<(u32, u16)> {
         self.reads.lock().unwrap().clone()
     }
+
+    pub(super) fn random_reads(&self) -> Vec<(u8, u8)> {
+        self.random_reads.lock().unwrap().clone()
+    }
 }
 
 async fn pump(
@@ -98,6 +107,7 @@ async fn pump(
     device: SocketAddr,
     writes: Arc<Mutex<Vec<(u32, u16)>>>,
     reads: Arc<Mutex<Vec<(u32, u16)>>>,
+    random_reads: Arc<Mutex<Vec<(u8, u8)>>>,
     hold: Arc<Mutex<Option<Hold>>>,
 ) {
     let Ok(mut device) = TcpStream::connect(device).await else {
@@ -106,6 +116,12 @@ async fn pump(
     while let Ok(request) = frame(&mut hub).await {
         if let Some(read) = bulk(&request, BULK_READ) {
             reads.lock().unwrap().push(read);
+        }
+        if request[15..17] == RANDOM_READ.to_le_bytes() {
+            random_reads
+                .lock()
+                .unwrap()
+                .push((request[19], request[20]));
         }
         let write = bulk(&request, BULK_WRITE);
         if let Some(write) = write {
