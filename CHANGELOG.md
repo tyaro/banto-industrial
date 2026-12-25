@@ -19,6 +19,7 @@ banto-industrial のリリースノート。日付は JST。バージョンは [
 
 - `RestClient::read_tag_now` で、収集を待たずに 1 タグを PLC から読めます。書込みの成功を受け取った後に呼ぶと、同じ Hub の同じ接続では、その書込みより後の値が返ります。PLC のプログラムが反応し終えていることまでは約束しません（[契約と失敗の分類](docs/crates/banto-tagclient-design.md)、#1670）。
 - `RestClient::write_sequence` で、Hub の順番書きを呼べます。途中で止まったときも `Ok` で返るので、`is_completed()` と件ごとの結果を見てください。応答が確かめられないときは `WriteUncertain` です。先に `HubStatus::supports_write_sequence()` で対応の有無を確かめます（[使い方](docs/crates/banto-tagclient-design.md)、#1669）。
+- `RestClient::read_tags_now` で、同じ接続の複数のタグを、PLC への 1 回の要求で読めます。全件がそろったときだけ値が返り、同じスキャンの値であることは約束しません。先に `HubStatus::supports_read_together()` で対応の有無を確かめます（[使い方](docs/crates/banto-tagclient-design.md)、#1670）。
 
 ### 警報サーバー
 

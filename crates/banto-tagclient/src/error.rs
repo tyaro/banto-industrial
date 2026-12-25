@@ -110,7 +110,8 @@ pub enum ErrorKind {
     /// Read-now: the tag cannot be read this way - 422 `not_plc_backed`
     /// (internal or computed tag), 422 `invalid_address`, 422
     /// `invalid_word_range` (a word block, which needs a range this crate does
-    /// not send), or 501 `read_unsupported_protocol`.
+    /// not send), or 501 `read_unsupported_protocol` (or, reading several
+    /// tags, `read_together_unsupported`).
     ReadNotSupported,
     /// Read-now: 503 `no_session` - the Hub has no PLC session (for example
     /// collection is stopped). Nothing was read.
@@ -118,6 +119,13 @@ pub enum ErrorKind {
     /// Read-now: 502 `read_failed` - the Hub tried to read the device and
     /// failed.
     ReadFailed,
+    /// Reading several tags: 422 `not_one_request` or `different_connections`
+    /// - they cannot be read with one request to one PLC. Nothing was read.
+    ReadNotOneRequest,
+    /// Reading several tags: 409 `read_target_changed` - the Hub has settings
+    /// changes that are not applied, or its settings or collection changed
+    /// during the read. No value is returned.
+    ReadTargetChanged,
 }
 
 impl ErrorKind {
@@ -154,6 +162,8 @@ impl ErrorKind {
             Self::ReadNotSupported => "read_not_supported",
             Self::ReadUnavailable => "read_unavailable",
             Self::ReadFailed => "read_failed",
+            Self::ReadNotOneRequest => "read_not_one_request",
+            Self::ReadTargetChanged => "read_target_changed",
         }
     }
 

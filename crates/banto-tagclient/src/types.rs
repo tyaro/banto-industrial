@@ -240,6 +240,10 @@ pub const WRITE_CONTRACT_V1: &str = "write_contract_v1";
 /// `POST /api/v1/values/sequence`, docs/hub/write-sequence-design.md).
 pub const WRITE_SEQUENCE_V1: &str = "write_sequence_v1";
 
+/// Capability name for reading several tags with one PLC request (#1670,
+/// `POST /api/v1/values/read-now`, docs/hub/read-now-together-design.md).
+pub const READ_NOW_TOGETHER_V1: &str = "read_now_together_v1";
+
 /// The subset of `GET /api/v1/status` a consumer needs to decide which Hub
 /// contracts it may rely on (#1223). The version string cannot tell (it was
 /// the same before and after #1201), so Hubs list capability names instead.
@@ -286,6 +290,12 @@ impl HubStatus {
     /// ([`WRITE_SEQUENCE_V1`]).
     pub fn supports_write_sequence(&self) -> bool {
         self.has_capability(WRITE_SEQUENCE_V1)
+    }
+
+    /// Whether the Hub can read several tags with one PLC request
+    /// ([`READ_NOW_TOGETHER_V1`]).
+    pub fn supports_read_together(&self) -> bool {
+        self.has_capability(READ_NOW_TOGETHER_V1)
     }
 }
 

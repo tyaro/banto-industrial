@@ -36,6 +36,11 @@
 //! device now, bypassing its collection cache; the [`read_now`] module doc
 //! says what that does and does not guarantee after a write.
 //!
+//! [`RestClient::read_tags_now`] (#1670) returns several tags of one PLC
+//! connection only when the Hub read all of them with one request to the PLC;
+//! see the [`read_together`] module doc and check
+//! [`HubStatus::supports_read_together`] first.
+//!
 //! [`RestClient::write_sequence`] (#1669) has the Hub write up to 16 tags of
 //! one connection in the requested order and stop at the first one that is not
 //! confirmed, optionally only if a condition tag holds a given value. A 200 is
@@ -100,6 +105,7 @@ pub mod error;
 mod handle;
 mod pinned_tls;
 pub mod read_now;
+pub mod read_together;
 pub mod rest;
 pub mod secret;
 #[cfg(test)]
@@ -123,12 +129,13 @@ pub use error::{Error, ErrorKind, Result, WriteErrorDetail};
 pub use handle::TagClientHandle;
 pub use pinned_tls::PinnedHubTls;
 pub use read_now::{ReadNowValue, ReadValue};
+pub use read_together::ReadTogetherValues;
 pub use rest::RestClient;
 pub use secret::{SecretApiKey, SecretError};
 pub use types::{
     BindingView, CatalogSnapshot, CatalogTag, CollectionMode, GenerationSnapshot, HubStatus,
     StableTagId, TagClientConnectionState, TagClientState, ValueEntry, ValueQuality, ValueSource,
-    ValuesSnapshot, WRITE_CONTRACT_V1, WRITE_SEQUENCE_V1,
+    ValuesSnapshot, READ_NOW_TOGETHER_V1, WRITE_CONTRACT_V1, WRITE_SEQUENCE_V1,
 };
 pub use write::{RequestedValue, WriteOptions, WriteReceipt};
 pub use write_sequence::{

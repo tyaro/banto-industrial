@@ -3,6 +3,8 @@
 //! するので、[`COLLECTED`] 以外の 0401 と、0403 の全部はこの口が送ったもの。
 use super::sequence::Relay;
 use super::*;
+use banto_tagclient::{Endpoint, ErrorKind, ReadValue, RestClient, SecretApiKey};
+use tokio::net::TcpListener;
 // 0403 に答える方の模擬 PLC（`super` のものは 0401・1401 とラベルだけ）。
 use banto_plc::slmp::simulator::Simulator;
 
@@ -110,5 +112,99 @@ async fn tags_are_read_in_one_frame_or_in_none() {
     assert_eq!(reply["error"], "read_failed");
     assert!(reply.get("tag").is_none() && reply.get("values").is_none());
     assert_eq!(frames().len(), 3);
+    sim.stop();
+}
+
+/// 実物の Hub の応答を SDK（`read_tags_now`）が読めること。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_sdk_reads_tags_together() {
+    let app = test_app("read-together-sdk").await;
+    let sim = Simulator::start().await;
+    let relay = Relay::start(sim.addr).await;
+    let (group_id, group) = setup_connection(&app, "line1", relay.port).await;
+    let mut names = Vec::new();
+    for (name, address, data_type, enabled) in [
+        ("auto", "D100.0", "bit", false),
+        ("far", "D200", "u16", false),
+        ("coil", "M100", "bit", false),
+        ("collected", "D500", "u16", true),
+    ] {
+        let (_, name) = create_tag(
+            &app, "line1", group_id, &group, name, address, data_type, false, enabled,
+        )
+        .await;
+        names.push(name);
+    }
+    let [auto, far, coil, collected] = &names[..] else {
+        unreachable!()
+    };
+    for (name, address) in [("text1", "D1000"), ("text2", "D2000")] {
+        TagService::new(app.pool.clone())
+            .create(TagInput {
+                string_length: Some(100),
+                string_encoding: "utf8".into(),
+                ..tag_input(name, group_id, address, "string", false, false)
+            })
+            .await
+            .unwrap();
+    }
+    app.commit_and_start().await;
+    let long = [1, 2].map(|i| format!("line1.{group}.text{i}"));
+    let (key, _) = common::published_key(&app.pool, "reader", &[]).await;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = app.router.clone();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let client = RestClient::with_request_timeout(
+        Endpoint::new(format!("http://{address}")).unwrap(),
+        SecretApiKey::new(key).unwrap(),
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    assert!(client
+        .fetch_status()
+        .await
+        .unwrap()
+        .supports_read_together());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while client.read_tags_now(&[collected]).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the session connects");
+
+    sim.set_word(SlmpDevice::D, 100, 1);
+    sim.set_word(SlmpDevice::D, 200, 2);
+    sim.set_bit(SlmpDevice::M, 100, true);
+    let read = client.read_tags_now(&[coil, far, auto]).await.unwrap();
+    assert_eq!(
+        read.values(),
+        [
+            ReadValue::Bool(true),
+            ReadValue::Num(2.0),
+            ReadValue::Bool(true)
+        ]
+    );
+    assert_eq!(relay.random_reads(), [(3, 0)]);
+    let bulk_reads = || relay.reads().iter().filter(|r| r.0 != COLLECTED).count();
+    assert_eq!(bulk_reads(), 0);
+
+    let kind = |names: Vec<String>| {
+        let client = &client;
+        async move {
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            client.read_tags_now(&names).await.unwrap_err().kind()
+        }
+    };
+    assert_eq!(kind(long.to_vec()).await, ErrorKind::ReadNotOneRequest);
+    let missing = format!("line1.{group}.missing");
+    assert_eq!(kind(vec![missing]).await, ErrorKind::ReadNotFound);
+    assert_eq!((relay.random_reads().len(), bulk_reads()), (1, 0));
+
+    server.abort();
     sim.stop();
 }

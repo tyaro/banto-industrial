@@ -1,7 +1,7 @@
 # banto-tagclient 設計
 
 作成日: 2026-08-29
-状態: **2026-12-25: 要求の順に書き、失敗したら止める `RestClient::write_sequence` を足した（§4.7、#1669）。PLC からその場で読む `RestClient::read_tag_now` を足し、書込みとの順序の契約を書いた（§4.6、#1670）。2026-12-05: ChronoGazer は #1324 段 5 で banto-tagclient の利用者ではなくなった（Hub 経由のつなぎを消し、OPC UA に替えた）。以下の ChronoGazer の記述は alpha.6 までの記録。利用者は Hub のシェルの health probe・Sink・SCADA の設計。2026-11-26: Live・Unbound の間はアプリ層の `ping` で接続の生存を見張り、期限までに何も受信が無ければ切って再接続に乗せる（`RestClient::with_liveness`、既定 10 秒・5 秒、#1294）。2026-11-26: 書込みの `Err` から Hub の理由の code・`audit_id`・`correlation_id` を読めるようにし（`WriteErrorDetail`、`Error` は `Copy` でなくなった）、502 `write_failed` を新設の `ErrorKind::WriteFailed` に分けた（#1293）。2026-11-19: §4.4 の書込みを SCADA 向けの契約に合わせて実装した（#1202）。2026-11-18: §4.4 の書込みに SCADA 向けの変更（#1177、2026-11-18 オーナー決定、tag-server-design.md §6.6）を足した。#682（2026-10-31〜11-01、PR-1〜PR-3 で実装。§3.1・§4・§5 は反映済み）: 部分 Binding 解決（未解決名があっても解決できた名前だけで購読し、未解決は個別診断）と、同一世代の catalog / 解決結果 / current を 1 つの snapshot で公開する契約拡張は [banto-tagclient-partial-binding-design.md](banto-tagclient-partial-binding-design.md) が正。本書と食い違う所があれば同書を正とする。**
+状態: **2026-12-26: 複数のタグを PLC への 1 回の要求で読む `RestClient::read_tags_now` を足した（§4.8、#1670）。2026-12-25: 要求の順に書き、失敗したら止める `RestClient::write_sequence` を足した（§4.7、#1669）。PLC からその場で読む `RestClient::read_tag_now` を足し、書込みとの順序の契約を書いた（§4.6、#1670）。2026-12-05: ChronoGazer は #1324 段 5 で banto-tagclient の利用者ではなくなった（Hub 経由のつなぎを消し、OPC UA に替えた）。以下の ChronoGazer の記述は alpha.6 までの記録。利用者は Hub のシェルの health probe・Sink・SCADA の設計。2026-11-26: Live・Unbound の間はアプリ層の `ping` で接続の生存を見張り、期限までに何も受信が無ければ切って再接続に乗せる（`RestClient::with_liveness`、既定 10 秒・5 秒、#1294）。2026-11-26: 書込みの `Err` から Hub の理由の code・`audit_id`・`correlation_id` を読めるようにし（`WriteErrorDetail`、`Error` は `Copy` でなくなった）、502 `write_failed` を新設の `ErrorKind::WriteFailed` に分けた（#1293）。2026-11-19: §4.4 の書込みを SCADA 向けの契約に合わせて実装した（#1202）。2026-11-18: §4.4 の書込みに SCADA 向けの変更（#1177、2026-11-18 オーナー決定、tag-server-design.md §6.6）を足した。#682（2026-10-31〜11-01、PR-1〜PR-3 で実装。§3.1・§4・§5 は反映済み）: 部分 Binding 解決（未解決名があっても解決できた名前だけで購読し、未解決は個別診断）と、同一世代の catalog / 解決結果 / current を 1 つの snapshot で公開する契約拡張は [banto-tagclient-partial-binding-design.md](banto-tagclient-partial-binding-design.md) が正。本書と食い違う所があれば同書を正とする。**
 **2026-09-30 オーナー決定（docs/scada/scada-design.md §9.6）で、bindingと書き込みの同一性を
 Hub内部の数値ID（`StableTagId`）から外部名（`external_name`）に変更した（§3.1・§4.4。
 SDKと呼び出し側は追従済み）。改名でbindingがunresolvedになるのは仕様。**
@@ -440,7 +440,7 @@ log-before-write）と衝突する。監査行をバッチ単位でまとめる�
 
 `GET /api/v1/values/{external_name}/read-now` を呼び、Hub の収集キャッシュを使わず PLC から読む。
 1 回の呼び出しは 1 要求で、自動の再試行はしない。worker の再接続とは別の経路。
-複数タグの一括読みと、ワード列の範囲読みは無い。
+複数タグを 1 回で読むのは §4.8。ワード列の範囲読みは無い。
 
 ```rust
 pub async fn read_tag_now(&self, external_name: &str) -> Result<ReadNowValue>;
@@ -527,6 +527,40 @@ if !report.is_completed() { /* report.outcome() と report.writes() の state �
   別の場所を指すこともある。
 - `with_request_timeout` は、Hub の 1 件ごとの上限の合計より長くする。
 - Hub の `detail` の文は持たない（コードだけ。§4.4 と同じ）。
+
+### 4.8 複数タグのその場読み `read_tags_now`（#1670、2026-12-26）
+
+`POST /api/v1/values/read-now` を 1 回呼び、同じ接続のタグを、PLC への 1 回の要求と応答で読ませる。口の契約と
+約束しないことの正は [read-now-together-design.md](../hub/read-now-together-design.md)。
+
+```rust
+pub async fn read_tags_now(&self, external_names: &[&str]) -> Result<ReadTogetherValues>;
+
+pub struct ReadTogetherValues { /* values() -> &[ReadValue], t() -> i64 */ } // non_exhaustive
+```
+
+- **先に `HubStatus::supports_read_together()`（`read_now_together_v1`）を確かめる。** 無い Hub は断る。
+- **全件が 1 回の要求で読めたときだけ値が返る。** `values()` は要求の順で、必ず全件。同じスキャンの値であることは
+  約束しない。`t` は Hub が応答を作った時刻。書込みとの順序の契約は §4.6 と同じ。
+- 1 件でも読めなければ全体が失敗で、どのタグが原因かは返さない。自動の再試行はしない。
+- 送る前に断る（`InvalidTagSelection`）: 0 件、同じ名前が 2 回、`write_tag` が断る名前。件数の上限 64 は Hub が
+  決める（422 `invalid_read_tags` → `InvalidTagSelection`）。
+- 200 の本文は 1 MiB まで読む。`t` が整数でない、件数・順番・タグ名が要求と違う、`v` が数値・真偽・文字列以外、
+  JSON でない、上限を超える場合は `ProtocolError` で、一部の値も返さない。知らない欄は無視する。本文の途中の切断と
+  時間切れは `Transport`。値とタグ名はログに出さない。Hub の `detail` と `tag` は持たない。
+
+失敗の分類は §4.6 の表に次を足したもの（単票の分類は変えない）:
+
+| ステータス | コード                                      | `ErrorKind`           |
+| ---------- | ------------------------------------------- | --------------------- |
+| 409        | `read_target_changed`                       | `ReadTargetChanged`   |
+| 422        | `not_one_request` / `different_connections` | `ReadNotOneRequest`   |
+| 422        | `invalid_read_tags`                         | `InvalidTagSelection` |
+| 501        | `read_together_unsupported`                 | `ReadNotSupported`    |
+
+- `ReadNotOneRequest` は何も読んでいない。
+- `ReadTargetChanged` は、適用していない設定の変更があるか、読む間に設定か運転が変わった。値は返らない。
+- 口の無い古い Hub は、コードの無い（または別のコードの）422 を返すので `ProtocolError`。
 
 ## 5. 状態機械と再接続
 

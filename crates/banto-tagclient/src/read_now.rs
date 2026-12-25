@@ -3,8 +3,8 @@
 //! cache (docs/crates/banto-tagclient-design.md §4.6).
 //!
 //! Like the write path, this is one request with no automatic retry, and it
-//! never goes through `worker.rs`'s reconnect machinery. Multi-tag reads and
-//! word-block range reads are not offered here.
+//! never goes through `worker.rs`'s reconnect machinery. Several tags in one
+//! request are [`crate::read_together`]; word-block range reads are not offered.
 //!
 //! ## Ordering after a write
 //!
@@ -46,7 +46,7 @@ use crate::error::{Error, ErrorKind, Result};
 use crate::write::{read_limited_body, MAX_ERROR_BODY_BYTES};
 
 /// Upper bound of a 200 body (string tags are carried here).
-const MAX_READ_BODY_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_READ_BODY_BYTES: usize = 1024 * 1024;
 
 /// A value the Hub read from the device for one read-now call.
 ///
@@ -86,8 +86,20 @@ pub enum ReadValue {
 pub(crate) async fn handle_response(
     endpoint: &Endpoint,
     external_name: &str,
-    mut response: Response,
+    response: Response,
 ) -> Result<ReadNowValue> {
+    let body = read_body(endpoint, response, classify_failure).await?;
+    parse_value(external_name, &body)
+        .ok_or_else(|| failed(endpoint, StatusCode::OK, ErrorKind::ProtocolError))
+}
+
+/// The body of a 200, or the failure as `classify` names it. Shared with
+/// [`crate::read_together`].
+pub(crate) async fn read_body(
+    endpoint: &Endpoint,
+    mut response: Response,
+    classify: fn(StatusCode, Option<&str>) -> ErrorKind,
+) -> Result<Vec<u8>> {
     let status = response.status();
     if status != StatusCode::OK {
         let code = if status.is_client_error() || status.is_server_error() {
@@ -97,7 +109,7 @@ pub(crate) async fn handle_response(
         } else {
             None
         };
-        let kind = classify_failure(status, code.as_deref());
+        let kind = classify(status, code.as_deref());
         return Err(failed(endpoint, status, kind));
     }
     let mut body = Vec::new();
@@ -109,16 +121,14 @@ pub(crate) async fn handle_response(
                 }
                 body.extend_from_slice(&chunk);
             }
-            Ok(None) => break,
+            Ok(None) => return Ok(body),
             // Cut off or timed out in the middle of the body.
             Err(_) => return Err(failed(endpoint, status, ErrorKind::Transport)),
         }
     }
-    parse_value(external_name, &body)
-        .ok_or_else(|| failed(endpoint, status, ErrorKind::ProtocolError))
 }
 
-fn failed(endpoint: &Endpoint, status: StatusCode, kind: ErrorKind) -> Error {
+pub(crate) fn failed(endpoint: &Endpoint, status: StatusCode, kind: ErrorKind) -> Error {
     tracing::warn!(
         host = ?endpoint.host(),
         port = ?endpoint.port(),
@@ -141,7 +151,7 @@ fn failure_code(status: StatusCode, body: &[u8]) -> Option<String> {
     code.map(str::to_owned)
 }
 
-fn classify_failure(status: StatusCode, code: Option<&str>) -> ErrorKind {
+pub(crate) fn classify_failure(status: StatusCode, code: Option<&str>) -> ErrorKind {
     match (status.as_u16(), code) {
         (401, _) => ErrorKind::Unauthorized,
         (403, Some("key_tripped")) => ErrorKind::KeyTripped,
@@ -183,7 +193,7 @@ fn parse_value(external_name: &str, body: &[u8]) -> Option<ReadNowValue> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::thread;
@@ -191,8 +201,8 @@ mod tests {
     use super::*;
     use crate::{RestClient, SecretApiKey};
 
-    /// Answer exactly one request; returns the base URL and the request head.
-    fn server(
+    /// Answer exactly one request; returns the base URL and the request.
+    pub(crate) fn server(
         status: u16,
         body: String,
         content_length: usize,
@@ -203,8 +213,9 @@ mod tests {
             let (mut stream, _) = listener.accept().unwrap();
             let mut request = Vec::new();
             let mut buffer = [0; 1024];
-            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+            while !is_whole(&request) {
                 let count = stream.read(&mut buffer).unwrap();
+                assert!(count > 0, "the request was cut off");
                 request.extend_from_slice(&buffer[..count]);
             }
             let response = format!(
@@ -217,7 +228,20 @@ mod tests {
         (address, handle)
     }
 
-    fn client(address: &str) -> RestClient {
+    /// The head, and as much body as its `content-length` says.
+    fn is_whole(request: &[u8]) -> bool {
+        let Some(end) = request.windows(4).position(|window| window == b"\r\n\r\n") else {
+            return false;
+        };
+        let head = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+        let length = head
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length:"))
+            .map_or(0, |value| value.trim().parse().unwrap());
+        request.len() >= end + 4 + length
+    }
+
+    pub(crate) fn client(address: &str) -> RestClient {
         RestClient::new(
             Endpoint::new(format!("{address}/prefix")).unwrap(),
             SecretApiKey::new("test-opaque".to_owned()).unwrap(),
