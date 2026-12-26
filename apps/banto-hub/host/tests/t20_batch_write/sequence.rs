@@ -42,7 +42,7 @@ pub(super) struct Relay {
     seen: Arc<Seen>,
 }
 
-async fn frame(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
+pub(super) async fn frame(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
     let mut data = vec![0; 13];
     stream.read_exact(&mut data).await?;
     let body = usize::from(u16::from_le_bytes([data[11], data[12]]));
@@ -51,13 +51,13 @@ async fn frame(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
     Ok(data)
 }
 
-const BULK_READ: u16 = 0x0401;
+pub(super) const BULK_READ: u16 = 0x0401;
 pub(super) const RANDOM_READ: u16 = 0x0403;
 const BULK_WRITE: u16 = 0x1401;
 pub(super) const RANDOM_WRITE: u16 = 0x1402;
 
 /// `command` なら(先頭の番号, 点数)。番号の幅は iQ-R の形(サブコマンド 2・3)で 4、ほかは 3 バイト。
-fn bulk(request: &[u8], command: u16) -> Option<(u32, u16)> {
+pub(super) fn bulk(request: &[u8], command: u16) -> Option<(u32, u16)> {
     if request.get(15..17)? != command.to_le_bytes() {
         return None;
     }

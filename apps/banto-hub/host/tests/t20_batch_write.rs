@@ -70,6 +70,9 @@ mod read_together;
 #[path = "t20_batch_write/write_together.rs"]
 mod write_together;
 
+#[path = "t20_batch_write/sequence_wait.rs"]
+mod sequence_wait;
+
 /// Temp-dir prefix passed to `TempEnv::new` (see `tests/common/mod.rs`).
 const TEMP_ENV_PREFIX: &str = "banto-hub-t20-batch-it";
 
