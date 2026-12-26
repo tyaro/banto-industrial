@@ -3578,8 +3578,8 @@
 		connections: () => connections,
 		groups: () => groups,
 		onConfigChanged: () => noteConfigChanged(),
-		// #1199: 切れていた間の知らせは届かないので、変わったものとして読み直す。
-		onReconnected: () => noteConfigChanged()
+		// #1199: つながるまでの間の知らせは届かないので、変わったものとして読み直す。
+		onNoticeGap: () => noteConfigChanged()
 	});
 
 	// --- #1254: 値を見張る窓（追加パネル `watch`） ---------------------------------
@@ -3660,7 +3660,7 @@
 			noteConfigChanged();
 		},
 		// ツリーの購読と同時に戻っても、読み直しは debounce で 1 回になる。
-		onReconnected: () => noteConfigChanged()
+		onNoticeGap: () => noteConfigChanged()
 	});
 	// #1199: 無効・収集停止の判定（表・書き込み欄・見張りで共有）。状態はヘッダーの運転バーが
 	// 周期で読んでいるものを使う。取得に失敗している間は使わない。

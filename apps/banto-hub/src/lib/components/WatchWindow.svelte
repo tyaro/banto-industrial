@@ -185,9 +185,9 @@
 			void reloadRegistry();
 			watchStore.retryNow();
 		},
-		// #1199: 切れていた間の `config_changed` は届かないので、読み直すまで一覧を当てにしない。
+		// #1199: つながるまでの間の `config_changed` は届かないので、読み直すまで一覧を当てにしない。
 		// 購読し直しは、つながった直後のスナップショットがあるので要らない。
-		onReconnected: () => {
+		onNoticeGap: () => {
 			configBehind = true;
 			void reloadRegistry();
 		}

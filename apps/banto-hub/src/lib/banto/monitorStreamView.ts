@@ -112,30 +112,38 @@ export function streamViewReducer(state: StreamViewState, event: StreamViewEvent
 	}
 }
 
+/** 接続を始めてから開くまでがこれを超えたら、その間の知らせを取り逃したとみなす。 */
+export const SLOW_OPEN_MS = 2000;
+
 /**
- * 一度つながった購読が切れて、またつながったかの判定（#1199）。切れている間の
- * `config_changed` は届かないので、呼び出し側が一覧を読み直すために使う。最初の接続
- * （開く前の失敗の後も含む）と、こちらから閉じた後の接続（`closed()`）は数えない。
+ * 購読がつながるまでに、知らせの空白があったかの判定（#1199）。つながっていない間の
+ * `config_changed` は届かないので、呼び出し側が一覧を読み直すために使う。最初の接続でも、
+ * つながった後の再接続でも、開く前に切断・失敗の知らせがあったか、`start()` から開くまでが
+ * {@link SLOW_OPEN_MS} を超えたら空白ありとする。速い接続を数えないのは、一覧を毎回 2 度
+ * 読んだり、編集を始めた人に「読み直す」を出したりしないため。
  * 切れたままこちらから閉じた場合は、次の接続で数える。
  */
-export function createReconnectTracker(): {
-	/** 接続の状態の知らせ。切れた後の再接続なら `true`。 */
+export function createNoticeGapTracker(now: () => number = () => performance.now()): {
+	/** こちらから接続を始めた。 */
+	start: () => void;
+	/** 接続の状態の知らせ。空白の後につながったら `true`。 */
 	status: (connected: boolean) => boolean;
-	/** こちらから閉じた。 */
-	closed: () => void;
 } {
-	let open = false;
-	let lost = false;
+	let startedAt: number | null = null;
+	let failed = false;
 	return {
-		status(connected) {
-			const reconnected = connected && lost;
-			if (connected) lost = false;
-			else if (open) lost = true;
-			open = connected;
-			return reconnected;
+		start() {
+			startedAt = now();
 		},
-		closed() {
-			open = false;
+		status(connected) {
+			if (!connected) {
+				failed = true;
+				return false;
+			}
+			const gap = failed || (startedAt !== null && now() - startedAt > SLOW_OPEN_MS);
+			failed = false;
+			startedAt = null;
+			return gap;
 		}
 	};
 }

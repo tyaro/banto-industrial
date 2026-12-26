@@ -9,7 +9,7 @@
 import { describe, expect, it } from 'vitest';
 import {
 	cellDisplayMode,
-	createReconnectTracker,
+	createNoticeGapTracker,
 	initialStreamView,
 	monitorCellDisplay,
 	monitorColumnLabels,
@@ -314,30 +314,59 @@ describe('streamStatusLine（モニタの状態の行と同じ文言）', () => 
 	});
 });
 
-describe('createReconnectTracker', () => {
-	it('最初の接続（開く前の失敗の後も）は再接続ではない', () => {
-		const t = createReconnectTracker();
-		expect(t.status(false)).toBe(false);
+describe('createNoticeGapTracker', () => {
+	/** 手で進める時計と、接続を始めた直後の判定。 */
+	function started() {
+		let time = 100;
+		const t = createNoticeGapTracker(() => time);
+		t.start();
+		return { t, advance: (ms: number) => (time += ms) };
+	}
+
+	it('速い最初の接続は数えない（ちょうど 2 秒まで）', () => {
+		const { t, advance } = started();
+		advance(2000);
 		expect(t.status(true)).toBe(false);
 	});
 
-	it('つながった後に切れて、またつながると 1 回だけ真', () => {
-		const t = createReconnectTracker();
+	it('最初の接続が 2 秒を超えて開いたら真', () => {
+		const { t, advance } = started();
+		advance(2001);
+		expect(t.status(true)).toBe(true);
+	});
+
+	it('開く前に失敗した後の最初の接続は真', () => {
+		const { t } = started();
+		expect(t.status(false)).toBe(false);
+		expect(t.status(true)).toBe(true);
+		expect(t.status(true)).toBe(false);
+	});
+
+	it('つながった後に切れて、またつながると 1 回だけ真（経過時間は見ない）', () => {
+		const { t, advance } = started();
 		t.status(true);
+		advance(60_000);
 		expect(t.status(false)).toBe(false);
 		expect(t.status(false)).toBe(false);
 		expect(t.status(true)).toBe(true);
 		expect(t.status(true)).toBe(false);
 	});
 
-	it('こちらから閉じた後の接続は数えない。切れたまま閉じた分は次の接続で数える', () => {
-		const t = createReconnectTracker();
+	it('こちらから閉じた後の速い接続は数えない。切れたまま閉じた分は次の接続で数える', () => {
+		const { t, advance } = started();
 		t.status(true);
-		t.closed();
-		expect(t.status(false)).toBe(false);
+		advance(60_000);
+		t.start();
 		expect(t.status(true)).toBe(false);
 		t.status(false);
-		t.closed();
+		t.start();
 		expect(t.status(true)).toBe(true);
+	});
+
+	it('時間は最後に接続を始めたときから測る', () => {
+		const { t, advance } = started();
+		advance(60_000);
+		t.start();
+		expect(t.status(true)).toBe(false);
 	});
 });

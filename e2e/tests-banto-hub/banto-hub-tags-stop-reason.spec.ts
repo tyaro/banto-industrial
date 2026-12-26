@@ -444,4 +444,71 @@ test.describe.serial('banto-hub 無効・停止中の品質の表示 (#1199)', (
 			await panel.close();
 		}
 	});
+
+	/** 開くのが遅い接続とみなされる時間（画面側の 2 秒）より少し長く待つ。 */
+	const SLOW_OPEN_WAIT_MS = 2200;
+
+	test('8. 最初の WS 接続が遅れたら、一覧を読み直すまで「無効」と出さない', async () => {
+		const tab = await page.context().newPage();
+		try {
+			await tab.goto('/login');
+			await injectAuthToken(tab, token);
+			const stream = await cuttableStream(tab);
+			// 門を閉じてから開く（表と見張りの 2 本が、つながらないまま待つ）。
+			await stream.cut();
+			await tab.goto('/tags');
+			await tab.getByPlaceholder('名前・アドレスで検索').fill(PREFIX);
+			const cell = (name: string) =>
+				tab
+					.getByRole('row')
+					.filter({ has: tab.getByRole('gridcell', { name, exact: true }) })
+					.getByTestId('tag-quality-cell');
+			await expect(cell(TAG_B)).toBeVisible();
+			await expect.poll(stream.waiting).toBe(2);
+			// 前のテストの終わりは A が有効、B が無効。
+			await setTagEnabled(1, true);
+			await setTagEnabled(0, false);
+			stream.badNames.add(TAG_B);
+			const list = await holdTagList(tab);
+			await tab.waitForTimeout(SLOW_OPEN_WAIT_MS);
+			stream.restore();
+
+			await expect.poll(list.requests).toBe(1);
+			await expect(cell(TAG_B)).toHaveText('不良');
+			await expect(watchQuality(tab, TAG_B)).toHaveText('不良');
+
+			list.release();
+			await expect(cell(TAG_A)).toHaveText('無効');
+			await expect(cell(TAG_B)).toHaveText('不良');
+			await expect(watchQuality(tab, TAG_A)).toHaveText('無効');
+		} finally {
+			await tab.close();
+		}
+	});
+
+	test('9. 別の窓も、最初の WS 接続が遅れたら一覧を読み直すまで「無効」と出さない', async () => {
+		const panel = await openWatchPanel();
+		try {
+			const stream = await cuttableStream(panel);
+			await stream.cut();
+			await panel.goto(`/panel/watch#panel-session=${TICKET}`);
+			await expect(watchQuality(panel, TAG_B)).toBeVisible();
+			await expect.poll(stream.waiting).toBe(1);
+			await setTagEnabled(0, true);
+			await setTagEnabled(1, false);
+			stream.badNames.add(TAG_A);
+			const list = await holdTagList(panel);
+			await panel.waitForTimeout(SLOW_OPEN_WAIT_MS);
+			stream.restore();
+
+			await expect.poll(list.requests).toBeGreaterThan(0);
+			await expect(watchQuality(panel, TAG_A)).toHaveText('不良');
+
+			list.release();
+			await expect(watchQuality(panel, TAG_B)).toHaveText('無効');
+			await expect(watchQuality(panel, TAG_A)).toHaveText('不良');
+		} finally {
+			await panel.close();
+		}
+	});
 });
