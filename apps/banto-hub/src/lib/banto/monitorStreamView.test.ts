@@ -15,6 +15,7 @@ import {
 	RECHECK_FAILED_MESSAGE,
 	streamStatusLine,
 	streamViewReducer,
+	UNVERIFIED_TITLE,
 	type CellDisplayMode,
 	type StreamViewEvent,
 	type StreamViewState
@@ -115,7 +116,8 @@ describe('monitorCellDisplay', () => {
 			expect(monitorCellDisplay(unverified, 'live')).toEqual({
 				value: '--',
 				qualityClass: 'unverified',
-				qualityLabel: '未確認'
+				qualityLabel: '未確認',
+				qualityTitle: UNVERIFIED_TITLE
 			});
 		});
 
@@ -153,6 +155,52 @@ describe('monitorCellDisplay', () => {
 		});
 		expect(monitorColumnLabels('live')).toEqual({ value: '値', quality: '品質' });
 		expect(monitorColumnLabels('awaitingSnapshot')).toEqual({ value: '値', quality: '品質' });
+	});
+});
+
+describe('monitorCellDisplay: わざと止めている理由（#1199）', () => {
+	const bad = { v: null, q: 'bad', unit: null };
+	const disabled = { kind: 'disabled', title: '接続先が無効です' } as const;
+	const stopped = { kind: 'stopped', title: '収集を停止しています' } as const;
+
+	it.each([
+		[disabled, '無効'],
+		[stopped, '停止中']
+	])('不良で理由があれば、理由のラベル・説明・落ち着いた色（%#）', (reason, label) => {
+		expect(monitorCellDisplay(bad, 'live', reason)).toEqual({
+			value: '--',
+			qualityClass: 'inactive',
+			qualityLabel: label,
+			qualityTitle: reason.title
+		});
+	});
+
+	it('理由が無ければ「不良」のまま', () => {
+		expect(monitorCellDisplay(bad, 'live', null)).toEqual({
+			value: '--',
+			qualityClass: 'bad',
+			qualityLabel: '不良'
+		});
+	});
+
+	it('良好・陳腐化は理由があっても変えない', () => {
+		expect(monitorCellDisplay({ v: 1, q: 'good' }, 'live', stopped).qualityLabel).toBe('良好');
+		expect(monitorCellDisplay({ v: 1, q: 'stale' }, 'live', stopped).qualityLabel).toBe('陳腐化');
+	});
+
+	it('未確認のラベルは変えず、説明に理由を足す', () => {
+		expect(monitorCellDisplay({ ...bad, unverified: true }, 'live', disabled)).toEqual({
+			value: '--',
+			qualityClass: 'unverified',
+			qualityLabel: '未確認',
+			qualityTitle: `${UNVERIFIED_TITLE}。接続先が無効です`
+		});
+	});
+
+	it('止まっている間・スナップショット待ちの表示は変えない', () => {
+		for (const mode of ['halted', 'awaitingSnapshot'] as const) {
+			expect(monitorCellDisplay(bad, mode, stopped)).toEqual(monitorCellDisplay(bad, mode));
+		}
 	});
 });
 

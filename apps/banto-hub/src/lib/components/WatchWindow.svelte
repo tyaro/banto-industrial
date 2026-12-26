@@ -25,6 +25,8 @@
 		unknownIdsToReload
 	} from '#lib/watchPopOut.js';
 	import { createTagValueStream } from '#lib/banto/tagValueStream.svelte.js';
+	import { runControl } from '#lib/banto/runControl.svelte.js';
+	import { createTagStopReasonResolver, liveConnectionIds } from '#lib/banto/tagStopReason.js';
 	import {
 		getTagPresence,
 		listCollectionGroups,
@@ -140,6 +142,23 @@
 
 	const tagById = $derived(new Map(tags.map((t) => [t.id, t])));
 	const nameOf = $derived(externalNameResolver(connections, groups));
+
+	// #1199: 収集の状態（品質の「停止中」「無効」の判定）。この窓には運転バーが無いので自分で
+	// 借りる。IPC が無いので、ローカルシェルの切替の状態は取らない。
+	runControl.localShell = false;
+	$effect(() => runControl.acquire());
+	const runStatus = $derived(runControl.statusFailed ? null : runControl.status);
+	const collectionState = $derived(runStatus?.collection_state ?? null);
+	// 文字列にして、状態の周回（3 秒）のたびに行を作り直さないようにする。
+	const liveKey = $derived(liveConnectionIds(runStatus?.connections ?? []).join(','));
+	const stopReasonOf = $derived(
+		createTagStopReasonResolver({
+			connections,
+			groups,
+			collectionState,
+			liveConnectionIds: liveKey === '' ? [] : liveKey.split(',').map(Number)
+		})
+	);
 	const subscribeIds = $derived(watchIds.flatMap((id) => (tagById.has(id) ? [id] : [])));
 	const stream = createTagValueStream({
 		treeFilter: () => ({ type: 'all' }),
@@ -184,7 +203,8 @@
 			nameOf,
 			values: stream.values,
 			mode: stream.mode,
-			isFlashing: (key) => stream.isFlashing(key)
+			isFlashing: (key) => stream.isFlashing(key),
+			stopReasonOf
 		})
 	);
 </script>

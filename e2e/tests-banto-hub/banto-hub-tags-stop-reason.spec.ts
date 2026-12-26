@@ -1,0 +1,232 @@
+/**
+ * #1199: 品質の列で、わざと止めているもの（無効・収集の停止）を「不良」と分けて出す
+ * （2026-12-27 オーナー決定。画面の表示だけ）。全接続を模擬で始めた収集で、一度良好に
+ * なったタグを、収集の停止・タグの無効化・接続の無効化の順に止めて確かめる。
+ *
+ * 演算タグは参照先が無効になると収集中でも「不良」になるので、故障の側が「不良」のまま
+ * であることもここで見る。表・書き込み欄・見張り（`/tags` と `/panel/watch`）が同じ表示。
+ */
+import { expect, test, type Page } from '@playwright/test';
+import { CSRF_HEADERS, fetchAuthToken, injectAuthToken } from './banto-hub-auth';
+
+const RUN_ID = Date.now();
+const PREFIX = `e2e-reason-${RUN_ID}`;
+const CONNECTION = `${PREFIX}-plc`;
+const GROUP = `${PREFIX}-group`;
+const CALC_GROUP = `${PREFIX}-calc`;
+const TAG_A = `${PREFIX}-a`;
+const TAG_B = `${PREFIX}-b`;
+const TAG_CALC = `${PREFIX}-c`;
+const TICKET = 'fedcba9876543210fedcba9876543210';
+const SHOTS = process.env.STOP_REASON_SHOTS;
+
+test.describe.serial('banto-hub 無効・停止中の品質の表示 (#1199)', () => {
+	let page: Page;
+	let headers: Record<string, string>;
+	let token: string;
+	let connectionId: number;
+	let groupId: number;
+	let calcGroupId: number;
+	const tagIds: number[] = [];
+
+	const row = (name: string) =>
+		page.getByRole('row').filter({ has: page.getByRole('gridcell', { name, exact: true }) });
+	const quality = (name: string) => row(name).getByTestId('tag-quality-cell');
+	const watchQuality = (target: Page, name: string) =>
+		target.getByTestId('watch-row').filter({ hasText: name }).getByTestId('watch-quality');
+
+	async function post<T>(url: string, data?: unknown): Promise<T> {
+		const res = await page.request.post(url, { headers, data });
+		expect(res.ok(), await res.text()).toBe(true);
+		return (await res.json()) as T;
+	}
+
+	const connectionBody = (enabled: boolean) => ({
+		name: CONNECTION,
+		protocol: 'modbus-tcp',
+		enabled,
+		simulation: true,
+		settings: { host: '127.0.0.1', port: 502, unit_id: 1 }
+	});
+
+	// 書き込み欄の現在値を見るため、タグ A は書き込み可にする。
+	const tagBody = (name: string, address: string, enabled: boolean) => ({
+		name,
+		collectionGroupId: groupId,
+		address,
+		dataType: 'i16',
+		unit: null,
+		decimals: 0,
+		enabled,
+		writable: name === TAG_A,
+		tagKind: 'plc'
+	});
+
+	/** この Hub はロックダウン済みなので、収集中の変更は未適用（202）に積まれる。 */
+	async function queue(url: string, data: unknown): Promise<number> {
+		const res = await page.request.put(url, { headers, data });
+		expect(res.status(), await res.text()).toBe(202);
+		return ((await res.json()) as { pending: { id: number } }).pending.id;
+	}
+
+	const apply = (pendingId: number) => post(`/api/pending-changes/${pendingId}/apply`);
+
+	async function getJson<T>(url: string): Promise<T> {
+		return (await (await page.request.get(url, { headers })).json()) as T;
+	}
+
+	async function startCollecting(): Promise<void> {
+		await post('/api/collection/start-all-simulation');
+	}
+
+	async function shot(name: string): Promise<void> {
+		if (SHOTS) await page.screenshot({ path: `${SHOTS}-${name}.png` });
+	}
+
+	test.beforeAll(async ({ browser }) => {
+		// 別の窓を同じ context に開くので、context から作る。
+		const context = await browser.newContext({ viewport: { width: 1920, height: 1080 } });
+		page = await context.newPage();
+		await page.goto('/login');
+		token = await fetchAuthToken(page.request);
+		await injectAuthToken(page, token);
+		headers = { ...CSRF_HEADERS, Authorization: `Bearer ${token}` };
+
+		connectionId = (await post<{ id: number }>('/api/plc-connections', connectionBody(true))).id;
+		groupId = (
+			await post<{ id: number }>('/api/collection-groups', {
+				name: GROUP,
+				plcConnectionId: connectionId,
+				periodMs: 1000,
+				enabled: true
+			})
+		).id;
+		for (const [name, address] of [
+			[TAG_A, '40001'],
+			[TAG_B, '40002']
+		]) {
+			tagIds.push((await post<{ id: number }>('/api/tags', tagBody(name, address, true))).id);
+		}
+		const connections = (await (
+			await page.request.get('/api/plc-connections', { headers })
+		).json()) as { id: number; name: string }[];
+		calcGroupId = (
+			await post<{ id: number }>('/api/collection-groups', {
+				name: CALC_GROUP,
+				plcConnectionId: connections.find((c) => c.name === 'calc')!.id,
+				periodMs: 1000,
+				enabled: true
+			})
+		).id;
+		tagIds.push(
+			(
+				await post<{ id: number }>('/api/tags', {
+					name: TAG_CALC,
+					collectionGroupId: calcGroupId,
+					address: '',
+					dataType: 'f32',
+					decimals: 0,
+					enabled: true,
+					writable: false,
+					tagKind: 'computed',
+					expression: `${CONNECTION}.${GROUP}.${TAG_B} * 2`,
+					retain: false
+				})
+			).id
+		);
+		await startCollecting();
+	});
+
+	test.afterAll(async () => {
+		await page.request.post('/api/collection/stop', { headers });
+		await page.request.put('/api/ui-settings/hub.watch.v1', { headers, data: { value: '' } });
+		await page.request.put('/api/ui-settings/hub.dock.v2.tags', { headers, data: { value: '' } });
+		for (const id of [...tagIds].reverse())
+			await page.request.delete(`/api/tags/${id}`, { headers });
+		for (const id of [calcGroupId, groupId])
+			await page.request.delete(`/api/collection-groups/${id}`, { headers });
+		await page.request.delete(`/api/plc-connections/${connectionId}`, { headers });
+		await page.context().close();
+	});
+
+	test('1. 収集を止めると「停止中」になる（表・書き込み欄・見張り）', async () => {
+		await page.goto('/tags');
+		await page.getByPlaceholder('名前・アドレスで検索').fill(PREFIX);
+		for (const name of [TAG_A, TAG_B, TAG_CALC]) await expect(quality(name)).toHaveText('良好');
+		for (const name of [TAG_B, TAG_A]) {
+			await page.getByRole('gridcell', { name, exact: true }).click({ button: 'right' });
+			await page.getByRole('menuitem', { name: '見張りに足す' }).click();
+		}
+		await expect(watchQuality(page, TAG_A)).toHaveText('良好');
+		// 書き込み欄は、収集中に開いてから止める（止まった後に開くと現在値の欄が出ない）。
+		await page.getByRole('gridcell', { name: TAG_A, exact: true }).click();
+		await expect(page.getByTestId('tag-write-current')).toContainText('（良好）');
+
+		await page.request.post('/api/collection/stop', { headers });
+		await expect(quality(TAG_A)).toHaveText('停止中');
+		await expect(quality(TAG_A)).toHaveAttribute('title', '収集を停止しています');
+		await expect(quality(TAG_CALC)).toHaveText('停止中');
+		await expect(watchQuality(page, TAG_A)).toHaveText('停止中');
+		await expect(page.getByTestId('tag-write-current')).toHaveText('--（停止中）');
+		await shot('stopped');
+	});
+
+	test('2. 収集中に無効にしたタグは「無効」、参照する演算タグは「不良」のまま', async () => {
+		await startCollecting();
+		// 書き込み欄を閉じる（開いている間は、ほかの所の変更で一覧を読み直さない）。
+		await page.goto('/tags');
+		await page.getByPlaceholder('名前・アドレスで検索').fill(PREFIX);
+		await expect(quality(TAG_B)).toHaveText('良好');
+		await expect(quality(TAG_CALC)).toHaveText('良好');
+		const url = `/api/tags/${tagIds[1]}`;
+		const current = await getJson<{ revision: number }>(url);
+		const pendingId = await queue(url, {
+			...tagBody(TAG_B, '40002', false),
+			expectedRevision: current.revision
+		});
+		// 未適用の間、一覧の API は適用前の値のまま（先に「無効」と出さない）。
+		expect((await getJson<{ enabled: boolean }>(url)).enabled).toBe(true);
+		await apply(pendingId);
+
+		await expect(quality(TAG_B)).toHaveText('無効');
+		await expect(quality(TAG_B)).toHaveAttribute('title', 'タグが無効です');
+		await expect(quality(TAG_CALC)).toHaveText('不良');
+		await expect(quality(TAG_A)).toHaveText('良好');
+		await expect(watchQuality(page, TAG_B)).toHaveText('無効');
+		await shot('disabled-and-bad');
+	});
+
+	test('3. 接続を無効にすると「無効」。別の窓の見張りも同じ表示', async () => {
+		const url = `/api/plc-connections/${connectionId}`;
+		await apply(await queue(url, connectionBody(false)));
+		await expect(quality(TAG_A)).toHaveText('無効');
+		await expect(quality(TAG_A)).toHaveAttribute('title', '接続先が無効です');
+
+		// 別の窓（`banto-hub-tags-watch-popout.spec.ts` と同じく、開いた窓の役が切符に答える）。
+		await page.evaluate(
+			({ ticket, token }) => {
+				const channel = new BroadcastChannel('banto.auth.panel-session');
+				channel.onmessage = (event) => {
+					const m = event.data as Record<string, unknown> | null;
+					if (m?.type !== 'request' || m.ticket !== ticket) return;
+					channel.postMessage({ banto: 'panel-session', v: 1, type: 'session', ticket, token });
+				};
+			},
+			{ ticket: TICKET, token }
+		);
+		const panel = await page.context().newPage();
+		try {
+			await panel.goto(`/panel/watch#panel-session=${TICKET}`);
+			await expect(watchQuality(panel, TAG_A)).toHaveText('無効');
+			await expect(watchQuality(panel, TAG_A)).toHaveAttribute('title', '接続先が無効です');
+
+			// 接続を戻して収集を止めると、別の窓も状態を読んで「停止中」にする。
+			await apply(await queue(url, connectionBody(true)));
+			await expect(watchQuality(panel, TAG_A)).toHaveText('良好');
+			await page.request.post('/api/collection/stop', { headers });
+			await expect(watchQuality(panel, TAG_A)).toHaveText('停止中');
+		} finally {
+			await panel.close();
+		}
+	});
+});

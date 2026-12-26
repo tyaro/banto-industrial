@@ -11,6 +11,7 @@ import { tagIdValueKey } from '#lib/banto/monitorValues.js';
 import type { CellDisplayMode } from '#lib/banto/monitorStreamView.js';
 import { tagValueCell, tagValueTime } from '#lib/banto/tagValueCells.js';
 import { buildExternalName } from '#lib/banto/tagDeleteImpact.js';
+import type { TagStopReason } from '#lib/banto/tagStopReason.js';
 
 export interface WatchRowTag {
 	id: number;
@@ -30,6 +31,8 @@ export interface WatchRowInput<T extends WatchRowTag> {
 	values: ReadonlyMap<string, RowValue>;
 	mode: CellDisplayMode;
 	isFlashing: (key: string) => boolean;
+	/** わざと止めている理由（`createTagStopReasonResolver`）。 */
+	stopReasonOf: (tag: T) => TagStopReason | null;
 }
 
 export function buildWatchRowViews<T extends WatchRowTag>(input: WatchRowInput<T>): WatchRowView[] {
@@ -38,13 +41,14 @@ export function buildWatchRowViews<T extends WatchRowTag>(input: WatchRowInput<T
 		const t = input.tagById.get(id);
 		if (t === undefined) return { id, unverified: true };
 		const key = tagIdValueKey(t.id);
-		const cell = tagValueCell(input.values, key, t.unit, input.mode);
+		const cell = tagValueCell(input.values, key, t.unit, input.mode, input.stopReasonOf(t));
 		return {
 			id: t.id,
 			name: input.nameOf(t),
 			value: cell.value,
 			qualityClass: cell.qualityClass,
 			qualityLabel: cell.qualityLabel,
+			qualityTitle: cell.qualityTitle,
 			time: tagValueTime(input.values, key, input.mode),
 			flashing: input.isFlashing(key)
 		};

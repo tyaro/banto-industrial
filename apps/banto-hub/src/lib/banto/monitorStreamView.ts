@@ -27,6 +27,7 @@
  * を受けたら解く（拒否されたままの間は、接続し直しても `data` が来ないので解けない）。
  * 状態の行の「再接続」ボタン（`resumable`）で購読し直せる。
  */
+import type { TagStopReason } from './tagStopReason';
 import type { StreamCloseAction } from './streamClose';
 
 export type StreamHalt = Exclude<StreamCloseAction, { kind: 'reconnect' }>;
@@ -131,10 +132,12 @@ export interface MonitorCellRow {
 export interface MonitorCellDisplay {
 	/** 値の列に出す文字列。 */
 	value: string;
-	/** 色分けの区分（`good` / `bad` / `stale` / `unverified`）。 */
-	qualityClass: 'good' | 'bad' | 'stale' | 'unverified';
+	/** 色分けの区分（`good` / `bad` / `stale` / `unverified` / `inactive`）。 */
+	qualityClass: 'good' | 'bad' | 'stale' | 'unverified' | 'inactive';
 	/** 品質の列に出す文字列。 */
 	qualityLabel: string;
+	/** 品質のセルの `title`（説明があるときだけ）。 */
+	qualityTitle?: string;
 }
 
 const QUALITY_LABELS: Readonly<Record<string, string>> = {
@@ -151,6 +154,12 @@ export const UNVERIFIED_LABEL = '未確認';
 /** 「未確認」の説明（品質のセルの `title`）。 */
 export const UNVERIFIED_TITLE =
 	'未確認 = Hub の起動後に、まだ一度も実機から良好な品質の値を受けていない状態（収集開始後の不良とは別）';
+
+/** わざと止めている理由（{@link TagStopReason}）の品質の列の文字列。 */
+const STOP_REASON_LABELS: Readonly<Record<TagStopReason['kind'], string>> = {
+	disabled: '無効',
+	stopped: '停止中'
+};
 
 export function qualityLabel(q: string): string {
 	return Object.hasOwn(QUALITY_LABELS, q) ? QUALITY_LABELS[q] : q;
@@ -169,17 +178,36 @@ export function formatValue(row: MonitorCellRow): string {
 	return row.unit ? `${row.v} ${row.unit}` : String(row.v);
 }
 
-export function monitorCellDisplay(row: MonitorCellRow, mode: CellDisplayMode): MonitorCellDisplay {
+export function monitorCellDisplay(
+	row: MonitorCellRow,
+	mode: CellDisplayMode,
+	stopReason: TagStopReason | null = null
+): MonitorCellDisplay {
 	switch (mode) {
-		case 'live':
+		case 'live': {
+			const reason = row.q === 'bad' ? stopReason : null;
 			if (row.unverified && row.q !== 'good') {
-				return { value: '--', qualityClass: 'unverified', qualityLabel: UNVERIFIED_LABEL };
+				return {
+					value: '--',
+					qualityClass: 'unverified',
+					qualityLabel: UNVERIFIED_LABEL,
+					qualityTitle: reason ? `${UNVERIFIED_TITLE}。${reason.title}` : UNVERIFIED_TITLE
+				};
+			}
+			if (reason) {
+				return {
+					value: '--',
+					qualityClass: 'inactive',
+					qualityLabel: STOP_REASON_LABELS[reason.kind],
+					qualityTitle: reason.title
+				};
 			}
 			return {
 				value: formatValue(row),
 				qualityClass: qualityClass(row.q),
 				qualityLabel: qualityLabel(row.q)
 			};
+		}
 		case 'awaitingSnapshot':
 			return { value: '--', qualityClass: 'stale', qualityLabel: qualityLabel('stale') };
 		case 'halted':

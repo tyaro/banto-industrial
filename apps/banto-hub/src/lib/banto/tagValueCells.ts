@@ -12,6 +12,7 @@ import {
 	type CellDisplayMode,
 	type MonitorCellDisplay
 } from './monitorStreamView';
+import type { TagStopReason } from './tagStopReason';
 
 /** 値をまだ受けていないタグの既定（モニタの `toRow` と同じ: 値なし・陳腐化・時刻 0）。 */
 const NO_VALUE: RowValue = { v: null, q: 'stale', t: 0 };
@@ -21,10 +22,11 @@ export function tagValueCell(
 	values: ReadonlyMap<string, RowValue>,
 	externalName: string,
 	unit: string | null,
-	mode: CellDisplayMode
+	mode: CellDisplayMode,
+	stopReason: TagStopReason | null = null
 ): MonitorCellDisplay {
 	const entry = values.get(externalName) ?? NO_VALUE;
-	return monitorCellDisplay({ ...entry, unit }, mode);
+	return monitorCellDisplay({ ...entry, unit }, mode, stopReason);
 }
 
 /** 時刻の並べ替えに使う値（受信前・スナップショット待ちは 0。表示の `--` と同じ）。 */

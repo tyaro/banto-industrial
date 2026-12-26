@@ -82,7 +82,8 @@
 		tagValueTime,
 		tagValueTimeSortKey
 	} from '#lib/banto/tagValueCells.js';
-	import { UNVERIFIED_LABEL, UNVERIFIED_TITLE } from '#lib/banto/monitorStreamView.js';
+	import { createTagStopReasonResolver, liveConnectionIds } from '#lib/banto/tagStopReason.js';
+	import { runControl } from '#lib/banto/runControl.svelte.js';
 	import {
 		MISSING_TREE_TARGET_MESSAGE,
 		parseFocus,
@@ -3647,6 +3648,21 @@
 			watchStore.retryNow();
 		}
 	});
+	// #1199: 無効・収集停止の判定（表・書き込み欄・見張りで共有）。状態はヘッダーの運転バーが
+	// 周期で読んでいるものを使う。取得に失敗している間は使わない。
+	const runStatus = $derived(runControl.statusFailed ? null : runControl.status);
+	const collectionState = $derived(runStatus?.collection_state ?? null);
+	// 文字列にして、状態の周回（3 秒）のたびに全行の判定を作り直さないようにする。
+	const liveKey = $derived(liveConnectionIds(runStatus?.connections ?? []).join(','));
+	const stopReasonOf = $derived(
+		createTagStopReasonResolver({
+			connections,
+			groups,
+			collectionState,
+			liveConnectionIds: liveKey === '' ? [] : liveKey.split(',').map(Number)
+		})
+	);
+
 	// 行の組み立て（一覧を読む前は出さない・一覧に無い id は「確かめられない」の行・値は ID で引く）は
 	// `buildWatchRowViews`（別ウィンドウの `/panel/watch` と共有）。名前は一覧の名前（改名は読み直しで反映）。
 	const watchRows = $derived.by((): WatchRowView[] =>
@@ -3657,7 +3673,8 @@
 			nameOf: externalNameForTag,
 			values: watchStream.values,
 			mode: watchStream.mode,
-			isFlashing: (key) => watchStream.isFlashing(key)
+			isFlashing: (key) => watchStream.isFlashing(key),
+			stopReasonOf
 		})
 	);
 
@@ -6055,7 +6072,13 @@
 	 */
 	/** #1255: 1 行の値・品質の表示（タグモニタと同じ `monitorCellDisplay` を通す）。 */
 	function qualityCell(row: Tag) {
-		return tagValueCell(valueStream.values, externalNameForTag(row), row.unit, valueStream.mode);
+		return tagValueCell(
+			valueStream.values,
+			externalNameForTag(row),
+			row.unit,
+			valueStream.mode,
+			stopReasonOf(row)
+		);
 	}
 
 	function valueCellText(row: Tag): string {
@@ -7325,6 +7348,7 @@
 				current={{
 					value: writeCell.value,
 					quality: writeCell.qualityLabel,
+					qualityTitle: writeCell.qualityTitle,
 					time: tagValueTime(valueStream.values, externalNameForTag(selected), valueStream.mode)
 				}}
 				showHistoryLink={isAdmin(sessionStore.role)}
@@ -8553,7 +8577,7 @@
 	<span
 		class="value-cell quality-{cell.qualityClass}"
 		data-testid="tag-quality-cell"
-		title={cell.qualityLabel === UNVERIFIED_LABEL ? UNVERIFIED_TITLE : undefined}
+		title={cell.qualityTitle}
 	>
 		{cell.qualityLabel}
 	</span>
@@ -9574,7 +9598,8 @@
 		font-weight: 600;
 	}
 
-	.value-cell.quality-stale {
+	.value-cell.quality-stale,
+	.value-cell.quality-inactive {
 		color: var(--banto-text-muted);
 	}
 
