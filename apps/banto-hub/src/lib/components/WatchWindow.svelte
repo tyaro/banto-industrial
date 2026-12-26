@@ -184,6 +184,12 @@
 			configBehind = true;
 			void reloadRegistry();
 			watchStore.retryNow();
+		},
+		// #1199: 切れていた間の `config_changed` は届かないので、読み直すまで一覧を当てにしない。
+		// 購読し直しは、つながった直後のスナップショットがあるので要らない。
+		onReconnected: () => {
+			configBehind = true;
+			void reloadRegistry();
 		}
 	});
 	// 購読が止まっている間（見張りが空など）はソケットも閉じていて、その間の config_changed（タグの名前・単位の変更）

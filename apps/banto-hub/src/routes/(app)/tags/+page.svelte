@@ -3577,7 +3577,9 @@
 		treeFilter: () => treeFilter,
 		connections: () => connections,
 		groups: () => groups,
-		onConfigChanged: () => noteConfigChanged()
+		onConfigChanged: () => noteConfigChanged(),
+		// #1199: 切れていた間の知らせは届かないので、変わったものとして読み直す。
+		onReconnected: () => noteConfigChanged()
 	});
 
 	// --- #1254: 値を見張る窓（追加パネル `watch`） ---------------------------------
@@ -3656,7 +3658,9 @@
 			watchStream.resubscribe();
 			watchStore.retryNow();
 			noteConfigChanged();
-		}
+		},
+		// ツリーの購読と同時に戻っても、読み直しは debounce で 1 回になる。
+		onReconnected: () => noteConfigChanged()
 	});
 	// #1199: 無効・収集停止の判定（表・書き込み欄・見張りで共有）。状態はヘッダーの運転バーが
 	// 周期で読んでいるものを使う。取得に失敗している間は使わない。
@@ -7821,7 +7825,7 @@
 					</span>
 					{#if externalConfigChanged}
 						<span class="stream-status status-warning" data-testid="tag-config-changed">
-							<span class="stream-status-text">ほかの所で設定が変わりました</span>
+							<span class="stream-status-text">設定が変わった可能性があります</span>
 							<button
 								type="button"
 								class="tool-button"

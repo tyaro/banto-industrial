@@ -9,6 +9,7 @@
 import { describe, expect, it } from 'vitest';
 import {
 	cellDisplayMode,
+	createReconnectTracker,
 	initialStreamView,
 	monitorCellDisplay,
 	monitorColumnLabels,
@@ -310,5 +311,33 @@ describe('streamStatusLine（モニタの状態の行と同じ文言）', () => 
 			warning: true,
 			resumable: false
 		});
+	});
+});
+
+describe('createReconnectTracker', () => {
+	it('最初の接続（開く前の失敗の後も）は再接続ではない', () => {
+		const t = createReconnectTracker();
+		expect(t.status(false)).toBe(false);
+		expect(t.status(true)).toBe(false);
+	});
+
+	it('つながった後に切れて、またつながると 1 回だけ真', () => {
+		const t = createReconnectTracker();
+		t.status(true);
+		expect(t.status(false)).toBe(false);
+		expect(t.status(false)).toBe(false);
+		expect(t.status(true)).toBe(true);
+		expect(t.status(true)).toBe(false);
+	});
+
+	it('こちらから閉じた後の接続は数えない。切れたまま閉じた分は次の接続で数える', () => {
+		const t = createReconnectTracker();
+		t.status(true);
+		t.closed();
+		expect(t.status(false)).toBe(false);
+		expect(t.status(true)).toBe(false);
+		t.status(false);
+		t.closed();
+		expect(t.status(true)).toBe(true);
 	});
 });

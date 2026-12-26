@@ -6,7 +6,7 @@
  * 演算タグは参照先が無効になると収集中でも「不良」になるので、故障の側が「不良」のまま
  * であることもここで見る。表・書き込み欄・見張り（`/tags` と `/panel/watch`）が同じ表示。
  */
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Page, type WebSocketRoute } from '@playwright/test';
 import { CSRF_HEADERS, fetchAuthToken, injectAuthToken } from './banto-hub-auth';
 
 const RUN_ID = Date.now();
@@ -77,6 +77,92 @@ test.describe.serial('banto-hub 無効・停止中の品質の表示 (#1199)', (
 
 	async function startCollecting(): Promise<void> {
 		await post('/api/collection/start-all-simulation');
+	}
+
+	async function setTagEnabled(index: 0 | 1, enabled: boolean): Promise<void> {
+		const url = `/api/tags/${tagIds[index]}`;
+		const current = await getJson<{ revision: number; unit: string | null }>(url);
+		const [name, address] = index === 0 ? [TAG_A, '40001'] : [TAG_B, '40002'];
+		await apply(
+			await queue(url, {
+				...tagBody(name, address, enabled),
+				unit: current.unit,
+				expectedRevision: current.revision
+			})
+		);
+	}
+
+	/**
+	 * 値の WS を、切って戻せる形で実サーバーへ中継する。`badNames` に入れた名前のタグは
+	 * 通信異常（`bad`）にして渡す。`cut()` の後の再接続は `restore()` まで開かない。
+	 */
+	async function cuttableStream(target: Page) {
+		const badNames = new Set<string>();
+		const sockets: { client: WebSocketRoute; server: WebSocketRoute }[] = [];
+		let gate = Promise.resolve();
+		let openGate = () => {};
+		let waiting = 0;
+		await target.routeWebSocket(/\/api\/v1\/stream$/, async (client) => {
+			waiting += 1;
+			await gate;
+			waiting -= 1;
+			const server = client.connectToServer();
+			sockets.push({ client, server });
+			server.onMessage((message) => {
+				const frame = JSON.parse(String(message)) as {
+					op: string;
+					values?: { tag: string; q: string }[];
+				};
+				for (const value of frame.values ?? []) {
+					if ([...badNames].some((name) => value.tag.endsWith(`.${name}`))) value.q = 'bad';
+				}
+				client.send(JSON.stringify(frame));
+			});
+		});
+		return {
+			badNames,
+			connected: () => sockets.length,
+			waiting: () => waiting,
+			async cut() {
+				gate = new Promise<void>((resolve) => (openGate = resolve));
+				for (const { client, server } of sockets.splice(0)) {
+					await server.close();
+					await client.close();
+				}
+			},
+			restore: () => openGate()
+		};
+	}
+
+	/** この画面のタグ一覧の取得を、`release()` まで待たせる。 */
+	async function holdTagList(target: Page) {
+		let release = () => {};
+		const gate = new Promise<void>((resolve) => (release = resolve));
+		let requests = 0;
+		await target.route(
+			(url) => url.pathname === '/api/tags',
+			async (route) => {
+				requests += 1;
+				await gate;
+				await route.continue();
+			}
+		);
+		return { requests: () => requests, release: () => release() };
+	}
+
+	async function openWatchPanel(): Promise<Page> {
+		await page.evaluate(
+			({ ticket, token }) => {
+				const channel = new BroadcastChannel('banto.auth.panel-session');
+				channel.onmessage = (event) => {
+					const m = event.data as Record<string, unknown> | null;
+					if (m?.type !== 'request' || m.ticket !== ticket) return;
+					channel.postMessage({ banto: 'panel-session', v: 1, type: 'session', ticket, token });
+				};
+			},
+			{ ticket: TICKET, token }
+		);
+		return page.context().newPage();
 	}
 
 	async function shot(name: string): Promise<void> {
@@ -285,6 +371,75 @@ test.describe.serial('banto-hub 無効・停止中の品質の表示 (#1199)', (
 			await panel.unroute(isTagList);
 			await expect(watchQuality(panel, TAG_B)).toHaveText('無効', { timeout: 15_000 });
 			await expect(panel.getByTestId('watch-window-registry-stale')).toBeHidden();
+		} finally {
+			await panel.close();
+		}
+	});
+
+	test('6. WS が切れている間の変更は、再接続して一覧を読み直すまで「無効」と出さない', async () => {
+		await startCollecting();
+		const tab = await page.context().newPage();
+		try {
+			await tab.goto('/login');
+			await injectAuthToken(tab, token);
+			const stream = await cuttableStream(tab);
+			await tab.goto('/tags');
+			await tab.getByPlaceholder('名前・アドレスで検索').fill(PREFIX);
+			const cell = (name: string) =>
+				tab
+					.getByRole('row')
+					.filter({ has: tab.getByRole('gridcell', { name, exact: true }) })
+					.getByTestId('tag-quality-cell');
+			await expect(cell(TAG_B)).toHaveText('無効');
+			await expect(watchQuality(tab, TAG_B)).toHaveText('無効');
+			// 表と見張りの 2 本。
+			await expect.poll(stream.connected).toBe(2);
+
+			await stream.cut();
+			await setTagEnabled(1, true);
+			await setTagEnabled(0, false);
+			stream.badNames.add(TAG_B);
+			const list = await holdTagList(tab);
+			await expect.poll(stream.waiting).toBe(2);
+			stream.restore();
+
+			await expect.poll(list.requests).toBe(1);
+			await expect(cell(TAG_B)).toHaveText('不良');
+			await expect(watchQuality(tab, TAG_B)).toHaveText('不良');
+
+			list.release();
+			await expect(cell(TAG_A)).toHaveText('無効');
+			await expect(cell(TAG_B)).toHaveText('不良');
+			await expect(watchQuality(tab, TAG_A)).toHaveText('無効');
+			// 2 本が戻っても、読み直しは 1 回。
+			expect(list.requests()).toBe(1);
+		} finally {
+			await tab.close();
+		}
+	});
+
+	test('7. 別の窓も、WS の再接続で一覧を読み直すまで「無効」と出さない', async () => {
+		const panel = await openWatchPanel();
+		try {
+			const stream = await cuttableStream(panel);
+			await panel.goto(`/panel/watch#panel-session=${TICKET}`);
+			await expect(watchQuality(panel, TAG_A)).toHaveText('無効');
+			await expect(watchQuality(panel, TAG_B)).toHaveText('良好');
+
+			await stream.cut();
+			await setTagEnabled(0, true);
+			await setTagEnabled(1, false);
+			stream.badNames.add(TAG_A);
+			const list = await holdTagList(panel);
+			await expect.poll(stream.waiting).toBe(1);
+			stream.restore();
+
+			await expect.poll(list.requests).toBeGreaterThan(0);
+			await expect(watchQuality(panel, TAG_A)).toHaveText('不良');
+
+			list.release();
+			await expect(watchQuality(panel, TAG_B)).toHaveText('無効');
+			await expect(watchQuality(panel, TAG_A)).toHaveText('不良');
 		} finally {
 			await panel.close();
 		}

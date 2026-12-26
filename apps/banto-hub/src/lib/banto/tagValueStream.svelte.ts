@@ -34,6 +34,7 @@ import type { MonitorTreeFilter } from './monitorFilter';
 import { keyValuesById, replaceOrMergeTagValues, type RowValue } from './monitorValues';
 import {
 	cellDisplayMode,
+	createReconnectTracker,
 	initialStreamView,
 	monitorColumnLabels,
 	streamStatusLine,
@@ -71,6 +72,13 @@ export interface TagValueStreamSources {
 	 * 一覧を読み直すかは呼び出し側が決める（編集の途中を巻き込まないため）。
 	 */
 	onConfigChanged?: () => void;
+	/**
+	 * 一度つながった購読が切れた後、またつながった（#1199）。切れている間の
+	 * `config_changed` は届かないので、一覧が古いかもしれない。次のスナップショットより
+	 * 前に呼ぶ。こちらから閉じていた間（`enabled` が false）の分は呼ばないので、
+	 * 呼び出し側が自分で補う。
+	 */
+	onReconnected?: () => void;
 }
 
 export interface TagValueStream {
@@ -131,6 +139,9 @@ export function createTagValueStream(sources: TagValueStreamSources): TagValueSt
 	let resubscribeSocket: (() => void) | null = null;
 	let resumeSocket: (() => void) | null = null;
 
+	// effect の作り直し（`enabled` の切替）をまたいで覚える。
+	const reconnect = createReconnectTracker();
+
 	/** 読み書きする effect が自分を起こし続けないよう、`view` を依存に加えない。 */
 	function dispatch(event: StreamViewEvent): void {
 		untrack(() => {
@@ -174,6 +185,8 @@ export function createTagValueStream(sources: TagValueStreamSources): TagValueSt
 				},
 				onStatusChange: (connected, closeCode) => {
 					if (!alive) return;
+					// 表示の状態を進める（＝値を受け始める）前に知らせる。
+					if (reconnect.status(connected)) sources.onReconnected?.();
 					dispatch(connected ? { type: 'connected' } : { type: 'disconnected', code: closeCode });
 				},
 				probeSession: probeSessionAfterReconnectFailures,
@@ -200,6 +213,7 @@ export function createTagValueStream(sources: TagValueStreamSources): TagValueSt
 		resumeSocket = resume;
 		return () => {
 			alive = false;
+			reconnect.closed();
 			resubscribeSocket = null;
 			resumeSocket = null;
 			disconnect();

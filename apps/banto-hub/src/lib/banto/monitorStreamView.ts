@@ -112,6 +112,34 @@ export function streamViewReducer(state: StreamViewState, event: StreamViewEvent
 	}
 }
 
+/**
+ * 一度つながった購読が切れて、またつながったかの判定（#1199）。切れている間の
+ * `config_changed` は届かないので、呼び出し側が一覧を読み直すために使う。最初の接続
+ * （開く前の失敗の後も含む）と、こちらから閉じた後の接続（`closed()`）は数えない。
+ * 切れたままこちらから閉じた場合は、次の接続で数える。
+ */
+export function createReconnectTracker(): {
+	/** 接続の状態の知らせ。切れた後の再接続なら `true`。 */
+	status: (connected: boolean) => boolean;
+	/** こちらから閉じた。 */
+	closed: () => void;
+} {
+	let open = false;
+	let lost = false;
+	return {
+		status(connected) {
+			const reconnected = connected && lost;
+			if (connected) lost = false;
+			else if (open) lost = true;
+			open = connected;
+			return reconnected;
+		},
+		closed() {
+			open = false;
+		}
+	};
+}
+
 export type CellDisplayMode = 'live' | 'awaitingSnapshot' | 'halted';
 
 export function cellDisplayMode(state: StreamViewState): CellDisplayMode {
