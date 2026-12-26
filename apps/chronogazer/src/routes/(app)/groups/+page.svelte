@@ -47,7 +47,7 @@
 	 * - viewer は閲覧のみ（一覧と各グループの中身は見えるが、入力欄は無効で、
 	 *   右ペインは開かない）。
 	 */
-	import { onDestroy, onMount, untrack } from 'svelte';
+	import { tick, onDestroy, onMount, untrack } from 'svelte';
 	import { page } from '$app/state';
 	import { beforeNavigate, goto, type BeforeNavigate } from '$app/navigation';
 	import { isSamePath, UnsavedChangesNotice } from '@banto/forms';
@@ -730,7 +730,11 @@
 	function openRightDrawerIfNarrow(): void {
 		if (layoutNarrow) {
 			listOpen = false;
-			rightDrawerOpen = true;
+			// #1199: 右の枠が描かれた後で開く（同じ更新で開くと、`ThreePaneLayout` が
+			// まだ無い枠へフォーカスを移そうとして `<body>` に落ちる）。
+			void tick().then(() => {
+				if (penPaneOpen) rightDrawerOpen = true;
+			});
 		}
 	}
 
@@ -1323,8 +1327,10 @@
 															aria-hidden="true"
 														></span>
 														<span class="pen-number">ペン {index + 1}</span>
+														{@const penName =
+															pen.tagId === null ? 'タグ未選択' : tagLabel(pen.tagId)}
 														<span class="pen-tag">
-															{pen.tagId === null ? 'タグ未選択' : tagLabel(pen.tagId)}
+															<span class="pen-name" title={penName}>{penName}</span>
 															{#if penApplyStates[index]?.label}
 																<span
 																	class="apply-badge"
@@ -1348,16 +1354,17 @@
 																<span class="pen-quality">{cell.quality}</span>
 															{/if}
 														</span>
+														{@const thresholdsLabel = `しきい値: ${penThresholdText(
+															pen.tagId,
+															pen.tagId !== null && tagsById.has(pen.tagId),
+															thresholdsByTag,
+															thresholdsError !== null
+														)}`}
 														<span
 															class="thresholds"
-															title="しきい値は「記録」ページの「しきい値（記録計の設定）」で変更します"
+															title={`${thresholdsLabel}（「記録」ページの「しきい値（記録計の設定）」で変更します）`}
 														>
-															しきい値: {penThresholdText(
-																pen.tagId,
-																pen.tagId !== null && tagsById.has(pen.tagId),
-																thresholdsByTag,
-																thresholdsError !== null
-															)}
+															{thresholdsLabel}
 														</span>
 													{/snippet}
 													<li class="pen" class:selected={penPaneOpen && selectedPen === index}>
@@ -1530,6 +1537,14 @@
 		border: 1px solid var(--banto-border);
 		border-radius: calc(var(--banto-radius) * 2);
 		overflow: hidden;
+	}
+
+	/*
+	 * #1199: 狭幅のドロワーでは、枠の ×（隠すだけ）とページの × が縦に 2 つ並ぶ。
+	 * ページの × を残す（広い画面と同じくペンの選択も解く。入力は下書きにあるので失われない）。隠すだけの操作は Esc と幕。
+	 */
+	.groups-frame :global(.three-pane__side--right .three-pane__close) {
+		display: none;
 	}
 
 	.list-pane {
@@ -1807,12 +1822,15 @@
 		min-width: 0;
 		display: flex;
 		align-items: center;
-		gap: 0.75rem;
+		/* #1199: 狭いときは名前を縮めず、値・しきい値を次の行へ折り返す。 */
+		flex-wrap: wrap;
+		gap: 0.25rem 0.75rem;
+		height: auto;
+		min-height: var(--banto-control-height);
 		text-align: left;
 	}
 
 	.pen-open.static {
-		height: var(--banto-control-height);
 		box-sizing: border-box;
 		padding: 0 0.75rem;
 		border: 1px solid var(--banto-border);
@@ -1837,8 +1855,16 @@
 	}
 
 	.pen-tag {
-		flex: 1;
+		flex: 1 1 10em;
 		min-width: 0;
+		display: flex;
+		flex-wrap: wrap;
+		align-items: baseline;
+		column-gap: 0.4em;
+	}
+
+	.pen-name {
+		max-width: 100%;
 		overflow: hidden;
 		text-overflow: ellipsis;
 		white-space: nowrap;
@@ -1896,7 +1922,10 @@
 	.thresholds {
 		font-size: 0.8rem;
 		color: var(--banto-text-muted);
-		flex: none;
+		min-width: 0;
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
 	}
 
 	.pen-actions {

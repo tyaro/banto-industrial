@@ -65,7 +65,7 @@
 	 * 1 か所で親から辿れるようにするため（接続が外れると配下のグループ・タグも
 	 * 外れ、その理由は親の名前を指す）。
 	 */
-	import { untrack } from 'svelte';
+	import { tick, untrack } from 'svelte';
 	import { page } from '$app/state';
 	import { afterNavigate, beforeNavigate, goto, type BeforeNavigate } from '$app/navigation';
 	import { BantoGrid, type GridColumn } from '@banto/grid-svelte';
@@ -1019,9 +1019,13 @@
 		if (rightPane === 'tag' && selectedTag?.id === tag.id) {
 			// 同じ行: 版が同じなら何もしない。違えば（版の衝突の後に一覧を読み直した）
 			// 選び直しとして最新の版で作り直す。
-			if (!shouldReselectTag(selectedTag, tag, thresholdsConflict)) return;
+			if (!shouldReselectTag(selectedTag, tag, thresholdsConflict)) {
+				// #1199: 狭幅で Esc・幕で隠したドロワーは、入力を保ったまま開き直す。
+				showRightDrawer();
+				return;
+			}
 		}
-		if (!confirmDiscardRightPane()) return;
+		if (!confirmDiscardOrShow()) return;
 		selectedTag = tag;
 		openRightPane('tag');
 		editTagStore = createFormStore(tagSchema(TAG_EDIT), tagFormValues(TAG_EDIT, tag));
@@ -1413,10 +1417,29 @@
 
 	function openRightPane(kind: RightPaneKind): void {
 		rightPane = kind;
-		if (layoutNarrow) {
-			treeOpen = false;
-			rightDrawerOpen = true;
-		}
+		showRightDrawer();
+	}
+
+	/**
+	 * #1199: 狭幅なら右のドロワーを出す。開くのは右の枠が描かれた後（`tick`）。同じ更新で
+	 * 開くと `ThreePaneLayout` がまだ無い枠へフォーカスを移そうとして `<body>` に落ちる。
+	 */
+	function showRightDrawer(): void {
+		if (!layoutNarrow) return;
+		treeOpen = false;
+		void tick().then(() => {
+			if (rightPane !== null) rightDrawerOpen = true;
+		});
+	}
+
+	/**
+	 * 行・「追加」ボタンで右ペインの中身を差し替える前の確認。キャンセルされたら、
+	 * 隠れているドロワーを出して未保存の入力に戻れるようにする（#1199）。
+	 */
+	function confirmDiscardOrShow(): boolean {
+		if (confirmDiscardRightPane()) return true;
+		showRightDrawer();
+		return false;
 	}
 
 	function closeRightPane(): void {
@@ -1439,8 +1462,9 @@
 
 	/** 「接続先を追加」。 */
 	function openCreateConnection(): void {
-		if (!canWrite || rightPane === 'createConnection') return;
-		if (!confirmDiscardRightPane()) return;
+		if (!canWrite) return;
+		if (rightPane === 'createConnection') return showRightDrawer();
+		if (!confirmDiscardOrShow()) return;
 		closeRightPane();
 		createConnectionStore = createFormStore(connectionSchema(PLC_CREATE));
 		createDriverState = defaultDriverState([]);
@@ -1461,8 +1485,9 @@
 
 	/** 「収集グループを追加」。接続は選択中の接続先（グループの接続先）を初期値にする。 */
 	function openCreateGroup(): void {
-		if (!canWrite || rightPane === 'createGroup') return;
-		if (!confirmDiscardRightPane()) return;
+		if (!canWrite) return;
+		if (rightPane === 'createGroup') return showRightDrawer();
+		if (!confirmDiscardOrShow()) return;
 		closeRightPane();
 		const connectionId = targetConnectionId;
 		createGroupStore = createFormStore(
@@ -1482,8 +1507,9 @@
 	/** 「記録項目を追加」。収集グループは選択中のグループを初期値にする。 */
 	function openCreateTag(): void {
 		const group = registrationGroup;
-		if (!canWrite || group === null || rightPane === 'createTag') return;
-		if (!confirmDiscardRightPane()) return;
+		if (!canWrite || group === null) return;
+		if (rightPane === 'createTag') return showRightDrawer();
+		if (!confirmDiscardOrShow()) return;
 		closeRightPane();
 		createTagStore = createFormStore(tagSchema(TAG_CREATE), {
 			[`${TAG_CREATE}CollectionGroupId`]: group.id
@@ -2397,6 +2423,14 @@
 		overflow: hidden;
 	}
 
+	/*
+	 * #1199: 狭幅のドロワーでは、枠の ×（隠すだけ）とページの × が縦に 2 つ並ぶ。
+	 * ページの × を残す（未保存の確認を通して閉じる）。隠すだけの操作は Esc と幕で、入力は残る。
+	 */
+	.records-frame :global(.three-pane__side--right .three-pane__close) {
+		display: none;
+	}
+
 	.tree-pane {
 		display: flex;
 		flex-direction: column;
@@ -2619,6 +2653,8 @@
 	}
 
 	.grid-wrap {
+		/* #1199: 格子の見出し行などの z-index を閉じ込め、狭幅のドロワーの上に出さない。 */
+		isolation: isolate;
 		flex: 1;
 		min-height: 200px;
 	}
