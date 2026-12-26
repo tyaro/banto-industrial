@@ -714,6 +714,13 @@
 	 * 成功時にのみ `null` に戻す。
 	 */
 	let loadError = $state<string | null>(null);
+	/**
+	 * #1199: ほかの所の設定変更の知らせ（`config_changed`）の後、読み直しがまだ成功して
+	 * いない間 true（保留・読み直し中・失敗）。その間は一覧の「無効」を当てにしない。
+	 * 通し番号は `reload()` を呼ぶ `$effect` の依存にしないよう、状態にしない。
+	 */
+	let configBehind = $state(false);
+	let configNoticeSeq = 0;
 
 	/**
 	 * T18-3e（docs/hub/banto-hub-t18-design.md「T18-3e BantoGrid セル編集/TSV貼付
@@ -825,6 +832,7 @@
 	 */
 	async function reload(opts: { skipApplyIf?: () => boolean } = {}): Promise<boolean> {
 		loading = true;
+		const seenNotice = configNoticeSeq;
 		try {
 			const [nextGroups, nextConnections, nextTags] = await Promise.all([
 				listCollectionGroups(),
@@ -837,6 +845,7 @@
 			tags = nextTags;
 			registryLoaded = true;
 			loadError = null;
+			configBehind = seenNotice !== configNoticeSeq;
 			// T18-3b: 再取得で消えた（削除された等の）タグの選択を掃除する -
 			// 存在しない id を選択集合に残すと、一括操作の対象件数表示や
 			// summarizeBulkChange の計算が古い/存在しない行を含んでしまう。
@@ -3568,7 +3577,7 @@
 		treeFilter: () => treeFilter,
 		connections: () => connections,
 		groups: () => groups,
-		onConfigChanged: () => scheduleConfigChangedReload()
+		onConfigChanged: () => noteConfigChanged()
 	});
 
 	// --- #1254: 値を見張る窓（追加パネル `watch`） ---------------------------------
@@ -3646,6 +3655,7 @@
 		onConfigChanged: () => {
 			watchStream.resubscribe();
 			watchStore.retryNow();
+			noteConfigChanged();
 		}
 	});
 	// #1199: 無効・収集停止の判定（表・書き込み欄・見張りで共有）。状態はヘッダーの運転バーが
@@ -3653,13 +3663,19 @@
 	const runStatus = $derived(runControl.statusFailed ? null : runControl.status);
 	const collectionState = $derived(runStatus?.collection_state ?? null);
 	// 文字列にして、状態の周回（3 秒）のたびに全行の判定を作り直さないようにする。
-	const liveKey = $derived(liveConnectionIds(runStatus?.connections ?? []).join(','));
+	// `null` は状態が不明で、空文字（読んでいる接続が無い）と区別する。
+	const liveKey = $derived(
+		runStatus === null ? null : liveConnectionIds(runStatus.connections).join(',')
+	);
+	const registryFresh = $derived(!configBehind && loadError === null);
 	const stopReasonOf = $derived(
 		createTagStopReasonResolver({
 			connections,
 			groups,
 			collectionState,
-			liveConnectionIds: liveKey === '' ? [] : liveKey.split(',').map(Number)
+			liveConnectionIds:
+				liveKey === null ? null : liveKey === '' ? [] : liveKey.split(',').map(Number),
+			registryFresh
 		})
 	);
 
@@ -3807,6 +3823,12 @@
 		});
 		if (applied) externalConfigChanged = false;
 		else if (skipped) externalConfigChanged = true;
+	}
+
+	function noteConfigChanged(): void {
+		configNoticeSeq += 1;
+		configBehind = true;
+		scheduleConfigChangedReload();
 	}
 
 	function scheduleConfigChangedReload(): void {

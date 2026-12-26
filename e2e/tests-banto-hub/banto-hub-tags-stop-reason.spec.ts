@@ -229,4 +229,64 @@ test.describe.serial('banto-hub 無効・停止中の品質の表示 (#1199)', (
 			await panel.close();
 		}
 	});
+
+	/** TAG_A の単位だけを変えて `config_changed` を起こす（無効の設定は変えない）。 */
+	async function changeUnit(unit: string): Promise<void> {
+		const url = `/api/tags/${tagIds[0]}`;
+		const current = await getJson<{ revision: number }>(url);
+		await apply(
+			await queue(url, {
+				...tagBody(TAG_A, '40001', true),
+				unit,
+				expectedRevision: current.revision
+			})
+		);
+	}
+
+	test('4. 編集中で一覧の読み直しを保留している間は「無効」と出さない', async () => {
+		await startCollecting();
+		await page.goto('/tags');
+		await page.getByPlaceholder('名前・アドレスで検索').fill(PREFIX);
+		await expect(quality(TAG_B)).toHaveText('無効');
+
+		await page.getByRole('gridcell', { name: TAG_A, exact: true }).click();
+		await page.getByTestId('tag-write-input').fill('12');
+		await changeUnit('mm');
+		await expect(page.getByTestId('tag-config-changed')).toBeVisible();
+		await expect(quality(TAG_B)).toHaveText('不良');
+
+		await page.getByTestId('tag-config-changed-reload').click();
+		await expect(quality(TAG_B)).toHaveText('無効');
+	});
+
+	test('5. 別の窓で一覧の読み直しに失敗している間は「無効」と出さず、戻れば出る', async () => {
+		await page.evaluate(
+			({ ticket, token }) => {
+				const channel = new BroadcastChannel('banto.auth.panel-session');
+				channel.onmessage = (event) => {
+					const m = event.data as Record<string, unknown> | null;
+					if (m?.type !== 'request' || m.ticket !== ticket) return;
+					channel.postMessage({ banto: 'panel-session', v: 1, type: 'session', ticket, token });
+				};
+			},
+			{ ticket: TICKET, token }
+		);
+		const panel = await page.context().newPage();
+		try {
+			await panel.goto(`/panel/watch#panel-session=${TICKET}`);
+			await expect(watchQuality(panel, TAG_B)).toHaveText('無効');
+
+			const isTagList = (url: URL) => url.pathname === '/api/tags';
+			await panel.route(isTagList, (route) => route.abort());
+			await changeUnit('cm');
+			await expect(watchQuality(panel, TAG_B)).toHaveText('不良');
+			await expect(panel.getByTestId('watch-window-registry-stale')).toBeVisible();
+
+			await panel.unroute(isTagList);
+			await expect(watchQuality(panel, TAG_B)).toHaveText('無効', { timeout: 15_000 });
+			await expect(panel.getByTestId('watch-window-registry-stale')).toBeHidden();
+		} finally {
+			await panel.close();
+		}
+	});
 });
