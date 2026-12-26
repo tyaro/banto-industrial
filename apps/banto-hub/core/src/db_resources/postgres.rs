@@ -164,7 +164,7 @@ impl Slots {
     }
 }
 
-async fn options_for(
+pub(crate) async fn options_for(
     connections: &banto_tags::PlcConnectionService,
     definition: &Definition,
     application: &str,
@@ -215,6 +215,9 @@ async fn options_for(
             ("default_transaction_read_only", "on"),
             ("statement_timeout", "3000ms"),
             ("lock_timeout", "500ms"),
+            // 無通信で後始末が届かないと、接続を捨てても PG 側に取引とロックが残る。登録の後始末の
+            // 上限は受付から約 8.8 秒なので通常の処理は途中で切られない。取り消すのは未確定の取引だけ。
+            ("idle_in_transaction_session_timeout", "10000ms"),
             ("search_path", "pg_catalog"),
         ]))
 }
