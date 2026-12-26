@@ -27,6 +27,10 @@
  *    広げると、ログは帯で、配置を書かない（サーバー・localStorage とも）。狭い幅の「既定に戻す」
  *    は、広い幅へ戻る前に帯の配置を保存する。
  *
+ * 15. #1199: 低い画面（1093×614 と、800×600 の 150% = 533×400）で収集グループを選んでも、
+ * ホイールで中央を送るとタグの行が画面に入り押せる（複数選択でも同じ）。1920×1080 では中央は
+ * スクロールしない。
+ *
  * どのテストも既定の配置で終える（後の spec に残さない）。ファイル名は
  * `banto-hub-smoke.spec.ts` より辞書順で後（`banto-hub-auth.ts` の注記）。前提データは REST で
  * 作り、名前は実行ごとに一意にする（§3 の `describe.serial` の注意）。
@@ -46,6 +50,9 @@ const WIDE = { width: 1280, height: 720 };
 const NARROW = { width: 880, height: 800 };
 /** #1159: 1366×768 を 125% で表示したときの CSS の大きさ。 */
 const SCALED_125 = { width: 1093, height: 614 };
+
+/** #1199: 800×600 を 150% で表示したときの CSS の大きさ。 */
+const SCALED_150_SMALL = { width: 533, height: 400 };
 
 /** 高い画面（ログを下に開いて始める）。 */
 const TALL = { width: 1920, height: 1080 };
@@ -676,6 +683,63 @@ test.describe.serial('banto-hub タグ登録のドックの枠 (#1253)', () => {
 					if (key.startsWith(prefix)) localStorage.removeItem(key);
 				}
 			}, target.localPrefix);
+		}
+	});
+
+	test('15. 低い画面で収集グループを選んでもタグの行に届き、高い画面では中央がスクロールしない（#1199）', async () => {
+		const listPane = () => page.locator('.list-pane');
+		const firstRow = () => page.getByRole('gridcell', { name: TAG_NAME, exact: true });
+		const overflow = () => listPane().evaluate((el) => el.scrollHeight - el.clientHeight);
+
+		/** 低い画面でグループを選ぶ。狭い幅ではツリーは帯から引き出して、選んだら閉じる。 */
+		async function selectGroup(): Promise<void> {
+			const bandTab = page.locator('button[data-dock-band-tab="left"]');
+			const banded = await bandTab.isVisible();
+			if (banded) await bandTab.click();
+			await groupNodeByName(page, GROUP_NAME).click();
+			if (banded) await page.keyboard.press('Escape');
+			await expect(page.getByTestId('tag-registration-target')).toBeAttached();
+		}
+
+		/** 利用者と同じく、一覧の上端（ツールバー）でホイールを回して下へ送る。 */
+		async function wheelDown(): Promise<void> {
+			const box = await listPane().boundingBox();
+			expect(box).not.toBeNull();
+			await page.mouse.move(box!.x + box!.width / 2, box!.y + 8);
+			await page.mouse.wheel(0, 2000);
+		}
+
+		try {
+			for (const size of [SCALED_125, SCALED_150_SMALL]) {
+				await page.setViewportSize(size);
+				await openTags();
+				await selectGroup();
+				await wheelDown();
+				await expect(firstRow()).toBeInViewport({ ratio: 0.9 });
+				// 押せる（編集が開く）。
+				await firstRow().click();
+				const editor = size === SCALED_125 ? editPane() : editDrawer();
+				await expect(editor).toBeVisible();
+				await editor.getByRole('button', { name: '閉じる' }).click();
+				await expect(editor).toHaveCount(0);
+
+				// 複数選択（ボタンと帯が増える）でも行に届く。
+				await page.getByTestId('tag-selection-mode-toggle').click();
+				await wheelDown();
+				await expect(firstRow()).toBeInViewport({ ratio: 0.9 });
+				await firstRow().click();
+				await expect(page.getByTestId('tag-bulk-bar')).toBeAttached();
+				await wheelDown();
+				await expect(firstRow()).toBeInViewport({ ratio: 0.9 });
+			}
+
+			await page.setViewportSize(TALL);
+			await openTags();
+			await selectGroup();
+			await expect(firstRow()).toBeInViewport();
+			expect(await overflow()).toBeLessThanOrEqual(0);
+		} finally {
+			await page.setViewportSize(WIDE);
 		}
 	});
 });

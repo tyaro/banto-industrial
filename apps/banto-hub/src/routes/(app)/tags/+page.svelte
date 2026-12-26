@@ -9632,12 +9632,18 @@
 		padding-block-start: 0;
 	}
 
+	/*
+	 * #1199: 低い画面ではツールバーの折り返しで一覧の高さが無くなるので、一覧には最小の高さ
+	 * （`.grid-wrap`）を持たせ、入りきらないときはこのペインが縦にスクロールする。
+	 * 高さが足りるときはスクロールしない。
+	 */
 	.list-pane {
 		display: flex;
 		flex-direction: column;
 		flex: 1;
 		min-height: 0;
 		gap: 0.6rem;
+		overflow: auto;
 	}
 
 	.settings-pane {
@@ -9869,9 +9875,19 @@
 		flex-wrap: wrap;
 	}
 
+	/*
+	 * #1199: 一覧の最小の高さ = 列の見出し + 4 行。ペインがそれより低いときはペインの高さに
+	 * 留める（見出しと行が同時に見え、キーボードで行を移っても表示の外へ出ない）。
+	 * 横のスクロールバーの分は足さない: 1024×768 は今の高さで 4 行が見えていて、足すと
+	 * ペインに縦のスクロールバーが出て幅が減り、ツールバーがもう 1 段折り返して行が減る。
+	 * `overflow: hidden`: グリッドは高さ 100% の下に読み上げ用の 1px の要素（絶対配置）を置くので、
+	 * 切らないと上の `.list-pane` に 1px のスクロールバーが出る。列のメニューなどはグリッドの
+	 * スクロール領域の中なので、ここで切っても変わらない。
+	 */
 	.grid-wrap {
 		flex: 1;
-		min-height: 0;
+		overflow: hidden;
+		min-height: min(calc(var(--banto-grid-header-height) + 4 * var(--banto-grid-row-height)), 100%);
 	}
 
 	.drawer-section {
