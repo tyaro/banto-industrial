@@ -94,9 +94,15 @@ const SUBCOMMAND_R_SERIES: u16 = 0x0002;
 /// command it does not implement.
 const END_CODE_WRONG_COMMAND: u16 = 0xC059;
 
-/// End code for a random read / write of no points or too many (the MELSEC family
-/// answers one of 0xC051-0xC054 for a point count out of range).
+/// End code for a word-unit random read / write of no points or too many. The manual
+/// (SH-081257ENG 3.5) gives C054 for an out-of-range word count. Returning it for 0
+/// points is an assumption, not checked on a real PLC.
 const END_CODE_POINT_COUNT: u16 = 0xC054;
+
+/// End code for a bit-unit random write of no points or too many. The manual gives
+/// C053 for an out-of-range bit count. Returning it for 0 points is an assumption,
+/// not checked on a real PLC.
+const END_CODE_BIT_POINT_COUNT: u16 = 0xC053;
 
 #[derive(Debug, Default)]
 struct State {
@@ -804,7 +810,11 @@ fn random_write(state: &mut State, command: &[u8]) -> Result<(), u16> {
         return Err(END_CODE_WRONG_COMMAND);
     }
     if !in_range {
-        return Err(END_CODE_POINT_COUNT);
+        return Err(if subcommand & SUBCOMMAND_BIT_ACCESS != 0 {
+            END_CODE_BIT_POINT_COUNT
+        } else {
+            END_CODE_POINT_COUNT
+        });
     }
     if let Some(&code) = points
         .iter()
@@ -1238,10 +1248,8 @@ mod write_tests {
                     END_CODE_POINT_COUNT,
                 ),
                 (bits(r_series, &vec![(9, true); max_bits]), 0),
-                (
-                    bits(r_series, &vec![(9, true); max_bits + 1]),
-                    END_CODE_POINT_COUNT,
-                ),
+                (bits(r_series, &vec![(9, true); max_bits + 1]), 0xC053),
+                (bits(r_series, &[]), 0xC053),
                 (
                     command[..command.len() - 1].to_vec(),
                     END_CODE_WRONG_COMMAND,
