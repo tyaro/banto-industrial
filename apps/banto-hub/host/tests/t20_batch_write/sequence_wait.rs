@@ -11,7 +11,11 @@
 //!
 //! 表の「間隔」は中継に読取りが届く間隔。`間隔max`・`max_late`・`over`・`skipped`(後の
 //! 2 つは区間内の増分)は「基準 / 順番書き中」の順で、順番書き中は 1 回目の直前から最後の
-//! 回の 2.2 秒後まで(回の間の待ちも含む)。
+//! 回の 2.2 秒後まで(回の間の待ちも含む)。区間内に観測が無い値は `-`。
+//!
+//! 各回の占有の後、次の回の占有が始まるまで(最後の回は記録の終わりまで)に両グループの
+//! 読取りが届くことを断言する。回の間は固定の間隔の後、その読取りが出るまで上限 5 秒待つ。
+//! 1 回のフレーム数は書き方ごとの期待値を断言する。
 //!
 //! 「書込み中」は、順番書き 1 回の占有(最初のフレームの受信から最後の応答の返却まで)に
 //! 重なる読取りの間隔の、回ごとの最大を取り、その中央値と最大を出す。1000 ms のグループは
@@ -107,6 +111,15 @@ impl Scheme {
         }
     }
 
+    /// 順番書き 1 回が PLC へ送るフレーム数。
+    fn frames(self) -> usize {
+        match self {
+            Self::ModeSwitch => 5,
+            Self::Words16 => 16,
+            Self::Bits16 => 48,
+        }
+    }
+
     /// 書込み先の(番地, 型)。
     fn targets(self) -> Vec<(String, &'static str)> {
         match self {
@@ -160,13 +173,40 @@ fn mark(app: &TestApp, keys: &[String; 2]) -> Mark {
 }
 
 /// `(from, to]` に届いた `start` の読取りの、直前の読取りからの間隔の最大(ms)。
-fn max_gap(records: &[Record], start: u32, from: Instant, to: Instant) -> u128 {
+fn max_gap(records: &[Record], start: u32, from: Instant, to: Instant) -> Option<u128> {
     intervals(records, start)
         .into_iter()
         .filter(|&(_, b)| b > from && b <= to)
         .map(|(a, b)| (b - a).as_millis())
         .max()
-        .unwrap_or(0)
+}
+
+/// 観測が無い値は `-` にする。
+fn or_dash(value: Option<impl std::fmt::Display>) -> String {
+    value.map_or_else(|| "-".to_string(), |v| v.to_string())
+}
+
+/// `since` より後に届いた `start` の読取りがあるか(`until` があれば、それより前に限る)。
+fn read_between(records: &[Record], start: u32, since: Instant, until: Option<Instant>) -> bool {
+    records.iter().any(|r| {
+        r.read.is_some_and(|read| read.0 == start)
+            && r.received > since
+            && until.is_none_or(|until| r.received < until)
+    })
+}
+
+/// `since` より後の読取りが両グループとも記録に出るまで、上限 5 秒で待つ。出なくても戻る
+/// (測定の終わりの断言で落とす)。
+async fn wait_for_reads(log: &Log, since: Instant) {
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        while ![FAST, SLOW]
+            .iter()
+            .all(|&start| read_between(&log.lock().unwrap(), start, since, None))
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
 }
 
 /// `start` の読取りの受信時刻の、隣り合う組。
@@ -197,7 +237,7 @@ fn during(
                 .filter(|&&interval| overlaps(interval, span))
                 .map(|&(a, b)| (b - a).saturating_sub(period))
                 .max()
-                .unwrap_or_default()
+                .expect("占有の区間に重なる読取りの間隔がある")
         })
         .collect();
     let max = worst.iter().max().unwrap().as_secs_f64() * 1000.0;
@@ -335,11 +375,13 @@ async fn measure(delay_ms: u64, prepared: Prepared, runs: u64) -> String {
 
     let mut frames = Vec::new();
     let mut occupied = Vec::new();
-    let mut spans = Vec::new();
+    let mut spans: Vec<(Instant, Instant)> = Vec::new();
     let mut intruders = 0;
     for run in 0..runs {
         if run > 0 {
             tokio::time::sleep(Duration::from_millis(1_100 + run * 37)).await;
+            // 前の回の後の読取りが、次の占有より前に届くようにする。
+            wait_for_reads(&log, spans.last().unwrap().1).await;
         }
         if matches!(scheme, Scheme::ModeSwitch) {
             sim.set_word(SlmpDevice::D, 200, 0);
@@ -358,13 +400,30 @@ async fn measure(delay_ms: u64, prepared: Prepared, runs: u64) -> String {
     }
     // 最後の回の後の、1000 ms グループの次の読取りを待つ。
     tokio::time::sleep(Duration::from_millis(2_200)).await;
+    wait_for_reads(&log, spans.last().unwrap().1).await;
     let last = mark(&app, &keys);
     poller.abort();
 
     assert_eq!(intruders, 0, "順番書きの占有中に収集が割り込んだ");
-    assert!(frames.iter().all(|&n| n == frames[0]), "{frames:?}");
+    assert!(
+        frames.iter().all(|&n| n == scheme.frames()),
+        "delay {delay_ms} ms {}: フレーム数 {frames:?}、期待値 {}",
+        scheme.label(),
+        scheme.frames(),
+    );
 
     let records = log.lock().unwrap().clone();
+    for (run, span) in spans.iter().enumerate() {
+        let next = spans.get(run + 1).map(|next| next.0);
+        for (group, start) in [("100 ms", FAST), ("1000 ms", SLOW)] {
+            assert!(
+                read_between(&records, start, span.1, next),
+                "delay {delay_ms} ms {}: {} 回目の占有の後、{group} グループの読取りが届いていない",
+                scheme.label(),
+                run + 1,
+            );
+        }
+    }
     let trip = median(records.iter().map(|r| r.replied - r.received).collect());
     let max_occupied = occupied.iter().max().unwrap().as_secs_f64() * 1000.0;
     let mut row = format!(
@@ -382,14 +441,13 @@ async fn measure(delay_ms: u64, prepared: Prepared, runs: u64) -> String {
                 .filter(|(at, key, _)| *key == keys[g] && *at > a.at && *at <= b.at)
                 .map(|(_, _, ms)| *ms)
                 .max()
-                .unwrap_or(0)
         };
         row += &format!(
             "\t{}/{}\t{}/{}\t{}/{}\t{}/{}",
-            gap(&base, &first),
-            gap(&first, &last),
-            late(&base, &first),
-            late(&first, &last),
+            or_dash(gap(&base, &first)),
+            or_dash(gap(&first, &last)),
+            or_dash(late(&base, &first)),
+            or_dash(late(&first, &last)),
             first.counts[g].0 - base.counts[g].0,
             last.counts[g].0 - first.counts[g].0,
             first.counts[g].1 - base.counts[g].1,
