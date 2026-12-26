@@ -128,6 +128,7 @@ async fn postgres_saved_connection_through_db_key_revocation() {
         })).await;
         assert_eq!(status,StatusCode::CREATED);
         let secret=issued["secret"].as_str().unwrap();
+        assert_idle_in_transaction_timeout(env,connection_id,local).await;
         let access=authorize(&env.pool,secret,"recipes","rows",Some(version)).await.unwrap();
         assert_eq!(access.resource_id,draft["id"].as_i64().unwrap());
         assert_eq!(access.key_id,issued["key"]["id"].as_i64().unwrap());
@@ -139,6 +140,28 @@ async fn postgres_saved_connection_through_db_key_revocation() {
         assert_eq!(authorize(&env.pool,secret,"recipes","rows",Some(version)).await.unwrap_err(),AuthorizationError::Unauthorized);
         call(&app,Some(secret),ROWS,"{}",StatusCode::UNAUTHORIZED).await;
     }).await;
+}
+
+/// Hub が DB へ開く接続には、取引の途中で止まったときの期限が付く。
+async fn assert_idle_in_transaction_timeout(env: &TestEnv, connection_id: i64, local: bool) {
+    let definition = serde_json::from_value(json!({
+        "connectionId":connection_id,"schema":"public","table":"unused",
+        "allowInsecureLoopback":local,"columns":[]
+    }))
+    .unwrap();
+    let options = crate::db_resources::postgres::options_for(
+        &banto_tags::PlcConnectionService::new(env.pool.clone()),
+        &definition,
+        "banto-hub-test",
+    )
+    .await
+    .unwrap();
+    let mut pg = PgConnection::connect_with(&options).await.unwrap();
+    let limit: String = sqlx::query_scalar("SHOW idle_in_transaction_session_timeout")
+        .fetch_one(&mut pg)
+        .await
+        .unwrap();
+    assert_eq!(limit, "10s");
 }
 
 async fn exercise_recipe(
