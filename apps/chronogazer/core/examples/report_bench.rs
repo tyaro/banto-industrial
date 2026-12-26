@@ -23,7 +23,8 @@
 //! ## サブコマンド
 //!
 //! ```text
-//! report_bench generate <dir>                  # <dir> を空から作る（設定 DB・帳票・tstore の SQLite）
+//! report_bench generate <dir> [--month] [--overlap <N>m|full] [--overlap-days <N>] [--plc-port <p>]
+//!                                              # <dir> を空から作る（設定 DB・帳票・tstore の SQLite）
 //! report_bench close    <dir> full|partial|last1   # 日を締めて 2 段目へ書き出す（SQLite は残す）
 //! report_bench copy-archived <src> <dst>       # 設定 DB と 2 段目だけを空の <dst> へ写す（SQLite は写さない）
 //! report_bench sizes    <dir>                  # SQLite・Parquet の大きさ
@@ -32,6 +33,28 @@
 //! report_bench complete <dir> daily|monthly|yearly   # 完成版の判定（completion）を 1 回測り、1 行の JSON を出す
 //! report_bench compare  <a.json> <b.json>      # --dump の 2 つを比べる（違えば終了コード 1）
 //! ```
+//!
+//! ## `generate` の指定（#1306。指定なしの中身は変わらない）
+//!
+//! - `--month`: 365 日・60 秒でなく、2025 年 12 月（31 日、JST）だけを周期 1 秒で作る。収集グループの
+//!   周期も 1 秒（この設定 DB で `banto-serve` を起動すると 1 秒周期の収集になる）。`--month` で
+//!   なければ（`--overlap` だけでも）、起動した後のライブの収集の周期は 60 秒になる。
+//! - `--overlap <N>m|full`: 12 月のうち `--overlap-days` 日（既定 1）を、同じグループの -001・-002 の
+//!   2 ファイルに分けて時刻を重ねる（`archive_read_bench` の `Overlap` と同じ分け方）。`<N>m` は -001 が
+//!   12:00 を越えて N 分（0〜720）書き、-002 は 12:00 から。`full` はどちらも 1 日の全部。-002 は列を
+//!   1 本足した構成（次の連番）で、値に差を付ける（後勝ちが結果に出る）。12 月 15 日（日報の日）は必ず
+//!   含み、2 日以上なら 31 日（最後の日）も含み、残りは散らす。
+//! - `--plc-port <p>`: 接続（Modbus TCP 127.0.0.1）のポート（既定 502）。`dev_plc` につなぐときに使う。
+//!
+//! `--month` か `--overlap` で作る設定 DB は、`banto-serve` で起動できるように、保存先（`data.dir`）を
+//! この道具が書く `data`（既定の `./data/history` ではない）に、保持期間を無制限にする（既定の 90 日の
+//! ままだと、起動時の掃除が 2025 年のデータを対象にする）。データを書く前の空の `data` には、製品の
+//! `store_generation` の口で、この設定 DB の保存先の印を置く（無いと `banto-serve` が「この版の印の
+//! 無いファイルがあります」で起動を断る）。`copy-archived` の写しには印を写さないので、写しは
+//! `banto-serve` で起動できない。
+//!
+//! `--month` か `--overlap` で作ったデータの `read`・`service-read`・`complete` は、月報が 2025-12、
+//! 日報が 2025-12-15（指定なしは今までどおり 2025-06・2025-06-15）。条件は目印に残す。
 //!
 //! `partial` は最後の約 30 日を締めない時計で巡回する（締める前の読みの測定用）。`last1` は最後の
 //! 1 日だけを締めない時計（ふだんの運用に近い形）。
@@ -49,10 +72,10 @@
 //! 1 プロセス 1 ケース（ピークが混ざらない）。読む前のピークも出す。
 //!
 //! 安全: `generate` は空のフォルダにだけ作り、目印 `.report-bench`（日数・作った tstore のデータファイルの
-//! 一覧・帳票の id の JSON）を置く。`close` は目印の中身と `<dir>/data` の記録ファイル（`.sqlite3`）の一致を
+//! 一覧・帳票の id と、`--month`・`--overlap` の条件の JSON）を置く。`close` は目印の中身と `<dir>/data` の記録ファイル（`.sqlite3`）の一致を
 //! 確かめてから締め（誤りならフォルダを変えずに止まる）、目印へ巡回の結果を追記する。`copy-archived` は
 //! `<src>` を一切変えない（削除もしない）。`<src>` に目印が無い・close の記録が無い・失敗がある・書き出した日の
-//! 数が作った日の数と合わない・すでに写しのときは断り、`<dst>` は存在しないか空のフォルダだけ。写すのは設定 DB
+//! 数が作った日の数（重ねた日は 2 ファイルなので、その分を足した数）と合わない・すでに写しのときは断り、`<dst>` は存在しないか空のフォルダだけ。写すのは設定 DB
 //! （とその `-wal`・`-shm`）・2 段目のフォルダ（`data/archive` 以下、配置を保つ）・目印だけで、tstore の
 //! `.sqlite3`（と `-wal`・`-shm`）は写さない。写した先の目印には「SQLite なしの写し」の印が付き、`close`・
 //! `copy-archived` を断る。
@@ -71,11 +94,14 @@ use banto_tstore::{
     DataPlace, GroupConfig, LocalDate, ManualClock, StoreConfig, TagColumn, TsWriter, WriterOptions,
 };
 use chronogazer_core::collect::CollectorService;
+use chronogazer_core::db::Db;
 use chronogazer_core::reports::compute::{
     completion, daily, monthly, yearly, ComputedPage, FixedZone,
 };
 use chronogazer_core::reports::{ReportPayload, ReportService};
 use chronogazer_core::rest::{CollectionGroupPayload, TagPayload};
+use chronogazer_core::settings::{set_store_config, store_config, SettingsService};
+use chronogazer_core::store_generation::{claim_dir, db_generation};
 use chronogazer_core::tag_integration::{TagIntegrationPayload, TagIntegrationService};
 use serde_json::{json, Value};
 use tokio::sync::watch;
@@ -85,6 +111,14 @@ const DAY_MS: i64 = 86_400_000;
 const JST: i64 = 9 * HOUR_MS;
 const DAYS: i64 = 365;
 const PERIOD_MS: i64 = 60_000;
+/// `--month`: 2025 年 12 月の 31 日を 1 秒周期で。
+const MONTH_DAYS: i64 = 31;
+const MONTH_PERIOD_MS: i64 = 1_000;
+/// 重ねる日と日報に使う、12 月の中の日。
+const REPORT_DAY: u32 = 15;
+/// -002 の平均・率・リングに足す差。
+const SECOND_BIAS: f64 = 100.0;
+const DEFAULT_PLC_PORT: u16 = 502;
 const GROUPS: usize = 5;
 const PER_GROUP: usize = 20;
 /// 1 グループ 20 タグの内訳: 平均 10・率 4・リング 3・bit 3。
@@ -96,14 +130,177 @@ const MARKER: &str = ".report-bench";
 const DB_NAME: &str = "chronogazer.db";
 const DATA_DIR: &str = "data";
 
-/// 2025-01-01 のローカル（JST）の 0 時（UTC の epoch ms）。
-fn base_ms() -> i64 {
-    LocalDate::new(2025, 1, 1).to_days_since_epoch() * DAY_MS - JST
+/// データの最初の日（2025-01-01。`--month` は 2025-12-01）のローカル（JST）の 0 時（UTC の epoch ms）。
+fn base_ms(month: bool) -> i64 {
+    let first = if month { 12 } else { 1 };
+    LocalDate::new(2025, first, 1).to_days_since_epoch() * DAY_MS - JST
 }
 
 /// 計算の「今」: 最後の日の後（全部が過去）。
-fn now_ms() -> i64 {
-    base_ms() + (DAYS + 1) * DAY_MS + 12 * HOUR_MS
+fn now_ms(m: &Marker) -> i64 {
+    base_ms(m.month) + (m.days as i64 + 1) * DAY_MS + 12 * HOUR_MS
+}
+
+/// 月報の月と日報の日。指定なしのデータは今までどおり 6 月、`--month`・`--overlap` は 12 月。
+fn read_dates(m: &Marker) -> (u32, LocalDate) {
+    let month = if m.month || m.overlap.is_some() {
+        12
+    } else {
+        6
+    };
+    (month, LocalDate::new(2025, month, REPORT_DAY))
+}
+
+/// `generate` の指定。
+#[derive(Debug, Clone, PartialEq)]
+struct GenOptions {
+    month: bool,
+    /// `Some` は重ね方（`<N>m` か `full`）と日数。
+    overlap: Option<(OverlapMode, u32)>,
+    plc_port: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum OverlapMode {
+    /// -001 が 12:00 を越えて書く分。
+    Minutes(i64),
+    /// どちらも 1 日の全部。
+    Full,
+}
+
+impl OverlapMode {
+    fn parse(s: &str) -> Option<Self> {
+        if s == "full" {
+            return Some(Self::Full);
+        }
+        let m: i64 = s.strip_suffix('m')?.parse().ok()?;
+        (0..=720).contains(&m).then_some(Self::Minutes(m))
+    }
+
+    fn name(self) -> String {
+        match self {
+            Self::Minutes(m) => format!("{m}m"),
+            Self::Full => "full".into(),
+        }
+    }
+
+    /// -001・-002 が書く、日の頭からの `[from_ms, to_ms)`。
+    fn ranges(self) -> [(i64, i64); 2] {
+        match self {
+            Self::Full => [(0, DAY_MS), (0, DAY_MS)],
+            Self::Minutes(m) => [(0, DAY_MS / 2 + m * 60_000), (DAY_MS / 2, DAY_MS)],
+        }
+    }
+}
+
+fn gen_options(rest: &[String]) -> Result<GenOptions, String> {
+    let (mut month, mut mode, mut days, mut plc_port) = (false, None, None, None);
+    let mut it = rest.iter();
+    while let Some(flag) = it.next() {
+        let mut value = || it.next().ok_or(format!("{flag} の値が無い"));
+        match flag.as_str() {
+            "--month" => month = true,
+            "--overlap" => {
+                let v = value()?;
+                mode = Some(
+                    OverlapMode::parse(v).ok_or(format!("--overlap は <0〜720>m か full: {v}"))?,
+                );
+            }
+            "--overlap-days" => {
+                let v = value()?;
+                let n: u32 = v
+                    .parse()
+                    .ok()
+                    .filter(|n| (1..=31).contains(n))
+                    .ok_or(format!("--overlap-days は 1〜31: {v}"))?;
+                days = Some(n);
+            }
+            "--plc-port" => {
+                let v = value()?;
+                let p: u16 = v
+                    .parse()
+                    .ok()
+                    .filter(|p| *p != 0)
+                    .ok_or(format!("--plc-port は 1〜65535: {v}"))?;
+                plc_port = Some(p);
+            }
+            other => return Err(format!("未知の引数: {other}")),
+        }
+    }
+    if mode.is_none() && days.is_some() {
+        return Err("--overlap-days は --overlap と一緒に指定する".into());
+    }
+    Ok(GenOptions {
+        month,
+        overlap: mode.map(|m| (m, days.unwrap_or(1))),
+        plc_port: plc_port.unwrap_or(DEFAULT_PLC_PORT),
+    })
+}
+
+/// 重ねる 12 月の日（昇順）。15 日、次に 31 日、あとは選んだ日から最も遠い日（同じなら早い日）。
+fn overlap_days(n: u32) -> Vec<u32> {
+    let mut chosen: Vec<u32> = [REPORT_DAY, 31].into_iter().take(n as usize).collect();
+    while chosen.len() < (n as usize).min(31) {
+        let next = (1..=31u32)
+            .filter(|d| !chosen.contains(d))
+            .max_by_key(|&d| {
+                let near = chosen.iter().map(|&c| c.abs_diff(d)).min();
+                (near, std::cmp::Reverse(d))
+            })
+            .expect("残りの日がある");
+        chosen.push(next);
+    }
+    chosen.sort_unstable();
+    chosen
+}
+
+/// `banto-serve` が作ったデータを読み、古い日付を掃除しないように、保存先を `data`・保持を無制限にし、
+/// 空の保存先にこの DB の印を置く（データを書く前に呼ぶ）。
+async fn prepare_for_serve(pool: &sqlx::SqlitePool, dir: &Path) {
+    let settings = SettingsService::new(Db::Sqlite(pool.clone()));
+    let mut config = store_config(&settings).await.expect("store_config");
+    config.data_dir = DATA_DIR.to_string();
+    config.retention_days = None;
+    set_store_config(&settings, &config)
+        .await
+        .expect("set_store_config");
+    let generation = db_generation(&settings).await.expect("db_generation");
+    claim_dir(&data_dir(dir), &generation).expect("claim_dir");
+}
+
+/// 作った後の確かめ: どの日も 1 ファイル、重ねた日は -001・-002 の 2 ファイル。
+fn check_generated(
+    files: &[String],
+    month: bool,
+    days: i64,
+    overlap: &[u32],
+) -> Result<(), String> {
+    let first = base_ms(month) + JST;
+    let overlap_dates: Vec<i64> = overlap
+        .iter()
+        .map(|&d| LocalDate::new(2025, 12, d).to_days_since_epoch())
+        .collect();
+    let mut expected = Vec::new();
+    for day in first / DAY_MS..first / DAY_MS + days {
+        let date = LocalDate::from_epoch_ms(day * DAY_MS, 0);
+        let seqs = if overlap_dates.contains(&day) { 2 } else { 1 };
+        for seq in 1..=seqs {
+            expected.push(format!(
+                "{:04}{:02}{:02}-{seq:03}.sqlite3",
+                date.year, date.month, date.day
+            ));
+        }
+    }
+    let mut found = files.to_vec();
+    found.sort();
+    if found != expected {
+        return Err(format!(
+            "データファイルが期待と違う（期待 {} 件・実際 {} 件）",
+            expected.len(),
+            found.len()
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -167,6 +364,12 @@ fn mem() -> Option<(u64, u64)> {
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
 struct Marker {
     days: u64,
+    /// `--month` で作った（12 月の 31 日）。古い目印には無い。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    month: bool,
+    /// `--overlap` の条件。古い目印には無い。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    overlap: Option<OverlapMarker>,
     /// `<dir>/data` の tstore のデータファイル（`.sqlite3`）。
     files: Vec<String>,
     daily_id: i64,
@@ -177,6 +380,20 @@ struct Marker {
     /// `copy-archived` で作った「SQLite なしの写し」の印（写しの先では `close`・`copy-archived` を断る）。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     sqlite_free_copy: bool,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
+struct OverlapMarker {
+    mode: String,
+    /// 重ねた 12 月の日。
+    days: Vec<u32>,
+}
+
+impl Marker {
+    /// 作ったデータファイルの数（締める巡回の「書き出した数」はファイルごと）。
+    fn expected_files(&self) -> u64 {
+        self.days + self.overlap.as_ref().map_or(0, |o| o.days.len() as u64)
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
@@ -230,6 +447,13 @@ fn close_check(marker: Option<&str>, present: &[String]) -> Result<Marker, Strin
     let mut listed: Vec<&str> = m.files.iter().map(String::as_str).collect();
     listed.sort_unstable();
     listed.dedup();
+    if m.overlap.is_some() && listed.len() as u64 != m.expected_files() {
+        return Err(format!(
+            "目印の一覧の数 {} が作ったファイルの数 {} と合わない",
+            listed.len(),
+            m.expected_files()
+        ));
+    }
     let mut found: Vec<&str> = present
         .iter()
         .map(String::as_str)
@@ -265,10 +489,11 @@ fn copy_plan(
     if closed.failed != 0 {
         return Err(format!("close に失敗が {} 件ある", closed.failed));
     }
-    if closed.exported != m.days {
+    if closed.exported != m.expected_files() {
         return Err(format!(
-            "書き出した日の数 {} が作った日の数 {} と合わない（full で締めてから）",
-            closed.exported, m.days
+            "書き出した数 {} が作った日ファイルの数 {} と合わない（full で締めてから）",
+            closed.exported,
+            m.expected_files()
         ));
     }
     if !dst_entries.is_empty() {
@@ -311,13 +536,13 @@ struct Seeded {
 }
 
 /// 設定 DB に接続・収集グループ 5・タグ 100・積算の設定・帳票 3 つを作る。
-async fn seed(pool: &sqlx::SqlitePool) -> Seeded {
+async fn seed(pool: &sqlx::SqlitePool, period_ms: i64, plc_port: u16) -> Seeded {
     let conn = PlcConnectionService::new(pool.clone())
         .create(banto_tags::PlcConnectionInput {
             name: "plc".to_string(),
             protocol: "modbus-tcp".to_string(),
             host: "127.0.0.1".to_string(),
-            port: 502,
+            port: i64::from(plc_port),
             unit_id: 1,
             enabled: true,
             word_order: String::new(),
@@ -340,7 +565,7 @@ async fn seed(pool: &sqlx::SqlitePool) -> Seeded {
                 CollectionGroupPayload {
                     name: format!("cg{g}"),
                     plc_connection_id: conn.id,
-                    period_ms: PERIOD_MS,
+                    period_ms,
                     enabled: true,
                 }
                 .into(),
@@ -443,57 +668,27 @@ fn column(tag_id: i64, kind: Kind) -> TagColumn {
     }
 }
 
-async fn generate(dir: PathBuf) {
-    std::fs::create_dir_all(&dir).unwrap();
-    assert!(
-        std::fs::read_dir(&dir).unwrap().next().is_none(),
-        "generate は空のフォルダにだけ作る: {}",
-        dir.display()
-    );
-    let started = Instant::now();
-    let pool = chronogazer_core::db::init_db(dir.join(DB_NAME))
-        .await
-        .expect("init_db");
-    let seeded = seed(&pool).await;
-    pool.close().await;
-    eprintln!("seed done ({:.0}s)", started.elapsed().as_secs_f64());
+/// 1 つの書き手（= 1 日に 1 ファイル）が行を足すときの状態。
+struct Appender<'a> {
+    writer: TsWriter,
+    clock: Arc<ManualClock>,
+    groups: &'a [(i64, Vec<i64>)],
+    base: i64,
+    period_ms: i64,
+}
 
-    let data = data_dir(&dir);
-    std::fs::create_dir_all(&data).unwrap();
-    let config = StoreConfig {
-        groups: seeded
-            .groups
-            .iter()
-            .map(|(gid, ids)| GroupConfig {
-                key: group_key(*gid),
-                name: format!("group {gid}"),
-                period_ms: PERIOD_MS as u32,
-                tags: ids
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &id)| column(id, kind_of(i)))
-                    .collect(),
-            })
-            .collect(),
-    };
-    let base = base_ms();
-    let clock = Arc::new(ManualClock::new(base, JST));
-    let options = WriterOptions {
-        max_buffered_rows: 5_000,
-        flush_interval_ms: 3_600_000,
-    };
-    let writer = TsWriter::open_with_options(&data, config, clock.clone(), options)
-        .await
-        .expect("open");
-    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
-    // リングカウンタの現在値（タグごと）。
-    let mut ring = vec![[0.0f64; PER_GROUP]; GROUPS];
-    for day in 0..DAYS {
-        for minute in 0..1_440i64 {
-            let t = base + day * DAY_MS + minute * PERIOD_MS;
-            clock.set_now_ms(t);
-            for (g, (gid, _)) in seeded.groups.iter().enumerate() {
-                let values: Vec<Option<f64>> = (0..PER_GROUP)
+impl Appender<'_> {
+    /// `day` 日目の `[from_ms, to_ms)`（日の頭から）の行を足す。`second` は -002（列 `x` を足し、値に
+    /// 差を付ける）。
+    async fn day(&self, rng: &mut Rng, day: i64, (from_ms, to_ms): (i64, i64), second: bool) {
+        let bias = if second { SECOND_BIAS } else { 0.0 };
+        for n in from_ms / self.period_ms..to_ms / self.period_ms {
+            let t = self.base + day * DAY_MS + n * self.period_ms;
+            self.clock.set_now_ms(t);
+            // データの最初からの行の番号（リングカウンタの現在値はここから決まる）。
+            let index = (t - self.base) / self.period_ms;
+            for (g, (gid, _)) in self.groups.iter().enumerate() {
+                let mut values: Vec<Option<f64>> = (0..PER_GROUP)
                     .map(|i| {
                         let secs = t as f64 / 1000.0;
                         let k = (g * PER_GROUP + i) as f64;
@@ -501,42 +696,168 @@ async fn generate(dir: PathBuf) {
                             Kind::Avg => {
                                 let phase = secs / (3_600.0 + 97.0 * k);
                                 let v = 50.0 + 10.0 * phase.sin() + 0.05 * (rng.next_unit() - 0.5);
-                                Some((v * 100.0).round() / 100.0)
+                                Some((v * 100.0).round() / 100.0 + bias)
                             }
                             Kind::Rate => {
                                 let phase = secs / (7_200.0 + 53.0 * k);
-                                Some((2.0 + phase.sin() * 1.0).max(0.0))
+                                Some((2.0 + phase.sin() * 1.0).max(0.0) + bias)
                             }
-                            Kind::Ring => {
-                                let inc = 3.0 + (i % 5) as f64;
-                                ring[g][i] = (ring[g][i] + inc) % 10_000.0;
-                                Some(ring[g][i])
-                            }
+                            Kind::Ring => Some((ring_value(index, i) + bias) % 10_000.0),
                             Kind::Bit => {
                                 let period = 1_800.0 + 211.0 * (i % 7) as f64;
-                                Some(f64::from(u8::from((secs / period).floor() as i64 % 2 == 0)))
+                                let on = (secs / period).floor() as i64 % 2 == 0;
+                                Some(f64::from(u8::from(on != second)))
                             }
                         }
                     })
                     .collect();
-                writer
+                if second {
+                    values.push(None);
+                }
+                self.writer
                     .append(&group_key(*gid), t, &values)
                     .await
                     .expect("append");
             }
         }
+    }
+}
+
+/// `index` 行目（0 始まり）のリングカウンタの値（グループ内 `i` 番のタグは毎行 `3 + i % 5` 進む）。
+fn ring_value(index: i64, i: usize) -> f64 {
+    (((index + 1) * (3 + (i % 5) as i64)) % 10_000) as f64
+}
+
+fn writer_config(groups: &[(i64, Vec<i64>)], period_ms: i64, extra_column: bool) -> StoreConfig {
+    StoreConfig {
+        groups: groups
+            .iter()
+            .map(|(gid, ids)| {
+                let mut tags: Vec<TagColumn> = ids
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &id)| column(id, kind_of(i)))
+                    .collect();
+                if extra_column {
+                    tags.push(TagColumn {
+                        key: "x".into(),
+                        name: "x".into(),
+                        data_type: "f32".into(),
+                        unit: None,
+                        decimals: 2,
+                    });
+                }
+                GroupConfig {
+                    key: group_key(*gid),
+                    name: format!("group {gid}"),
+                    period_ms: period_ms as u32,
+                    tags,
+                }
+            })
+            .collect(),
+    }
+}
+
+async fn open_appender<'a>(
+    data: &Path,
+    groups: &'a [(i64, Vec<i64>)],
+    month: bool,
+    period_ms: i64,
+    open_ms: i64,
+    second: bool,
+) -> Appender<'a> {
+    let clock = Arc::new(ManualClock::new(open_ms, JST));
+    let options = WriterOptions {
+        max_buffered_rows: 5_000,
+        flush_interval_ms: 3_600_000,
+    };
+    let config = writer_config(groups, period_ms, second);
+    let writer = TsWriter::open_with_options(data, config, clock.clone(), options)
+        .await
+        .expect("open");
+    Appender {
+        writer,
+        clock,
+        groups,
+        base: base_ms(month),
+        period_ms,
+    }
+}
+
+async fn generate(dir: PathBuf, options: GenOptions) {
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(
+        std::fs::read_dir(&dir).unwrap().next().is_none(),
+        "generate は空のフォルダにだけ作る: {}",
+        dir.display()
+    );
+    let month = options.month;
+    let (days, period_ms) = if month {
+        (MONTH_DAYS, MONTH_PERIOD_MS)
+    } else {
+        (DAYS, PERIOD_MS)
+    };
+    let overlap: Option<(OverlapMode, Vec<u32>)> =
+        options.overlap.map(|(mode, n)| (mode, overlap_days(n)));
+    let overlapped = overlap.as_ref().map_or(&[][..], |(_, d)| d.as_slice());
+    let started = Instant::now();
+    let pool = chronogazer_core::db::init_db(dir.join(DB_NAME))
+        .await
+        .expect("init_db");
+    let seeded = seed(&pool, period_ms, options.plc_port).await;
+    if month || options.overlap.is_some() {
+        prepare_for_serve(&pool, &dir).await;
+    }
+    pool.close().await;
+    eprintln!("seed done ({:.0}s)", started.elapsed().as_secs_f64());
+    let data = data_dir(&dir);
+    std::fs::create_dir_all(&data).unwrap();
+    let base = base_ms(month);
+    // 12 月 d 日が、データの何日目（0 始まり）か。
+    let index_of =
+        |d: u32| LocalDate::new(2025, 12, d).to_days_since_epoch() - (base + JST) / DAY_MS;
+    let overlap_indexes: Vec<i64> = overlapped.iter().map(|&d| index_of(d)).collect();
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    let first = open_appender(&data, &seeded.groups, month, period_ms, base, false).await;
+    for day in 0..days {
+        let range = match &overlap {
+            Some((mode, _)) if overlap_indexes.contains(&day) => mode.ranges()[0],
+            _ => (0, DAY_MS),
+        };
+        first.day(&mut rng, day, range, false).await;
         if day % 30 == 0 {
             eprintln!("day {day} done ({:.0}s)", started.elapsed().as_secs_f64());
         }
     }
-    writer.close().await.expect("close");
+    first.writer.close().await.expect("close");
+    if let Some((mode, _)) = &overlap {
+        let range = mode.ranges()[1];
+        let open_ms = base + overlap_indexes[0] * DAY_MS + range.0;
+        let second = open_appender(&data, &seeded.groups, month, period_ms, open_ms, true).await;
+        for &day in &overlap_indexes {
+            second.day(&mut rng, day, range, true).await;
+            eprintln!(
+                "overlap day {day} done ({:.0}s)",
+                started.elapsed().as_secs_f64()
+            );
+        }
+        second.writer.close().await.expect("close");
+    }
     let mut files: Vec<String> = list_names(&data)
         .into_iter()
         .filter(|n| n.ends_with(".sqlite3"))
         .collect();
     files.sort();
+    if let Err(e) = check_generated(&files, month, days, overlapped) {
+        panic!("{e}（目印は書かない）: {files:?}");
+    }
     let marker = Marker {
-        days: DAYS as u64,
+        days: days as u64,
+        month,
+        overlap: overlap.map(|(mode, days)| OverlapMarker {
+            mode: mode.name(),
+            days,
+        }),
         files,
         daily_id: seeded.daily_id,
         monthly_id: seeded.monthly_id,
@@ -563,10 +884,11 @@ async fn close(dir: PathBuf, mode: &str) {
     // full: 最後の日の 2 日後の昼 → 全部の日が締めてよい。partial: 最後の約 30 日を締めない時計。
     // last1: 最後の日の 23 時（その日の途中）→ 最後の 1 日だけ締めない（ふだんの運用で「今日」が
     // 締める前なのと同じ。翌日の昼では最後の日も締まる）。締めた日数は出力の exported で確かめる。
+    let (base, days) = (base_ms(marker.month), marker.days as i64);
     let clock_ms = match mode {
-        "full" => base_ms() + (DAYS + 2) * DAY_MS + 12 * HOUR_MS,
-        "partial" => base_ms() + (DAYS - 30) * DAY_MS + 12 * HOUR_MS,
-        "last1" => base_ms() + DAYS * DAY_MS - HOUR_MS,
+        "full" => base + (days + 2) * DAY_MS + 12 * HOUR_MS,
+        "partial" => base + (days - 30) * DAY_MS + 12 * HOUR_MS,
+        "last1" => base + days * DAY_MS - HOUR_MS,
         other => panic!("未知の close のモード: {other}"),
     };
     let place = DataPlace::Path(data);
@@ -847,25 +1169,20 @@ async fn read(dir: PathBuf, case: &str, dump: Option<&Path>) {
     require_free_dump_target(dump);
     let (marker, pool, q) = open_for_read(&dir).await;
     let zone = FixedZone(JST);
+    let (month, date) = read_dates(&marker);
+    let now = now_ms(&marker);
     let m0 = mem();
     let started = Instant::now();
     let outcome: Result<(String, Value), String> = match case {
-        "daily" => daily(
-            &pool,
-            &q,
-            &zone,
-            marker.daily_id,
-            LocalDate::new(2025, 6, 15),
-            now_ms(),
-        )
-        .await
-        .map(|t| table_out(&t.pages, t.notes.len(), &t))
-        .map_err(|e| format!("{e:?}")),
-        "monthly" => monthly(&pool, &q, &zone, marker.monthly_id, 2025, 6, now_ms())
+        "daily" => daily(&pool, &q, &zone, marker.daily_id, date, now)
             .await
             .map(|t| table_out(&t.pages, t.notes.len(), &t))
             .map_err(|e| format!("{e:?}")),
-        "yearly" => yearly(&pool, &q, &zone, marker.yearly_id, 2025, now_ms())
+        "monthly" => monthly(&pool, &q, &zone, marker.monthly_id, 2025, month, now)
+            .await
+            .map(|t| table_out(&t.pages, t.notes.len(), &t))
+            .map_err(|e| format!("{e:?}")),
+        "yearly" => yearly(&pool, &q, &zone, marker.yearly_id, 2025, now)
             .await
             .map(|t| table_out(&t.pages, t.notes.len(), &t))
             .map_err(|e| format!("{e:?}")),
@@ -879,10 +1196,11 @@ async fn read(dir: PathBuf, case: &str, dump: Option<&Path>) {
 /// 完成版の判定（`completion`。年報は日ごとの行も調べる）を 1 回計算する。帳票の定義の読みは測らない。
 async fn complete(dir: PathBuf, case: &str) {
     let (marker, pool, q) = open_for_read(&dir).await;
+    let (month, date) = read_dates(&marker);
     let (id, period) = match case {
-        "daily" => (marker.daily_id, "2025-06-15"),
-        "monthly" => (marker.monthly_id, "2025-06"),
-        "yearly" => (marker.yearly_id, "2025"),
+        "daily" => (marker.daily_id, format!("2025-{month:02}-{:02}", date.day)),
+        "monthly" => (marker.monthly_id, format!("2025-{month:02}")),
+        "yearly" => (marker.yearly_id, "2025".to_string()),
         other => panic!("未知のケース: {other}"),
     };
     let report = ReportService::new(pool.clone())
@@ -893,7 +1211,7 @@ async fn complete(dir: PathBuf, case: &str) {
     let m0 = mem();
     let started = Instant::now();
     let outcome: Result<(String, Value), String> =
-        completion(&pool, &q, &zone, &report, period, now_ms())
+        completion(&pool, &q, &zone, &report, &period, now_ms(&marker))
             .await
             .map(|c| {
                 let rows = c.table["rows"].as_array().map_or(0, Vec::len);
@@ -925,16 +1243,17 @@ async fn service_read(dir: PathBuf, case: &str, dump: Option<&Path>) {
         data_dir(&dir),
         Arc::new(banto_drivers::builtin().registry),
     );
+    let (month, date) = read_dates(&marker);
     let m0 = mem();
     let started = Instant::now();
     let outcome: Result<(String, Value), String> = match case {
         "daily" => service
-            .report_daily(marker.daily_id, LocalDate::new(2025, 6, 15))
+            .report_daily(marker.daily_id, date)
             .await
             .map(|t| table_out(&t.pages, t.notes.len(), &t))
             .map_err(|e| format!("{e:?}")),
         "monthly" => service
-            .report_monthly(marker.monthly_id, 2025, 6)
+            .report_monthly(marker.monthly_id, 2025, month)
             .await
             .map(|t| table_out(&t.pages, t.notes.len(), &t))
             .map_err(|e| format!("{e:?}")),
@@ -1038,7 +1357,13 @@ fn dump_arg(rest: &[String]) -> Option<PathBuf> {
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
-        Some("generate") => generate(PathBuf::from(&args[2])).await,
+        Some("generate") => match gen_options(&args[3..]) {
+            Ok(options) => generate(PathBuf::from(&args[2]), options).await,
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(2);
+            }
+        },
         Some("close") => close(PathBuf::from(&args[2]), &args[3]).await,
         Some("copy-archived") => copy_archived(PathBuf::from(&args[2]), PathBuf::from(&args[3])),
         Some("sizes") => sizes(PathBuf::from(&args[2])),
@@ -1065,6 +1390,8 @@ mod tests {
     fn marker_text(closed: Option<(u64, u64)>, copy: bool) -> String {
         serde_json::to_string(&Marker {
             days: 2,
+            month: false,
+            overlap: None,
             files: vec!["a.sqlite3".into()],
             daily_id: 1,
             monthly_id: 2,
@@ -1200,5 +1527,149 @@ mod tests {
         assert!(close_check(None, &[]).is_err());
         assert!(close_check(Some("{}"), &[]).is_err());
         assert!(close_check(Some(&text), &["b.sqlite3".to_string()]).is_err());
+    }
+
+    fn strings(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn generate_options_are_parsed_and_checked() {
+        let plain = gen_options(&[]).unwrap();
+        assert_eq!(
+            plain,
+            GenOptions {
+                month: false,
+                overlap: None,
+                plc_port: 502
+            }
+        );
+        let all = gen_options(&strings(&[
+            "--month",
+            "--overlap",
+            "10m",
+            "--overlap-days",
+            "3",
+            "--plc-port",
+            "15020",
+        ]))
+        .unwrap();
+        assert_eq!(
+            all,
+            GenOptions {
+                month: true,
+                overlap: Some((OverlapMode::Minutes(10), 3)),
+                plc_port: 15020
+            }
+        );
+        assert_eq!(
+            gen_options(&strings(&["--overlap", "full"]))
+                .unwrap()
+                .overlap,
+            Some((OverlapMode::Full, 1))
+        );
+        for bad in [
+            &["--overlap"][..],
+            &["--overlap", "10"],
+            &["--overlap", "721m"],
+            &["--overlap-days", "3"],
+            &["--overlap", "full", "--overlap-days", "0"],
+            &["--overlap", "full", "--overlap-days", "32"],
+            &["--plc-port", "0"],
+            &["--plc-port", "70000"],
+            &["--x"],
+        ] {
+            assert!(gen_options(&strings(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn overlap_days_are_spread_and_keep_the_report_and_last_days() {
+        assert_eq!(overlap_days(1), [15]);
+        assert_eq!(overlap_days(2), [15, 31]);
+        assert_eq!(overlap_days(3), [1, 15, 31]);
+        assert_eq!(overlap_days(4), [1, 15, 23, 31]);
+        assert_eq!(overlap_days(31), (1..=31).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn generated_files_are_one_a_day_and_two_on_overlapped_days() {
+        let files = |extra: &[u32]| {
+            let mut v: Vec<String> = (1..=31)
+                .map(|d| format!("202512{d:02}-001.sqlite3"))
+                .collect();
+            v.extend(extra.iter().map(|d| format!("202512{d:02}-002.sqlite3")));
+            v
+        };
+        assert!(check_generated(&files(&[]), true, 31, &[]).is_ok());
+        assert!(check_generated(&files(&[15, 31]), true, 31, &[15, 31]).is_ok());
+        assert!(check_generated(&files(&[15]), true, 31, &[15, 31]).is_err());
+        assert!(check_generated(&files(&[1]), true, 31, &[15]).is_err());
+        assert!(check_generated(&files(&[15]), true, 31, &[]).is_err());
+    }
+
+    #[test]
+    fn overlapped_days_count_as_two_files_for_close_and_copy() {
+        let mut m: Marker = serde_json::from_str(&marker_text(Some((3, 0)), false)).unwrap();
+        // 古い目印（指定なし）は日数のまま。
+        assert_eq!(m.expected_files(), 2);
+        assert!(!m.month && m.overlap.is_none());
+        m.overlap = Some(OverlapMarker {
+            mode: "full".into(),
+            days: vec![15],
+        });
+        m.files = strings(&["a.sqlite3", "b.sqlite3", "c.sqlite3"]);
+        let text = serde_json::to_string(&m).unwrap();
+        assert!(close_check(Some(&text), &m.files).is_ok());
+        assert!(copy_plan(Some(&text), &top(), &arch(), &[]).is_ok());
+        for exported in [2, 4] {
+            m.closed = Some(Closed {
+                exported,
+                failed: 0,
+            });
+            let text = serde_json::to_string(&m).unwrap();
+            assert!(copy_plan(Some(&text), &top(), &arch(), &[]).is_err());
+        }
+        m.files.pop();
+        let text = serde_json::to_string(&m).unwrap();
+        assert!(close_check(Some(&text), &m.files).is_err());
+    }
+
+    #[test]
+    fn read_dates_move_to_december_only_for_the_new_data() {
+        let mut m: Marker = serde_json::from_str(&marker_text(None, false)).unwrap();
+        assert_eq!(read_dates(&m), (6, LocalDate::new(2025, 6, 15)));
+        m.month = true;
+        assert_eq!(read_dates(&m), (12, LocalDate::new(2025, 12, 15)));
+    }
+
+    #[test]
+    fn ring_values_match_adding_the_step_row_by_row() {
+        for i in [14, 15, 16] {
+            let mut v = 0.0;
+            for index in 0..5_000 {
+                v = (v + 3.0 + (i % 5) as f64) % 10_000.0;
+                assert_eq!(ring_value(index, i), v);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_database_for_serving_points_at_the_data_and_keeps_it() {
+        let dir = std::env::temp_dir().join(format!("report_bench_serve_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pool = chronogazer_core::db::init_db(dir.join(DB_NAME))
+            .await
+            .expect("init_db");
+        prepare_for_serve(&pool, &dir).await;
+        let settings = SettingsService::new(Db::Sqlite(pool.clone()));
+        let config = store_config(&settings).await.unwrap();
+        // データを書いた後も、この DB の保存先として通る（起動が断らない）。
+        std::fs::write(data_dir(&dir).join("20251201-001.sqlite3"), b"rows").unwrap();
+        claim_dir(&data_dir(&dir), &db_generation(&settings).await.unwrap()).unwrap();
+        assert_eq!(config.data_dir, DATA_DIR);
+        assert_eq!(config.retention_days, None);
+        pool.close().await;
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
