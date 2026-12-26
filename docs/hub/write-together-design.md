@@ -1,6 +1,6 @@
 # 離れた番地を 1 回の要求で書く（`write_together_v1`、#1668）
 
-状態: **3 つの段（ドライバの層、Hub の口 `write_together_v1`、`banto-tagclient` の `write_together`）をすべて実装済み（2026-12-26、未リリース）。§7（iQ-F）は未決、実機は未確認。**
+状態: **3 つの段（ドライバの層、Hub の口 `write_together_v1`、`banto-tagclient` の `write_together`）をすべて実装済み（2026-12-26、v0.3.0-alpha.12）。§7（iQ-F）は未決、実機は未確認。**
 
 [#1668](https://github.com/tyaro/banto-industrial/issues/1668)。離れた番地の値（例: REAL の操作量と、状態のワードの中の 1 ビット）を、PLC への 1 回の書込み要求で渡すための口。
 
