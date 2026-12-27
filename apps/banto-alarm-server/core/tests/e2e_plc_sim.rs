@@ -656,6 +656,14 @@ fn kinds(events: &[Value]) -> Vec<&str> {
         .collect()
 }
 
+/// 発報・復帰・ACK の順を比べるときの種類の並び。混んだ PC では Hub の値が stale になり、
+/// 評価不能の知らせが挟まる（決まりどおりの動き）ので、その 2 種類だけを除く。
+fn judged_kinds(events: &[Value]) -> Vec<&str> {
+    let mut kinds = kinds(events);
+    kinds.retain(|k| !matches!(*k, "unavailableStarted" | "unavailableEnded"));
+    kinds
+}
+
 // ---- a. 発報・復帰・ACK と履歴 ----
 
 #[tokio::test(flavor = "multi_thread")]
@@ -688,7 +696,10 @@ async fn a_bit_from_the_plc_occurs_returns_and_is_acknowledged_with_its_history(
     let viewed = condition(&plant.snapshot().await, ALARM).clone();
     assert_eq!(plant.ack_viewed(&viewed).await, "accepted");
     taker.until("確認済み", |t| t.display() == "normal").await;
-    assert_eq!(kinds(&taker.events), ["occurred", "returned", "acked"]);
+    assert_eq!(
+        judged_kinds(&taker.events),
+        ["occurred", "returned", "acked"]
+    );
     let acked = taker.events.iter().find(|e| e["kind"] == "acked").unwrap();
     assert_eq!(acked["actor"], "op1");
     assert_eq!(acked["occurrence"], viewed["occurrence"]);
@@ -860,7 +871,7 @@ async fn a_taker_that_was_closed_catches_up_with_the_snapshot_and_the_events() {
     assert_eq!(page["gap"], Value::Null, "{page}");
     assert_eq!(page["more"], false, "{page}");
     let events = page["events"].as_array().unwrap();
-    assert_eq!(kinds(events), ["occurred", "returned"], "{page}");
+    assert_eq!(judged_kinds(events), ["occurred", "returned"], "{page}");
     let start: i64 = cursor.rsplit_once(':').unwrap().1.parse().unwrap();
     let seqs: Vec<i64> = events.iter().map(|e| e["seq"].as_i64().unwrap()).collect();
     assert_eq!(
@@ -869,10 +880,8 @@ async fn a_taker_that_was_closed_catches_up_with_the_snapshot_and_the_events() {
         "通番が欠けずに続く"
     );
     // snapshot の回と追いつきの回が同じ。
-    assert_eq!(
-        events[0]["occurrence"],
-        taker.condition(ALARM)["occurrence"]
-    );
+    let occurred = events.iter().find(|e| e["kind"] == "occurred").unwrap();
+    assert_eq!(occurred["occurrence"], taker.condition(ALARM)["occurrence"]);
     taker.close().await;
     plant.shutdown().await;
 }

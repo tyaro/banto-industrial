@@ -136,6 +136,8 @@
 - [ ] **`page.route` で保留した要求は、`page.unroute` の前に `route.continue()` で流す**。`unroute` は保留中の要求を自分で処理するので、後から `continue()` すると `Route is already handled!` で落ちる。`describe.serial` の組では 1 本の失敗で組ごと最初からやり直すため、`beforeAll` の作成が名前の重複で断られ、先頭のテストまで赤に見える（2026-10-22、R2b-2d の 2.7）。
 - [ ] **`describe.serial` の spec は、保存の PUT/POST の応答を `page.waitForResponse` で待ってから reload へ進み、作るデータの名前は実行ごとに一意にする**。入力欄の値だけ確かめて reload すると PUT が `ERR_ABORTED` になり保存前の値が返る。固定名だと serial の再試行（最初からやり直し・DB はそのまま）で同名が残り 422 になり、右ペインが閉じずに落ちる（tags.spec.ts、#1195 の CI、2026-11-18）。
 - [ ] **実機確認のスクリプトで、外部の exe の出力は `[Console]::OutputEncoding` を UTF-8 にしてから読む**（Rust の exe は UTF-8 で出すが、PowerShell は既定のコードページで読んで文字化けし、文言の判定が外れる）。`[y/N]` を出すコマンドは標準入力で答えを渡す（渡さないと待ち続ける）。判定の NG は、製品の不具合とスクリプトの誤りを分けてから数える（#661 の 1 回目は 4 件が文字化けだった）。
+- [ ] **broker の応答の後の再接続を待つ試験は、操作の前に `status_watch()` を取って `borrow_and_update()` し、`changed()` を待ってから `Connected` を待つ**。broker は応答を返した後で状態を `Reconnecting` にするので、「`Connected` を待つ」だけでは古い値で素通りし、次の書き込みが「現在未接続」で断られる（`frame_write.rs`、混んだときだけ失敗、2026-12-27）。
+- [ ] **短い周期の収集を使う試験は、イベントの並びを比べるときに評価不能の知らせを考える**。100 ms 周期では PC が 250 ms 以上滞ると Hub の品質が stale になり、決まりどおり `unavailableStarted` / `unavailableEnded` が挟まる。順を比べる所ではこの 2 種類だけを除き、ほかの種類は残す（`e2e_plc_sim.rs`、2026-12-27）。
 
 ## 4. docs の同期（PR で docs を触ったら）
 

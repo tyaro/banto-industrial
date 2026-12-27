@@ -622,6 +622,10 @@ async fn fc22_hint_run() {
     };
     let hinted = |text: &str| text.contains("FC22");
 
+    // broker は応答を返した後で Reconnecting にするので、書く前の状態を見た印を付けておく。
+    let mut status = handle.status_watch();
+    status.borrow_and_update();
+
     // 単票: 保持レジスタのビット。
     let single = execute_write(
         &deps,
@@ -642,7 +646,16 @@ async fn fc22_hint_run() {
     assert!(hinted(rows[0].2.as_deref().unwrap()), "{rows:?}");
 
     // 切断 → 再接続を待ってから、バッチ(ワードが先、ビットが後)。
-    connected(handle.clone()).await;
+    // 先に状態の変化を待つ(古い Connected で素通りしない)。変化が 1 回にまとまっても通る。
+    tokio::time::timeout(Duration::from_secs(5), async {
+        status.changed().await.unwrap();
+        status
+            .wait_for(|s| *s == banto_broker::BrokerConnectionStatus::Connected)
+            .await
+            .unwrap();
+    })
+    .await
+    .unwrap();
     let batch = banto_hub_core::write_path::execute_write_batch(
         &deps,
         &ctx,
