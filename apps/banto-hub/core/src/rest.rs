@@ -1203,7 +1203,15 @@ async fn guard_bundle_recovery(
             && path.starts_with("/api/")
             && !path.starts_with("/api/v1/")
             && !req.headers().contains_key("upgrade");
-        if !recovery && !read_admin {
+        // #1692: DB 登録の execute だけは通し、下流の `db_access` が必ず
+        // 「登録は始めていない」の形で断る（ここの 409 は `outcome` が無く結果不明になる）。
+        // 下流の確認を消すと、再反映待ちの間に登録が走る。
+        let db_execute = req.method() == Method::POST
+            && path
+                .strip_prefix("/api/v1/db-commands/")
+                .and_then(|rest| rest.strip_suffix("/execute"))
+                .is_some_and(|name| !name.is_empty() && !name.contains('/'));
+        if !recovery && !read_admin && !db_execute {
             return (StatusCode::CONFLICT, Json(serde_json::json!({"kind":"reflectionPending","message":"設定の再反映が必要です"}))).into_response();
         }
     }

@@ -272,6 +272,34 @@ async fn command_lan_requires_tls_and_separate_db_grants() {
     assert_eq!(body["correlationId"], "stopped");
 }
 
+/// 本物の待受へ 1 回だけ送り、状態・ヘッダ（小文字）・JSON の本文を生のまま返す。
+async fn raw(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    token: &str,
+    body: &str,
+) -> (u16, String, Value) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).await.unwrap();
+    let (head, body) = reply.split_once("\r\n\r\n").unwrap();
+    let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+    (
+        status,
+        head.to_ascii_lowercase(),
+        serde_json::from_str(body).unwrap(),
+    )
+}
+
 /// #1692: 利用側の SDK（`banto_tagclient::DbClient`）を、本物の待受とルーターにつなぐ。
 /// PostgreSQL には届かない場面（権限なし・版違い・入力不正・受付停止）で、契約の読み方をそろえる。
 #[tokio::test]
@@ -312,7 +340,8 @@ async fn tagclient_reads_the_answers_of_the_real_routes() {
         let endpoint = Endpoint::new(format!("http://{}", server.local_addr())).unwrap();
         DbClient::new(endpoint, DbApiKey::new(secret).unwrap()).unwrap()
     };
-    let writer = client(issue(&env, &active, "writer", &["schema", "execute"]).await);
+    let issue_secret = issue(&env, &active, "writer", &["schema", "execute"]).await;
+    let writer = client(issue_secret.clone());
     let reader = client(issue(&env, &active, "reader", &["schema"]).await);
     let stranger = client(format!("bdb_{}", "0".repeat(64)));
 
@@ -363,4 +392,50 @@ async fn tagclient_reads_the_answers_of_the_real_routes() {
             .await;
         assert_eq!(outcome, expected);
     }
+
+    // 設定の一括適用の再反映待ち。execute だけは「登録は始めていない」の形で断る。
+    env.manager.set_bundle_pending(true);
+    let addr = server.local_addr();
+    let secret = issue_secret.as_str();
+    let (status, headers, body) = raw(addr, "POST", EXECUTE, secret, "{}").await;
+    assert_eq!(status, 503, "{body}");
+    assert!(headers.contains("cache-control: no-store"), "{headers}");
+    assert_eq!(
+        body,
+        json!({"code":"reflection_pending","outcome":"failed","started":false})
+    );
+    let outcome = writer
+        .execute("save_batch", &good, || std::future::ready(true))
+        .await;
+    assert_eq!(outcome, rejected("reflection_pending"));
+    let audited: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM hub_db_audit WHERE category='dataset' AND action='execute'
+          AND result='rejected' AND reason='reflection_pending'",
+    )
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    assert_eq!(audited, 2);
+    // 形の悪いキーは、再反映待ちより先の検査で断る。
+    let (status, _, body) = raw(addr, "POST", EXECUTE, "bdb_short", "{}").await;
+    assert_eq!(status, 401);
+    assert_eq!(
+        body,
+        json!({"code":"unauthorized","outcome":"failed","started":false})
+    );
+    for (method, path) in [
+        ("GET", LIST),
+        ("GET", SCHEMA),
+        ("GET", EXECUTE),
+        ("POST", "/api/v1/datasets/x/rows"),
+    ] {
+        let (status, _, body) = raw(addr, method, path, secret, "").await;
+        assert_eq!(status, 409, "{method} {path}");
+        assert_eq!(body["kind"], "reflectionPending", "{method} {path}: {body}");
+    }
+    env.manager.set_bundle_pending(false);
+    let outcome = writer
+        .execute("save_batch", &good, || std::future::ready(true))
+        .await;
+    assert_eq!(outcome, failed("registration_stopped"));
 }

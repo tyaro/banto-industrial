@@ -150,7 +150,7 @@ async fn command_schema(
         (status=409,body=DbCommandResult,description="duplicate は指定制約の重複。版の不一致・スキーマ変更時は failed"),
         (status=413,body=DbCommandResult,description="要求が 1 MiB 超"),
         (status=422,body=DbCommandResult,description="入力不正"),
-        (status=503,body=DbCommandResult,description="受付停止・実行不可・DB 障害。通信断等で確定不明なら unknown"),
+        (status=503,body=DbCommandResult,description="受付停止・実行不可・DB 障害。設定の再反映待ちは started=false の failed。通信断等で確定不明なら unknown"),
         (status=504,body=DbCommandResult,description="時間切れ。確定不明なら unknown")))]
 async fn command_execute(
     State(manager): State<Arc<CollectorManager>>,
