@@ -4,6 +4,12 @@ banto-industrial のリリースノート。日付は JST。バージョンは [
 
 ## 未リリース
 
+### Hub
+
+修正
+
+- 設定の一括適用の再反映待ちの間の DB 登録（`db-commands/{name}/execute`）は、`outcome` の無い 409 でなく、503 `reflection_pending`（`outcome: failed`・`started: false`）で断ります。登録は始まっていないので、`DbClient` では `Unknown` でなく `Rejected` になります。受付の後、登録を始める前に再反映待ちになった場合は、版と相関 ID の付いた同じコードで断ります（`Failed`）（[契約](docs/hub/db-resources-design.md)、#1692）。
+
 ### banto-tagclient
 
 追加

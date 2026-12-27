@@ -38,6 +38,7 @@ pub(crate) enum CommandError {
     Storage,
     SchemaChanged,
     Stopped,
+    ReflectionPending,
     Duplicate,
     Unknown,
     UnknownTimeout,
@@ -51,7 +52,8 @@ impl CommandError {
             ContractChanged | SchemaChanged | Duplicate => 409,
             Invalid | TooLarge => 422,
             Timeout | UnknownTimeout => 504,
-            Busy | Database | Storage | Stopped | Unknown | ClientDisconnected => 503,
+            Busy | Database | Storage | Stopped | ReflectionPending | Unknown
+            | ClientDisconnected => 503,
         }
     }
     pub(crate) fn code(self) -> &'static str {
@@ -68,6 +70,7 @@ impl CommandError {
             Storage => "audit_unavailable",
             SchemaChanged => "schema_changed",
             Stopped => "registration_stopped",
+            ReflectionPending => "reflection_pending",
             Duplicate => "already_recorded",
         }
     }
@@ -365,6 +368,11 @@ impl Execution {
                         || receipt.epoch != state.epoch
                     {
                         return Err(Stopped);
+                    }
+                    // #1692: 入口の検査の後に再反映待ちになった要求も、登録を始めない。
+                    // `start()` の後は見ず、取得した版と接続で完了させる（§3.3）。
+                    if self.manager.bundle_pending() {
+                        return Err(ReflectionPending);
                     }
                     if Instant::now() >= self.deadline {
                         return Err(Timeout);

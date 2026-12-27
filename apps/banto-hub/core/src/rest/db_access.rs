@@ -29,23 +29,28 @@ pub(super) struct Input {
 pub(super) fn router(manager: Arc<CollectorManager>) -> Router {
     datasets::routes()
         .merge(db_commands::routes())
-        .layer(middleware::from_fn_with_state(manager.pool(), boundary))
+        .layer(middleware::from_fn_with_state(manager.clone(), boundary))
         .with_state(manager)
 }
 
 async fn boundary(
-    State(pool): State<sqlx::SqlitePool>,
+    State(manager): State<Arc<CollectorManager>>,
     request: Request,
     next: middleware::Next,
 ) -> Response {
-    let mut response = dispatch(&pool, request, next).await;
+    let mut response = dispatch(&manager, request, next).await;
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
 }
 
-async fn dispatch(pool: &sqlx::SqlitePool, request: Request, next: middleware::Next) -> Response {
+async fn dispatch(
+    manager: &CollectorManager,
+    request: Request,
+    next: middleware::Next,
+) -> Response {
+    let pool = &manager.pool();
     let deadline = Instant::now() + Duration::from_secs(5);
     let (mut parts, body) = request.into_parts();
     let (command, action) = match parts
@@ -102,6 +107,11 @@ async fn dispatch(pool: &sqlx::SqlitePool, request: Request, next: middleware::N
         } else {
             None
         };
+        // #1692: 再反映待ちの 409 は `rest.rs` の `guard_bundle_recovery` が execute だけ
+        // 通すので、ここで必ず断る。外すと再反映待ちの間に登録が走る。
+        if action == "execute" && manager.bundle_pending() {
+            return Err((StatusCode::SERVICE_UNAVAILABLE, "reflection_pending"));
+        }
         Ok(Input {
             secret,
             body,

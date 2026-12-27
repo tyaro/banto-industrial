@@ -147,6 +147,8 @@ async fn exercise_batch(
     .unwrap();
     concurrent(pg, &app, schema, &secret, version).await;
     through_tagclient(pg, env, schema, &secret, version).await;
+    reflection_pending_after_admission(pg, env, &app, schema, &secret, version).await;
+    reflection_pending_after_start(pg, env, &app, schema, &secret, version).await;
     disconnected(pg, env, schema, &secret, version).await;
     disconnect_during_insert_and_commit(pg, env, schema, &secret, version).await;
     audit_recovery(pg, env, &app, schema, &secret, version).await;
@@ -482,6 +484,131 @@ async fn through_tagclient(
         assert_eq!(row_count(pg, schema).await, before + rows);
     }
     server.stop().await;
+}
+
+/// #1692: 入口を通った後、登録を始める前に再反映待ちになった要求は、版と相関 ID の付いた
+/// failed で断る。`command_state` のロック（先着順）を握る順で、受付の後・開始の前に止める。
+async fn reflection_pending_after_admission(
+    pg: &mut PgConnection,
+    env: &TestEnv,
+    app: &Router,
+    schema: &str,
+    secret: &str,
+    version: &str,
+) {
+    use futures_util::FutureExt;
+    let before = row_count(pg, schema).await;
+    let body = payload(version, "reflecting", "reflecting", 30);
+    let entrance = env.manager.command_state.lock().await;
+    let mut request = Box::pin(call(app, Some(secret), EXECUTE, body.clone()));
+    // 次の順番を列に並べてから今のロックを放すので、1 周で実行タスクが進めるのは
+    // 高々ロック 1 回分。受付の pending の行が見えた周で止めれば、開始はまだ先。
+    let admitted = async move {
+        let mut held = entrance;
+        loop {
+            let mut next = Box::pin(env.manager.command_state.lock());
+            assert!((&mut next).now_or_never().is_none());
+            drop(held);
+            held = next.await;
+            let accepted: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM hub_db_audit
+                 WHERE category='command' AND correlation_id='reflecting' AND result='pending'",
+            )
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+            if accepted == 1 {
+                break held;
+            }
+            // 握ったまま待ち、実行タスクが列に並ぶ時間を与える。
+            sleep(Duration::from_millis(2)).await;
+        }
+    };
+    let held = tokio::select! {
+        response=&mut request=>panic!("受付の前に応答しました: {response:?}"),
+        waited=timeout(Duration::from_secs(4),admitted)=>waited.expect("登録が受け付けられません"),
+    };
+    env.manager.set_bundle_pending(true);
+    drop(held);
+    let (status, result) = request.await;
+    env.manager.set_bundle_pending(false);
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{result}");
+    assert_eq!(
+        result,
+        json!({"contractVersion":version,"correlationId":"reflecting",
+            "outcome":"failed","code":"reflection_pending"})
+    );
+    assert_eq!(row_count(pg, schema).await, before);
+    let (status, summary) = admin_get(&env.router, CONTROL, &env.admin_token).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(summary["enabled"], true);
+    assert_eq!(summary["pending"], 0);
+    assert_eq!(summary["inFlight"], 0);
+    assert_eq!(summary["unresolved"], 0);
+    let record = summary["recent"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["correlationId"] == "reflecting")
+        .unwrap();
+    assert_eq!(record["result"], "failed");
+    assert_eq!(record["reason"], "reflection_pending");
+
+    let (status, result) = call(app, Some(secret), EXECUTE, body).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(row_count(pg, schema).await, before + 1);
+}
+
+/// 開始した登録は、途中で再反映待ちになっても完了させる。
+async fn reflection_pending_after_start(
+    pg: &mut PgConnection,
+    env: &TestEnv,
+    app: &Router,
+    schema: &str,
+    secret: &str,
+    version: &str,
+) {
+    let before = row_count(pg, schema).await;
+    let mut lock = pg.begin().await.unwrap();
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "LOCK TABLE {schema}.private_batches IN ACCESS EXCLUSIVE MODE"
+    )))
+    .execute(&mut *lock)
+    .await
+    .unwrap();
+    let mut request = Box::pin(call(
+        app,
+        Some(secret),
+        EXECUTE,
+        payload(version, "started", "started", 31),
+    ));
+    let waiting = async {
+        loop {
+            let blocked: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM pg_locks
+                WHERE locktype='relation' AND relation=to_regclass($1) AND NOT granted)",
+            )
+            .bind(format!("{schema}.private_batches"))
+            .fetch_one(&mut *lock)
+            .await
+            .unwrap();
+            if blocked {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! {
+        response=&mut request=>panic!("PG のロック待ちの前に応答しました: {response:?}"),
+        waited=timeout(Duration::from_secs(4),waiting)=>waited.expect("PG ロック待ちを観測できません"),
+    }
+    env.manager.set_bundle_pending(true);
+    lock.rollback().await.unwrap();
+    let (status, result) = request.await;
+    env.manager.set_bundle_pending(false);
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(result["outcome"], "success");
+    assert_eq!(row_count(pg, schema).await, before + 1);
 }
 
 async fn disconnected(
