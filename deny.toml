@@ -145,4 +145,5 @@ yanked = "warn"
 # 上がり木から消えたので外した（#1332）。
 ignore = [
     { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained (not a vulnerability). Pulled in by banto-core, the async-opcua fork and banto-hub-core; moving to jiff/time needs changes in banto and the fork. Review by 2027-02-17 (owner decision 2026-11-17)." },
+    { id = "RUSTSEC-2026-0724", reason = "zbus 5 stops reading from D-Bus at a header field it does not know (a local denial of service, Linux only; not in the Windows builds). Used by the desktop apps for notifications and the single instance check. Fixed only in zbus 6.9.0, while the latest tauri-plugin-notification and tauri-plugin-single-instance require zbus 5. Remove when both take zbus 6.9.0 or later. Review by 2027-01-31 (owner decision 2026-12-27)." },
 ]
