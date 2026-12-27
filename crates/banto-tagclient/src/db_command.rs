@@ -342,7 +342,8 @@ pub enum DbRequestError {
     NotZeroOrOne,
     /// [`DbClient::dataset_one`]: the schema cannot be used (a malformed or
     /// repeated name, an unknown type, a missing limit), for example a saved
-    /// copy that was damaged. `name` is the column or argument.
+    /// copy that was damaged. `name` is the column or argument, or `maxRows`,
+    /// `columns` or `args` for their number.
     InvalidSchema {
         name: String,
     },

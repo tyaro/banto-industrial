@@ -29,6 +29,7 @@
 //! form the Hub sends it. Values and the key are never logged, shown by
 //! `Debug` or put into an error.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::ready;
@@ -193,8 +194,8 @@ impl DbClient {
     /// schema's types; `correlation_id` is 1 to 128 ASCII letters, digits,
     /// `-` or `_`. The contract version sent is the schema's.
     ///
-    /// `Ok(None)` means there is no such row and nothing else. Precision,
-    /// scale and maximum bytes of the arguments are the Hub's decision. See
+    /// `Ok(None)` means there is no such row and nothing else. Whether a
+    /// string argument is within its maximum bytes is the Hub's decision. See
     /// the [module doc](self).
     pub async fn dataset_one(
         &self,
@@ -279,23 +280,22 @@ enum Type {
     Timestamp,
 }
 
-/// `None` for a type this crate does not know or a missing limit.
+/// `None` for a type this crate does not know, or for limits the Hub does not
+/// declare for that type.
 fn field_type(field: &DbDatasetField) -> Option<Type> {
-    Some(match field.data_type.as_str() {
-        "bool" => Type::Bool,
-        "int16" => Type::Int16,
-        "int32" => Type::Int32,
-        "int64" => Type::Int64,
-        "decimal" => Type::Decimal {
-            precision: field.precision?,
-            scale: field.scale?,
-        },
-        "float32" => Type::Float32,
-        "float64" => Type::Float64,
-        "string" => Type::String {
-            max_bytes: field.max_bytes?,
-        },
-        "timestamp" => Type::Timestamp,
+    let limits = (field.max_bytes, field.precision, field.scale);
+    Some(match (field.data_type.as_str(), limits) {
+        ("bool", (None, None, None)) => Type::Bool,
+        ("int16", (None, None, None)) => Type::Int16,
+        ("int32", (None, None, None)) => Type::Int32,
+        ("int64", (None, None, None)) => Type::Int64,
+        ("decimal", (None, Some(precision @ 1..=1000), Some(scale))) if scale <= precision => {
+            Type::Decimal { precision, scale }
+        }
+        ("float32", (None, None, None)) => Type::Float32,
+        ("float64", (None, None, None)) => Type::Float64,
+        ("string", (Some(max_bytes @ 1..=65536), None, None)) => Type::String { max_bytes },
+        ("timestamp", (None, None, None)) => Type::Timestamp,
         _ => return None,
     })
 }
@@ -312,6 +312,29 @@ fn check_fields(fields: &[DbDatasetField]) -> std::result::Result<(), DbRequestE
                 name: field.name.clone(),
             });
         }
+    }
+    Ok(())
+}
+
+/// What the Hub requires of a `zeroOrOne` definition: one row, 1 to 200
+/// columns, and one integer or string argument that is not nullable.
+fn check_zero_or_one(schema: &DbDatasetSchema) -> std::result::Result<(), DbRequestError> {
+    let invalid = |name: &str| Err(DbRequestError::InvalidSchema { name: name.into() });
+    if schema.max_rows != 1 {
+        return invalid("maxRows");
+    }
+    if !(1..=200).contains(&schema.columns.len()) {
+        return invalid("columns");
+    }
+    let [argument] = schema.args.as_slice() else {
+        return invalid("args");
+    };
+    let usable = matches!(
+        field_type(argument),
+        Some(Type::Int16 | Type::Int32 | Type::Int64 | Type::String { .. })
+    );
+    if argument.nullable || !usable {
+        return invalid(&argument.name);
     }
     Ok(())
 }
@@ -370,6 +393,7 @@ fn encode(
     }
     check_fields(&schema.args)?;
     check_fields(&schema.columns)?;
+    check_zero_or_one(schema)?;
     if !correlation_id(id) {
         return Err(DbRequestError::InvalidCorrelationId);
     }
@@ -554,12 +578,17 @@ fn decode(value: Value, column: &DbDatasetField) -> Option<DbValue> {
             fits(&text, precision, scale).then_some(DbValue::Decimal(text))?
         }
         (Type::Float32, Value::Number(n)) => {
-            let number = n.as_f64()? as f32;
-            number.is_finite().then_some(DbValue::Float32(number))?
+            let wide = n.as_f64()?;
+            let number = wide as f32;
+            // Neither infinity nor a zero that was not zero.
+            (number.is_finite() && (number != 0.0 || wide == 0.0))
+                .then_some(DbValue::Float32(number))?
         }
         (Type::Float64, Value::Number(n)) => DbValue::Float64(n.as_f64()?),
         (Type::String { max_bytes }, Value::String(text)) => {
-            (text.len() <= max_bytes as usize).then_some(DbValue::String(text))?
+            // PostgreSQL text cannot hold NUL.
+            (text.len() <= max_bytes as usize && !text.contains('\0'))
+                .then_some(DbValue::String(text))?
         }
         (Type::Timestamp, Value::String(text)) => {
             answered_timestamp(&text).then_some(DbValue::Timestamp(text))?
@@ -579,13 +608,26 @@ fn fits(text: &str, precision: u32, scale: u32) -> bool {
         && fraction.len() <= scale as usize
 }
 
-/// As [`timestamp`], but a `zeroOrOne` answer may also carry the year 0
-/// (a leap year, like 2000).
+/// As [`timestamp`], but the day must exist in its month, and a `zeroOrOne`
+/// answer may also carry the year 0 (a leap year, like 2000).
 fn answered_timestamp(text: &str) -> bool {
-    match text.strip_prefix("0000-") {
-        Some(rest) => timestamp(&format!("2000-{rest}")),
-        None => timestamp(text),
+    let text = match text.strip_prefix("0000-") {
+        Some(rest) => Cow::Owned(format!("2000-{rest}")),
+        None => Cow::Borrowed(text),
+    };
+    if !timestamp(&text) {
+        return false;
     }
+    // The shape was checked above: these are digits.
+    let number = |range: std::ops::Range<usize>| text[range].parse::<u32>().unwrap_or(0);
+    let year = number(0..4);
+    let last = match number(5..7) {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    number(8..10) <= last
 }
 
 #[cfg(test)]

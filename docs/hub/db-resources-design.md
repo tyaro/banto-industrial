@@ -239,7 +239,7 @@ pub async fn dataset_one(&self, schema: &DbDatasetSchema, correlation_id: &str, 
 | `Err(Transport)`          | 接続・TLS の失敗、時間切れ、切断                                                         |
 | `Err(Protocol)`           | 読めない・schema と合わない・大きすぎる応答、`code` の無いエラー。行は返さない           |
 
-設定の再反映待ちの 409 は `code` を持たないので、`kind` が `reflectionPending` のときだけ `Rejected`（`reflection_pending`）にする。一覧・schema の失敗は `ErrorKind` で返る（`DatasetsUnsupported`・`DatasetForbidden`・`DatasetUnavailable` など）。引数の `precision`・`scale`・`maxBytes` は Hub が調べる。
+設定の再反映待ちの 409 は `code` を持たないので、`kind` が `reflectionPending` のときだけ `Rejected`（`reflection_pending`）にする。一覧・schema の失敗は `ErrorKind` で返る（`DatasetsUnsupported`・`DatasetForbidden`・`DatasetUnavailable` など）。控えた schema は、Hub の定義の制約（型ごとの `precision`・`scale`・`maxBytes`、1 行、公開列 1〜200、NULL 不可の整数か文字列の引数 1 個）に合わなければ接続前に断る。文字列の引数の値が `maxBytes` に収まるかは Hub が調べる。
 
 ## 7. DB Command（#1580）
 

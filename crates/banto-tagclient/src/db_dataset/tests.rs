@@ -143,6 +143,15 @@ fn the_edges_of_the_hubs_forms_are_accepted() {
         ("c_float32", json!(f64::from(f32::MAX))),
         ("c_float64", json!(f64::MAX)),
         ("c_float64", json!(0.0)),
+        ("c_float32", json!(0.0)),
+        ("c_float32", json!(-0.0)),
+        // The smallest subnormal.
+        ("c_float32", json!(f64::from(f32::from_bits(1)))),
+        ("c_timestamp", json!("2000-02-29T00:00:00Z")),
+        ("c_timestamp", json!("2024-02-29T00:00:00Z")),
+        ("c_timestamp", json!("2026-02-28T00:00:00Z")),
+        ("c_timestamp", json!("2026-01-31T00:00:00Z")),
+        ("c_timestamp", json!("2026-04-30T00:00:00Z")),
     ] {
         let mut row = row();
         row[column] = value.clone();
@@ -193,6 +202,14 @@ fn an_answer_that_does_not_agree_returns_no_row() {
         ("c_timestamp", json!("2026-12-19T01:00:00+09:00")),
         ("c_timestamp", json!("2026-12-19 01:00:00Z")),
         ("c_timestamp", json!(1)),
+        ("c_float32", json!(1e-50)),
+        ("c_float32", json!(-1e-50)),
+        ("c_string", json!("a\u{0}b")),
+        ("c_timestamp", json!("2026-02-31T00:00:00Z")),
+        ("c_timestamp", json!("2026-04-31T00:00:00Z")),
+        ("c_timestamp", json!("2026-02-29T00:00:00Z")),
+        ("c_timestamp", json!("1900-02-29T00:00:00Z")),
+        ("c_timestamp", json!("0000-02-30T00:00:00Z")),
     ] {
         let mut row = row();
         row[column] = value;
@@ -319,6 +336,78 @@ async fn sends_one_exact_request() {
     assert_eq!((seen.connections(), seen.requests()), (1, 1));
 }
 
+fn invalid(name: &str) -> DbRequestError {
+    DbRequestError::InvalidSchema { name: name.into() }
+}
+
+fn many(count: usize) -> Vec<DbDatasetField> {
+    (0..count)
+        .map(|i| field(&format!("c{i}"), "bool", true))
+        .collect()
+}
+
+/// The other side of each limit of a declaration.
+#[test]
+fn declarations_the_hub_can_make_are_accepted() {
+    type Edit = fn(&mut DbDatasetSchema);
+    let edits: [Edit; 6] = [
+        |s| (s.columns[4].precision, s.columns[4].scale) = (Some(1), Some(0)),
+        |s| (s.columns[4].precision, s.columns[4].scale) = (Some(1000), Some(1000)),
+        |s| s.columns[7].max_bytes = Some(1),
+        |s| s.columns[7].max_bytes = Some(65536),
+        |s| s.columns = many(1),
+        |s| s.columns = many(200),
+    ];
+    for edit in edits {
+        let mut schema = schema();
+        edit(&mut schema);
+        assert!(encode(&schema, "r", &args()).is_ok(), "{schema:?}");
+    }
+    for (data_type, value) in [
+        ("int16", DbValue::Int16(1)),
+        ("int32", DbValue::Int32(1)),
+        ("int64", DbValue::Int64(1)),
+        ("string", DbValue::String("1".into())),
+    ] {
+        let mut schema = schema();
+        schema.args = vec![field("a", data_type, false)];
+        assert!(encode(&schema, "r", &[("a".into(), value)]).is_ok());
+    }
+}
+
+/// Argument types that no `zeroOrOne` dataset has (kept for paged ones).
+#[test]
+fn argument_values_of_other_types_are_checked() {
+    let name = || "a".to_owned();
+    for (data_type, value, expected) in [
+        (
+            "decimal",
+            DbValue::Decimal("1e3".into()),
+            DbRequestError::InvalidDecimal { name: name() },
+        ),
+        (
+            "timestamp",
+            DbValue::Timestamp("2026-12-19".into()),
+            DbRequestError::InvalidTimestamp { name: name() },
+        ),
+        (
+            "float32",
+            DbValue::Float32(f32::NAN),
+            DbRequestError::NonFiniteFloat { name: name() },
+        ),
+        (
+            "float64",
+            DbValue::Float64(f64::INFINITY),
+            DbRequestError::NonFiniteFloat { name: name() },
+        ),
+    ] {
+        assert_eq!(
+            check_argument(&field("a", data_type, false), &value),
+            Err(expected)
+        );
+    }
+}
+
 #[tokio::test]
 async fn refused_requests_do_not_connect() {
     let (url, seen) = serve(Then::Silence).await;
@@ -373,6 +462,53 @@ async fn refused_requests_do_not_connect() {
                 name: "number".into(),
             },
         ),
+        (
+            |s| (s.columns[4].precision, s.columns[4].scale) = (Some(0), Some(0)),
+            invalid("c_decimal"),
+        ),
+        (
+            |s| s.columns[4].precision = Some(1001),
+            invalid("c_decimal"),
+        ),
+        (|s| s.columns[4].scale = Some(9), invalid("c_decimal")),
+        (|s| s.columns[4].max_bytes = Some(8), invalid("c_decimal")),
+        (|s| s.columns[7].max_bytes = Some(0), invalid("c_string")),
+        (
+            |s| s.columns[7].max_bytes = Some(65537),
+            invalid("c_string"),
+        ),
+        (|s| s.columns[7].precision = Some(8), invalid("c_string")),
+        (|s| s.columns[7].scale = Some(0), invalid("c_string")),
+        (|s| s.columns[0].max_bytes = Some(1), invalid("c_bool")),
+        (|s| s.columns[1].precision = Some(1), invalid("c_int16")),
+        (|s| s.columns[8].scale = Some(0), invalid("c_timestamp")),
+        (|s| s.max_rows = 0, invalid("maxRows")),
+        (|s| s.max_rows = 2, invalid("maxRows")),
+        (|s| s.columns.clear(), invalid("columns")),
+        (|s| s.columns = many(201), invalid("columns")),
+        (|s| s.args.clear(), invalid("args")),
+        (
+            |s| s.args.push(field("other", "int32", false)),
+            invalid("args"),
+        ),
+        (|s| s.args[0].nullable = true, invalid("number")),
+        (|s| s.args[0].data_type = "bool".into(), invalid("number")),
+        (
+            |s| s.args[0].data_type = "float32".into(),
+            invalid("number"),
+        ),
+        (
+            |s| s.args[0].data_type = "float64".into(),
+            invalid("number"),
+        ),
+        (
+            |s| s.args[0].data_type = "timestamp".into(),
+            invalid("number"),
+        ),
+        (
+            |s| s.args[0] = field("number", "decimal", false),
+            invalid("number"),
+        ),
     ];
     for (edit, expected) in cases {
         let mut schema = schema();
@@ -419,42 +555,15 @@ async fn refused_requests_do_not_connect() {
             Err(DbRowsError::InvalidRequest(expected))
         );
     }
-    for (data_type, value, expected) in [
-        (
-            "decimal",
-            DbValue::Decimal("1e3".into()),
-            DbRequestError::InvalidDecimal { name: name("a") },
-        ),
-        (
-            "timestamp",
-            DbValue::Timestamp("2026-12-19".into()),
-            DbRequestError::InvalidTimestamp { name: name("a") },
-        ),
-        (
-            "float32",
-            DbValue::Float32(f32::NAN),
-            DbRequestError::NonFiniteFloat { name: name("a") },
-        ),
-        (
-            "float64",
-            DbValue::Float64(f64::INFINITY),
-            DbRequestError::NonFiniteFloat { name: name("a") },
-        ),
-        (
-            "string",
-            DbValue::String("x".repeat(MAX_REQUEST_BYTES)),
-            DbRequestError::RequestTooLarge,
-        ),
-    ] {
-        let mut schema = schema();
-        schema.args = vec![field("a", data_type, false)];
-        assert_eq!(
-            client
-                .dataset_one(&schema, "r", &[(name("a"), value)])
-                .await,
-            Err(DbRowsError::InvalidRequest(expected))
-        );
-    }
+    let mut text_argument = schema();
+    text_argument.args = vec![field("a", "string", false)];
+    let huge = DbValue::String("x".repeat(MAX_REQUEST_BYTES));
+    assert_eq!(
+        client
+            .dataset_one(&text_argument, "r", &[(name("a"), huge)])
+            .await,
+        Err(DbRowsError::InvalidRequest(DbRequestError::RequestTooLarge))
+    );
     let error = client.dataset_schema("Bad").await.unwrap_err();
     assert_eq!(error.kind(), ErrorKind::InvalidDatasetName);
     assert_eq!(seen.connections(), 0);
