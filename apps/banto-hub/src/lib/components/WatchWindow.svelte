@@ -25,6 +25,8 @@
 		unknownIdsToReload
 	} from '#lib/watchPopOut.js';
 	import { createTagValueStream } from '#lib/banto/tagValueStream.svelte.js';
+	import { runControl } from '#lib/banto/runControl.svelte.js';
+	import { createTagStopReasonResolver, liveConnectionIds } from '#lib/banto/tagStopReason.js';
 	import {
 		getTagPresence,
 		listCollectionGroups,
@@ -40,8 +42,10 @@
 	let tags = $state<Tag[]>([]);
 	let registryLoaded = $state(false);
 	let registryError = $state(false);
-	// 購読の再開で読み直しが要るのに、まだ成功していない間 true（名前・単位が古いかもしれない）。成功で下ろす。
+	// 読み直しに失敗した、または購読の再開で読み直しが要るのに、まだ成功していない間 true（名前・単位が古いかもしれない）。成功で下ろす。
 	let registryStale = $state(false);
+	// `config_changed` の後、読み直しがまだ成功していない間 true（#1199: 一覧の「無効」を当てにしない）。
+	let configBehind = $state(false);
 
 	let reloadSeq = 0;
 	async function reloadRegistry(): Promise<boolean> {
@@ -59,10 +63,14 @@
 			registryLoaded = true;
 			registryError = false;
 			registryStale = false;
+			configBehind = false;
 			return true;
 		} catch {
-			// 前の一覧を残す（読めていなければ行は出ない）。
-			if (seq === reloadSeq) registryError = true;
+			// 前の一覧を残す（読めていなければ行は出ない）。失敗は成功するまで周期で再試行する。
+			if (seq === reloadSeq) {
+				registryError = true;
+				registryStale = true;
+			}
 			return false;
 		}
 	}
@@ -140,6 +148,29 @@
 
 	const tagById = $derived(new Map(tags.map((t) => [t.id, t])));
 	const nameOf = $derived(externalNameResolver(connections, groups));
+
+	// #1199: 収集の状態（品質の「停止中」「無効」の判定）。この窓には運転バーが無いので自分で
+	// 借りる。IPC が無いので、ローカルシェルの切替の状態は取らない。
+	runControl.localShell = false;
+	$effect(() => runControl.acquire());
+	const runStatus = $derived(runControl.statusFailed ? null : runControl.status);
+	const collectionState = $derived(runStatus?.collection_state ?? null);
+	// 文字列にして、状態の周回（3 秒）のたびに行を作り直さないようにする。
+	// `null` は状態が不明で、空文字（読んでいる接続が無い）と区別する。
+	const liveKey = $derived(
+		runStatus === null ? null : liveConnectionIds(runStatus.connections).join(',')
+	);
+	const registryFresh = $derived(!configBehind && !registryStale && !registryError);
+	const stopReasonOf = $derived(
+		createTagStopReasonResolver({
+			connections,
+			groups,
+			collectionState,
+			liveConnectionIds:
+				liveKey === null ? null : liveKey === '' ? [] : liveKey.split(',').map(Number),
+			registryFresh
+		})
+	);
 	const subscribeIds = $derived(watchIds.flatMap((id) => (tagById.has(id) ? [id] : [])));
 	const stream = createTagValueStream({
 		treeFilter: () => ({ type: 'all' }),
@@ -150,8 +181,15 @@
 		// 別の所で設定が変わった: 消えたタグの最後の値を残さないよう購読し直し、タグ一覧と見張りの一覧を読み直す。
 		onConfigChanged: () => {
 			stream.resubscribe();
+			configBehind = true;
 			void reloadRegistry();
 			watchStore.retryNow();
+		},
+		// #1199: つながるまでの間の `config_changed` は届かないので、読み直すまで一覧を当てにしない。
+		// 購読し直しは、つながった直後のスナップショットがあるので要らない。
+		onNoticeGap: () => {
+			configBehind = true;
+			void reloadRegistry();
 		}
 	});
 	// 購読が止まっている間（見張りが空など）はソケットも閉じていて、その間の config_changed（タグの名前・単位の変更）
@@ -167,7 +205,7 @@
 			retryStaleReload();
 		}
 	});
-	// 再開時の読み直しが失敗したら、成功するまで周期のタイマーで再試行する（二重に走らせない）。
+	// 読み直しが失敗したら、成功するまで周期のタイマーで再試行する（二重に走らせない）。
 	let staleReloading = false;
 	function retryStaleReload(): void {
 		if (!shouldRetryStaleReload(registryStale, staleReloading)) return;
@@ -184,7 +222,8 @@
 			nameOf,
 			values: stream.values,
 			mode: stream.mode,
-			isFlashing: (key) => stream.isFlashing(key)
+			isFlashing: (key) => stream.isFlashing(key),
+			stopReasonOf
 		})
 	);
 </script>

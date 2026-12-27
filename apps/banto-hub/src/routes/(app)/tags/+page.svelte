@@ -82,7 +82,8 @@
 		tagValueTime,
 		tagValueTimeSortKey
 	} from '#lib/banto/tagValueCells.js';
-	import { UNVERIFIED_LABEL, UNVERIFIED_TITLE } from '#lib/banto/monitorStreamView.js';
+	import { createTagStopReasonResolver, liveConnectionIds } from '#lib/banto/tagStopReason.js';
+	import { runControl } from '#lib/banto/runControl.svelte.js';
 	import {
 		MISSING_TREE_TARGET_MESSAGE,
 		parseFocus,
@@ -713,6 +714,13 @@
 	 * 成功時にのみ `null` に戻す。
 	 */
 	let loadError = $state<string | null>(null);
+	/**
+	 * #1199: ほかの所の設定変更の知らせ（`config_changed`）の後、読み直しがまだ成功して
+	 * いない間 true（保留・読み直し中・失敗）。その間は一覧の「無効」を当てにしない。
+	 * 通し番号は `reload()` を呼ぶ `$effect` の依存にしないよう、状態にしない。
+	 */
+	let configBehind = $state(false);
+	let configNoticeSeq = 0;
 
 	/**
 	 * T18-3e（docs/hub/banto-hub-t18-design.md「T18-3e BantoGrid セル編集/TSV貼付
@@ -824,6 +832,7 @@
 	 */
 	async function reload(opts: { skipApplyIf?: () => boolean } = {}): Promise<boolean> {
 		loading = true;
+		const seenNotice = configNoticeSeq;
 		try {
 			const [nextGroups, nextConnections, nextTags] = await Promise.all([
 				listCollectionGroups(),
@@ -836,6 +845,7 @@
 			tags = nextTags;
 			registryLoaded = true;
 			loadError = null;
+			configBehind = seenNotice !== configNoticeSeq;
 			// T18-3b: 再取得で消えた（削除された等の）タグの選択を掃除する -
 			// 存在しない id を選択集合に残すと、一括操作の対象件数表示や
 			// summarizeBulkChange の計算が古い/存在しない行を含んでしまう。
@@ -3567,7 +3577,9 @@
 		treeFilter: () => treeFilter,
 		connections: () => connections,
 		groups: () => groups,
-		onConfigChanged: () => scheduleConfigChangedReload()
+		onConfigChanged: () => noteConfigChanged(),
+		// #1199: つながるまでの間の知らせは届かないので、変わったものとして読み直す。
+		onNoticeGap: () => noteConfigChanged()
 	});
 
 	// --- #1254: 値を見張る窓（追加パネル `watch`） ---------------------------------
@@ -3645,8 +3657,32 @@
 		onConfigChanged: () => {
 			watchStream.resubscribe();
 			watchStore.retryNow();
-		}
+			noteConfigChanged();
+		},
+		// ツリーの購読と同時に戻っても、読み直しは debounce で 1 回になる。
+		onNoticeGap: () => noteConfigChanged()
 	});
+	// #1199: 無効・収集停止の判定（表・書き込み欄・見張りで共有）。状態はヘッダーの運転バーが
+	// 周期で読んでいるものを使う。取得に失敗している間は使わない。
+	const runStatus = $derived(runControl.statusFailed ? null : runControl.status);
+	const collectionState = $derived(runStatus?.collection_state ?? null);
+	// 文字列にして、状態の周回（3 秒）のたびに全行の判定を作り直さないようにする。
+	// `null` は状態が不明で、空文字（読んでいる接続が無い）と区別する。
+	const liveKey = $derived(
+		runStatus === null ? null : liveConnectionIds(runStatus.connections).join(',')
+	);
+	const registryFresh = $derived(!configBehind && loadError === null);
+	const stopReasonOf = $derived(
+		createTagStopReasonResolver({
+			connections,
+			groups,
+			collectionState,
+			liveConnectionIds:
+				liveKey === null ? null : liveKey === '' ? [] : liveKey.split(',').map(Number),
+			registryFresh
+		})
+	);
+
 	// 行の組み立て（一覧を読む前は出さない・一覧に無い id は「確かめられない」の行・値は ID で引く）は
 	// `buildWatchRowViews`（別ウィンドウの `/panel/watch` と共有）。名前は一覧の名前（改名は読み直しで反映）。
 	const watchRows = $derived.by((): WatchRowView[] =>
@@ -3657,7 +3693,8 @@
 			nameOf: externalNameForTag,
 			values: watchStream.values,
 			mode: watchStream.mode,
-			isFlashing: (key) => watchStream.isFlashing(key)
+			isFlashing: (key) => watchStream.isFlashing(key),
+			stopReasonOf
 		})
 	);
 
@@ -3790,6 +3827,12 @@
 		});
 		if (applied) externalConfigChanged = false;
 		else if (skipped) externalConfigChanged = true;
+	}
+
+	function noteConfigChanged(): void {
+		configNoticeSeq += 1;
+		configBehind = true;
+		scheduleConfigChangedReload();
 	}
 
 	function scheduleConfigChangedReload(): void {
@@ -6055,7 +6098,13 @@
 	 */
 	/** #1255: 1 行の値・品質の表示（タグモニタと同じ `monitorCellDisplay` を通す）。 */
 	function qualityCell(row: Tag) {
-		return tagValueCell(valueStream.values, externalNameForTag(row), row.unit, valueStream.mode);
+		return tagValueCell(
+			valueStream.values,
+			externalNameForTag(row),
+			row.unit,
+			valueStream.mode,
+			stopReasonOf(row)
+		);
 	}
 
 	function valueCellText(row: Tag): string {
@@ -7325,6 +7374,7 @@
 				current={{
 					value: writeCell.value,
 					quality: writeCell.qualityLabel,
+					qualityTitle: writeCell.qualityTitle,
 					time: tagValueTime(valueStream.values, externalNameForTag(selected), valueStream.mode)
 				}}
 				showHistoryLink={isAdmin(sessionStore.role)}
@@ -7775,7 +7825,7 @@
 					</span>
 					{#if externalConfigChanged}
 						<span class="stream-status status-warning" data-testid="tag-config-changed">
-							<span class="stream-status-text">ほかの所で設定が変わりました</span>
+							<span class="stream-status-text">設定が変わった可能性があります</span>
 							<button
 								type="button"
 								class="tool-button"
@@ -8553,7 +8603,7 @@
 	<span
 		class="value-cell quality-{cell.qualityClass}"
 		data-testid="tag-quality-cell"
-		title={cell.qualityLabel === UNVERIFIED_LABEL ? UNVERIFIED_TITLE : undefined}
+		title={cell.qualityTitle}
 	>
 		{cell.qualityLabel}
 	</span>
@@ -9574,7 +9624,8 @@
 		font-weight: 600;
 	}
 
-	.value-cell.quality-stale {
+	.value-cell.quality-stale,
+	.value-cell.quality-inactive {
 		color: var(--banto-text-muted);
 	}
 

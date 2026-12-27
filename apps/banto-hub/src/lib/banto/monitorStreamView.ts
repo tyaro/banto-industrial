@@ -27,6 +27,7 @@
  * を受けたら解く（拒否されたままの間は、接続し直しても `data` が来ないので解けない）。
  * 状態の行の「再接続」ボタン（`resumable`）で購読し直せる。
  */
+import type { TagStopReason } from './tagStopReason';
 import type { StreamCloseAction } from './streamClose';
 
 export type StreamHalt = Exclude<StreamCloseAction, { kind: 'reconnect' }>;
@@ -111,6 +112,42 @@ export function streamViewReducer(state: StreamViewState, event: StreamViewEvent
 	}
 }
 
+/** 接続を始めてから開くまでがこれを超えたら、その間の知らせを取り逃したとみなす。 */
+export const SLOW_OPEN_MS = 2000;
+
+/**
+ * 購読がつながるまでに、知らせの空白があったかの判定（#1199）。つながっていない間の
+ * `config_changed` は届かないので、呼び出し側が一覧を読み直すために使う。最初の接続でも、
+ * つながった後の再接続でも、開く前に切断・失敗の知らせがあったか、`start()` から開くまでが
+ * {@link SLOW_OPEN_MS} を超えたら空白ありとする。速い接続を数えないのは、一覧を毎回 2 度
+ * 読んだり、編集を始めた人に「読み直す」を出したりしないため。
+ * 切れたままこちらから閉じた場合は、次の接続で数える。
+ */
+export function createNoticeGapTracker(now: () => number = () => performance.now()): {
+	/** こちらから接続を始めた。 */
+	start: () => void;
+	/** 接続の状態の知らせ。空白の後につながったら `true`。 */
+	status: (connected: boolean) => boolean;
+} {
+	let startedAt: number | null = null;
+	let failed = false;
+	return {
+		start() {
+			startedAt = now();
+		},
+		status(connected) {
+			if (!connected) {
+				failed = true;
+				return false;
+			}
+			const gap = failed || (startedAt !== null && now() - startedAt > SLOW_OPEN_MS);
+			failed = false;
+			startedAt = null;
+			return gap;
+		}
+	};
+}
+
 export type CellDisplayMode = 'live' | 'awaitingSnapshot' | 'halted';
 
 export function cellDisplayMode(state: StreamViewState): CellDisplayMode {
@@ -131,10 +168,12 @@ export interface MonitorCellRow {
 export interface MonitorCellDisplay {
 	/** 値の列に出す文字列。 */
 	value: string;
-	/** 色分けの区分（`good` / `bad` / `stale` / `unverified`）。 */
-	qualityClass: 'good' | 'bad' | 'stale' | 'unverified';
+	/** 色分けの区分（`good` / `bad` / `stale` / `unverified` / `inactive`）。 */
+	qualityClass: 'good' | 'bad' | 'stale' | 'unverified' | 'inactive';
 	/** 品質の列に出す文字列。 */
 	qualityLabel: string;
+	/** 品質のセルの `title`（説明があるときだけ）。 */
+	qualityTitle?: string;
 }
 
 const QUALITY_LABELS: Readonly<Record<string, string>> = {
@@ -151,6 +190,12 @@ export const UNVERIFIED_LABEL = '未確認';
 /** 「未確認」の説明（品質のセルの `title`）。 */
 export const UNVERIFIED_TITLE =
 	'未確認 = Hub の起動後に、まだ一度も実機から良好な品質の値を受けていない状態（収集開始後の不良とは別）';
+
+/** わざと止めている理由（{@link TagStopReason}）の品質の列の文字列。 */
+const STOP_REASON_LABELS: Readonly<Record<TagStopReason['kind'], string>> = {
+	disabled: '無効',
+	stopped: '停止中'
+};
 
 export function qualityLabel(q: string): string {
 	return Object.hasOwn(QUALITY_LABELS, q) ? QUALITY_LABELS[q] : q;
@@ -169,17 +214,36 @@ export function formatValue(row: MonitorCellRow): string {
 	return row.unit ? `${row.v} ${row.unit}` : String(row.v);
 }
 
-export function monitorCellDisplay(row: MonitorCellRow, mode: CellDisplayMode): MonitorCellDisplay {
+export function monitorCellDisplay(
+	row: MonitorCellRow,
+	mode: CellDisplayMode,
+	stopReason: TagStopReason | null = null
+): MonitorCellDisplay {
 	switch (mode) {
-		case 'live':
+		case 'live': {
+			const reason = row.q === 'bad' ? stopReason : null;
 			if (row.unverified && row.q !== 'good') {
-				return { value: '--', qualityClass: 'unverified', qualityLabel: UNVERIFIED_LABEL };
+				return {
+					value: '--',
+					qualityClass: 'unverified',
+					qualityLabel: UNVERIFIED_LABEL,
+					qualityTitle: reason ? `${UNVERIFIED_TITLE}。${reason.title}` : UNVERIFIED_TITLE
+				};
+			}
+			if (reason) {
+				return {
+					value: '--',
+					qualityClass: 'inactive',
+					qualityLabel: STOP_REASON_LABELS[reason.kind],
+					qualityTitle: reason.title
+				};
 			}
 			return {
 				value: formatValue(row),
 				qualityClass: qualityClass(row.q),
 				qualityLabel: qualityLabel(row.q)
 			};
+		}
 		case 'awaitingSnapshot':
 			return { value: '--', qualityClass: 'stale', qualityLabel: qualityLabel('stale') };
 		case 'halted':

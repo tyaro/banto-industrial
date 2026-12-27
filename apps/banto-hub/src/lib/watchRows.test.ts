@@ -27,7 +27,8 @@ describe('buildWatchRowViews', () => {
 		nameOf: (t: WatchRowTag) => `n.${t.name}`,
 		values: new Map<string, RowValue>(),
 		mode: 'live' as const,
-		isFlashing: () => false
+		isFlashing: () => false,
+		stopReasonOf: () => null
 	};
 
 	it('一覧を読む前は行を出さない', () => {
@@ -46,5 +47,29 @@ describe('buildWatchRowViews', () => {
 		});
 		expect(rows[0]).toEqual({ id: 2, unverified: true });
 		expect(rows[1]).toMatchObject({ id: 1, name: 'n.t1', flashing: true });
+	});
+
+	it('わざと止めているタグは、表と同じ理由と説明を出す', () => {
+		const rows = buildWatchRowViews({
+			...base,
+			ids: [1, 2],
+			loaded: true,
+			tagById: new Map([
+				[1, tag(1)],
+				[2, tag(2)]
+			]),
+			values: new Map<string, RowValue>([
+				[tagIdValueKey(1), { v: null, q: 'bad', t: 1 }],
+				[tagIdValueKey(2), { v: null, q: 'bad', t: 1 }]
+			]),
+			stopReasonOf: (t) => (t.id === 1 ? { kind: 'stopped', title: '収集を停止しています' } : null)
+		});
+		expect(rows[0]).toMatchObject({
+			value: '--',
+			qualityClass: 'inactive',
+			qualityLabel: '停止中',
+			qualityTitle: '収集を停止しています'
+		});
+		expect(rows[1]).toMatchObject({ qualityClass: 'bad', qualityLabel: '不良' });
 	});
 });

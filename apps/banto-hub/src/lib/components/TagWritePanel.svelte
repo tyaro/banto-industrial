@@ -51,7 +51,7 @@
 	interface Props {
 		tagId: number;
 		/** 現在値の表示（購読の値。送った値では更新しない）。 */
-		current: { value: string; quality: string; time: string };
+		current: { value: string; quality: string; qualityTitle?: string; time: string };
 		/** 履歴（`/write-audit`）へのリンクを出すか（管理者だけ）。 */
 		showHistoryLink: boolean;
 	}
@@ -345,7 +345,9 @@
 				</dd>
 			{/if}
 			<dt>現在値</dt>
-			<dd data-testid="tag-write-current">{current.value}（{current.quality}）</dd>
+			<dd data-testid="tag-write-current" title={current.qualityTitle}>
+				{current.value}（{current.quality}）
+			</dd>
 			<dt>更新時刻</dt>
 			<dd>{current.time}</dd>
 		</dl>

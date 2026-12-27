@@ -34,6 +34,7 @@ import type { MonitorTreeFilter } from './monitorFilter';
 import { keyValuesById, replaceOrMergeTagValues, type RowValue } from './monitorValues';
 import {
 	cellDisplayMode,
+	createNoticeGapTracker,
 	initialStreamView,
 	monitorColumnLabels,
 	streamStatusLine,
@@ -71,6 +72,14 @@ export interface TagValueStreamSources {
 	 * 一覧を読み直すかは呼び出し側が決める（編集の途中を巻き込まないため）。
 	 */
 	onConfigChanged?: () => void;
+	/**
+	 * 知らせが届かない間があった後につながった（#1199）。切れた後の再接続のほか、
+	 * 最初の接続が失敗の後や遅れて開いた場合も呼ぶ（`createNoticeGapTracker`）。その間の
+	 * `config_changed` は届かないので、一覧が古いかもしれない。次のスナップショットより
+	 * 前に呼ぶ。こちらから閉じていた間（`enabled` が false）は数えないので、呼び出し側が
+	 * 自分で補う。
+	 */
+	onNoticeGap?: () => void;
 }
 
 export interface TagValueStream {
@@ -131,6 +140,12 @@ export function createTagValueStream(sources: TagValueStreamSources): TagValueSt
 	let resubscribeSocket: (() => void) | null = null;
 	let resumeSocket: (() => void) | null = null;
 
+	// effect の作り直し（`enabled` の切替）をまたいで覚える。
+	const noticeGap = createNoticeGapTracker();
+	// 真偽が変わったときだけ effect を作り直す。`enabled` が読む一覧の読み直しのたびに
+	// 接続し直すと、開くのが遅い間は「読み直し→接続し直し」が繰り返される。
+	const enabled = $derived(sources.enabled?.() ?? true);
+
 	/** 読み書きする effect が自分を起こし続けないよう、`view` を依存に加えない。 */
 	function dispatch(event: StreamViewEvent): void {
 		untrack(() => {
@@ -139,7 +154,8 @@ export function createTagValueStream(sources: TagValueStreamSources): TagValueSt
 	}
 
 	$effect(() => {
-		if (!(sources.enabled?.() ?? true)) return;
+		if (!enabled) return;
+		noticeGap.start();
 		// 片付けた接続の遅れた知らせで、表示の状態・値を変えないための印。
 		let alive = true;
 		const { disconnect, resubscribe, resume } = connectTagStream(
@@ -174,6 +190,8 @@ export function createTagValueStream(sources: TagValueStreamSources): TagValueSt
 				},
 				onStatusChange: (connected, closeCode) => {
 					if (!alive) return;
+					// 表示の状態を進める（＝値を受け始める）前に知らせる。
+					if (noticeGap.status(connected)) sources.onNoticeGap?.();
 					dispatch(connected ? { type: 'connected' } : { type: 'disconnected', code: closeCode });
 				},
 				probeSession: probeSessionAfterReconnectFailures,

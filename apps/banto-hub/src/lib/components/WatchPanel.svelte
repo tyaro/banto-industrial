@@ -17,8 +17,9 @@
 		/** 完全な外部名（`{接続}.{グループ}.{タグ}`）。 */
 		name: string;
 		value: string;
-		qualityClass: 'good' | 'bad' | 'stale' | 'unverified';
+		qualityClass: 'good' | 'bad' | 'stale' | 'unverified' | 'inactive';
 		qualityLabel: string;
+		qualityTitle?: string;
 		time: string;
 		/** 値・品質が変わった直後（700ms の強調）。 */
 		flashing: boolean;
@@ -162,7 +163,11 @@
 								<td class="nowrap value quality-{row.qualityClass}" data-testid="watch-value">
 									{row.value}
 								</td>
-								<td class="nowrap quality-{row.qualityClass}" data-testid="watch-quality">
+								<td
+									class="nowrap quality-{row.qualityClass}"
+									data-testid="watch-quality"
+									title={row.qualityTitle}
+								>
 									{row.qualityLabel}
 								</td>
 								<td class="nowrap">{row.time}</td>
@@ -275,7 +280,8 @@
 		color: var(--banto-danger);
 		font-weight: 600;
 	}
-	.quality-stale {
+	.quality-stale,
+	.quality-inactive {
 		color: var(--banto-text-muted);
 	}
 	.quality-unverified {
