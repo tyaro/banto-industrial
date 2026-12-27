@@ -953,4 +953,93 @@ test.describe.serial('banto-hub タグ登録のドックの枠 (#1253)', () => {
 		}
 		await clearSavedLayout();
 	});
+
+	/** 保存値の木の右（属性）を、中央の左か上へ単独で動かした保存値にする。 */
+	function moveRight(raw: string, place: 'left' | 'top'): string {
+		type Node = { type: string; id: string; children?: Node[]; sizes?: number[] };
+		const value = JSON.parse(raw) as { layout: { docked: Node } };
+		let right: Node | undefined;
+		const take = (node: Node): void => {
+			const index = node.children?.findIndex((child) => child.id === 'right') ?? -1;
+			if (index >= 0) {
+				right = node.children!.splice(index, 1)[0];
+				node.sizes!.splice(index, 1);
+				const total = node.sizes!.reduce((a, b) => a + b, 0);
+				node.sizes = node.sizes!.map((size) => size / total);
+			}
+			node.children?.forEach(take);
+		};
+		take(value.layout.docked);
+		expect(right).toBeDefined();
+		const put = (node: Node): boolean => {
+			const index = node.children?.findIndex((child) => child.id === 'center') ?? -1;
+			if (index < 0) return node.children?.some(put) ?? false;
+			node.children![index] = {
+				type: 'split',
+				id: 'e2e-moved-right',
+				...{ direction: place === 'left' ? 'row' : 'column' },
+				children: [right!, node.children![index]],
+				sizes: [0.4, 0.6]
+			};
+			return true;
+		};
+		expect(put(value.layout.docked)).toBe(true);
+		return JSON.stringify(value);
+	}
+
+	test('19. 中央の左や上へ単独で動かした属性は、中間の幅でも畳まず、配置を書かない（#1199）', async () => {
+		/** 属性が中央の左（上）に見えていて、帯に無い。 */
+		async function expectMovedRight(place: 'left' | 'top'): Promise<void> {
+			await expectRightOpen();
+			const note = (await attributeNote().boundingBox())!;
+			const list = (await page.locator('.list-pane').boundingBox())!;
+			if (place === 'left') expect(note.x + note.width).toBeLessThanOrEqual(list.x + 1);
+			else expect(note.y + note.height).toBeLessThanOrEqual(list.y + 1);
+		}
+
+		try {
+			for (const place of ['left', 'top'] as const) {
+				await test.step(place, async () => {
+					// 広い幅で既定の配置を保存させ、その値の属性を動かして入れ直す。
+					await page.setViewportSize(WIDE);
+					await clearSavedLayout();
+					await openTags();
+					const saving = dockSetting('PUT');
+					await resetLayout();
+					expect((await saving).ok()).toBe(true);
+					const value = moveRight((await savedLayout())!, place);
+					const put = await page.request.put(DOCK_SETTING, {
+						headers: authedHeaders,
+						data: { value }
+					});
+					expect(put.ok(), await put.text()).toBe(true);
+					await page.evaluate(() => {
+						for (const key of Object.keys(localStorage)) {
+							if (key.startsWith('banto.dock.v2.tags:')) localStorage.removeItem(key);
+						}
+					});
+
+					const puts = await layoutPutsDuring(async () => {
+						// 中間の幅で開き直す。
+						await page.setViewportSize(SCALED_125);
+						await openTags();
+						await expectMovedRight(place);
+						// 広い幅で開いて狭める。
+						await page.setViewportSize(WIDE);
+						await openTags();
+						await expectMovedRight(place);
+						await page.setViewportSize(SCALED_125);
+						await expect(treeToggle()).toBeVisible();
+						await page.waitForTimeout(800);
+						await expectMovedRight(place);
+					});
+					expect(puts).toEqual([]);
+					expect(await savedLayout()).toBe(value);
+				});
+			}
+		} finally {
+			await page.setViewportSize(WIDE);
+		}
+		await clearSavedLayout();
+	});
 });

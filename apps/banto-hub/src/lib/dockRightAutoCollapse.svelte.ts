@@ -4,8 +4,9 @@
  * 1366×768・125%（CSS で約 1093×614）では、編集していないときも案内だけの右が場所を取り、
  * 一覧が狭くなるため。900px 以下は部品の狭い表示が受け持ち、ここでは触らない。
  *
- * - 畳むのは、右が普通にドッキングされて開いていて、編集中でないときだけ。利用者が閉じた・
- *   折りたたんだ・帯にした・浮かせた・タブの組に入れた右には触らない。
+ * - 畳むのは、右が中央と同じ横の並びの右端に普通にドッキングされて開いていて、編集中でない
+ *   ときだけ。利用者が閉じた・折りたたんだ・帯にした・浮かせた・タブの組に入れた・
+ *   左や上や下などへ動かした右には触らない。
  * - 編集を始めると、ページの `revealRightPane` が元の場所へ戻す。閉じるとまた畳む。
  * - 利用者が開いた（帯のピン・「属性」・「表示」）ら、中間の幅を出るまで畳まない。操作ごとに
  *   印を付けず、「ページが動かしていないのに、開いていなかった右が開いた」ことで見分ける。
@@ -30,6 +31,8 @@ export const RIGHT_COLLAPSE_BELOW_WIDTH = 1200;
 
 /** 右（属性）のパネルの id（部品の `THREE_PANE_IDS.right`）。 */
 const RIGHT = 'right';
+/** 中央（一覧）のパネルの id（部品の `THREE_PANE_IDS.center`）。 */
+const CENTER = 'center';
 
 export type WidthZone = 'narrow' | 'middle' | 'wide';
 
@@ -39,11 +42,30 @@ export function widthZone(width: number): WidthZone {
 	return width <= NARROW_MAX_WIDTH ? 'narrow' : 'middle';
 }
 
-/** 右が単独の区画としてドッキングされ、開いているか（タブの組の中・折りたたみは偽）。 */
+/** 部分木に中央のパネルがあるか（タブの組の中も含む）。 */
+function hasCenter(node: DockNode): boolean {
+	if (node.type === 'panel') return node.id === CENTER;
+	return node.children.some(hasCenter);
+}
+
+/**
+ * 右が単独の区画として、中央と同じ横の並びの右端にドッキングされ、開いているか。
+ * タブの組の中・折りたたみ・利用者が中央の左や上下、画面の左端や上下の端へ動かした配置は偽。
+ */
 export function isRightPlainlyDocked(layout: DockLayout): boolean {
 	const visit = (node: DockNode | null): boolean => {
-		if (node?.type === 'panel') return node.id === RIGHT && node.collapsed !== true;
-		return node?.type === 'split' && node.children.some(visit);
+		if (node?.type !== 'split') return false;
+		const last = node.children.at(-1);
+		if (
+			node.direction === 'row' &&
+			last?.type === 'panel' &&
+			last.id === RIGHT &&
+			last.collapsed !== true &&
+			node.children.slice(0, -1).some(hasCenter)
+		) {
+			return true;
+		}
+		return node.children.some(visit);
 	};
 	return visit(layout.docked);
 }

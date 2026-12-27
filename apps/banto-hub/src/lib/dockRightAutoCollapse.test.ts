@@ -188,6 +188,67 @@ describe('RightAutoCollapse', () => {
 		}
 	});
 
+	type Dock = ReturnType<typeof createDockState>;
+	const movedAway: [string, (dock: Dock) => void][] = [
+		['中央の左', (dock) => dock.dockExisting('right', 'center', 'left')],
+		['中央の上', (dock) => dock.dockExisting('right', 'center', 'top')],
+		['中央の下', (dock) => dock.dockExisting('right', 'center', 'bottom')],
+		['左端', (dock) => dock.dockExistingAtEdge('right', 'left')],
+		['上端', (dock) => dock.dockExistingAtEdge('right', 'top')],
+		['下端', (dock) => dock.dockExistingAtEdge('right', 'bottom')]
+	];
+
+	const moved = (move: (dock: Dock) => void): DockLayout => {
+		const dock = createDockState(defaultLayout());
+		move(dock);
+		expect(saved(dock.layout)).not.toBe(saved(defaultLayout()));
+		return JSON.parse(saved(dock.layout)).layout as DockLayout;
+	};
+
+	it.each(movedAway)('利用者が単独で動かした右は畳まない（%s）', (_name, move) => {
+		const layout = moved(move);
+		const before = saved(layout);
+		for (const width of [1093, 1280]) {
+			const t = setup({ width, layout });
+			t.set({ width: 1093 });
+			expect(t.collapse.collapsed).toBe(false);
+			expect(saved(t.dock.layout)).toBe(before);
+			expect(t.commits).toEqual([]);
+		}
+	});
+
+	it.each(movedAway)(
+		'中間の幅で開いた右を動かした後は、編集の開閉でも再読込でも畳まない（%s）',
+		(_name, move) => {
+			const t = setup();
+			t.collapse.open();
+			move(t.dock);
+			t.collapse.step();
+			const before = saved(t.dock.layout);
+			t.set({ editing: true });
+			t.set({ editing: false });
+			expect(t.collapse.collapsed).toBe(false);
+			expect(saved(t.dock.layout)).toBe(before);
+
+			const reloaded = setup({ layout: JSON.parse(before).layout as DockLayout });
+			reloaded.set({ editing: true });
+			reloaded.set({ editing: false });
+			expect(reloaded.collapse.collapsed).toBe(false);
+			expect(saved(reloaded.dock.layout)).toBe(before);
+		}
+	);
+
+	it.each<[string, (dock: Dock) => void]>([
+		['既定', () => {}],
+		['ツリーを隠した', (dock) => dock.dismiss('left')],
+		['画面の右端へ動かした', (dock) => dock.dockExistingAtEdge('right', 'right')]
+	])('右端の列にある右は、中間の幅で読み込むと畳む（%s）', (_name, arrange) => {
+		const dock = createDockState(defaultLayout());
+		arrange(dock);
+		const t = setup({ layout: JSON.parse(saved(dock.layout)).layout as DockLayout });
+		expect(t.collapse.collapsed).toBe(true);
+	});
+
 	it('畳んだ右を利用者が動かした後は、その配置をそのまま渡す', async () => {
 		const t = setup();
 		t.collapse.open();
