@@ -829,8 +829,44 @@ async fn startup_stays_stopped_with_an_open_case_or_a_failed_audit() {
         .unwrap();
     let (m, resumed) = restart(&m).await;
     assert_eq!(resumed, Err(Error::Conflict));
-    assert_eq!(command_status(&m).await.unwrap()["enabled"], false);
-    assert!(matches!(begin(&m, &c, "batch-1").await, Err(Stopped)));
+    expect_stopped_without_mark(&m, &c).await;
+    assert!(!saved_mark(&m).await);
+    let state = command_status(&m).await.unwrap();
+    assert_eq!(state["stopUnsaved"], false);
+
+    // 調査を閉じて再起動しても、管理者が再開するまで戻らない。
+    let case = state["investigations"][0]["id"].as_i64().unwrap();
+    close_investigation(&m, "admin", case, resolution(false))
+        .await
+        .unwrap();
+    let (m, resumed) = restart(&m).await;
+    assert_eq!(resumed, Ok(false));
+    expect_stopped_without_mark(&m, &c).await;
+    assert_eq!(resume_with_mark(&m).await["enabled"], true);
+    begin(&m, &c, "batch-2").await.unwrap();
+
+    // 印を外す書込みが失敗しても、停止のまま。
+    let (m, c) = setup_automatic().await;
+    let db = m.pool();
+    open_investigation(&m, "admin", report("line1", None))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE hub_db_command_control SET auto_resume=1")
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::raw_sql(
+        "CREATE TRIGGER keep_mark BEFORE UPDATE ON hub_db_command_control WHEN NEW.auto_resume=0
+        BEGIN SELECT RAISE(ABORT,'full'); END",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let (m, resumed) = restart(&m).await;
+    assert_eq!(resumed, Err(Error::Storage));
+    expect_stopped_without_mark(&m, &c).await;
+    assert_eq!(command_status(&m).await.unwrap()["stopUnsaved"], true);
+    assert!(saved_mark(&m).await);
 }
 
 #[tokio::test]

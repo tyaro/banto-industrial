@@ -114,6 +114,8 @@ pub(crate) async fn recover_commands(pool: &SqlitePool) -> Result<(), sqlx::Erro
 /// 起動時の判定（#1710）。製品の起動の手順が、待受を開く前に 1 回だけ呼ぶ。
 /// 印「自動で戻す」が無ければ `Ok(false)`、受付を戻したら `Ok(true)`。
 /// 失敗したら停止のままで、起動は続ける。
+/// 調査中などがあれば、調査を閉じて再起動しただけで戻らないように、停止のまま印も
+/// 外して保存する（`Err(Conflict)`）。保存できなければ `stopUnsaved` が立ったままになる。
 pub(crate) async fn resume_commands_at_startup(manager: &CollectorManager) -> Result<bool, Error> {
     let mut state = manager.command_state.lock().await;
     let result = async {
@@ -125,6 +127,12 @@ pub(crate) async fn resume_commands_at_startup(manager: &CollectorManager) -> Re
             return Ok(false);
         }
         if unfinished(&mut tx).await? != (0, 0) {
+            state.stop_for_review();
+            sqlx::query("UPDATE hub_db_command_control SET enabled=0,auto_resume=0")
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            state.stop_saved();
             return Err(Error::Conflict);
         }
         sqlx::query("UPDATE hub_db_command_control SET enabled=1")
