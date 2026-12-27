@@ -1,7 +1,7 @@
 //! Client of the Hub's Datasets (`/api/v1/datasets`, #1692;
 //! docs/hub/db-resources-design.md §6): read at most one row of a `zeroOrOne`
-//! dataset, for example a recipe by its number. Paged datasets (`page` mode)
-//! have no method here yet.
+//! dataset, for example a recipe by its number ([`DbClient::dataset_one`]),
+//! or one page of a `page` dataset ([`DbClient::dataset_page`]).
 //!
 //! ```no_run
 //! # use banto_tagclient::*;
@@ -25,9 +25,43 @@
 //! of the client, and there is no confirmation before sending: the Hub only
 //! reads.
 //!
+//! # Pages
+//!
+//! ```no_run
+//! # use banto_tagclient::*;
+//! # async fn example(client: DbClient) -> std::result::Result<(), Box<dyn std::error::Error>> {
+//! let schema = client.dataset_schema("batches").await?;
+//! let mut request = DbPageRequest {
+//!     correlation_id: "list-1".into(),
+//!     args: vec![("line".into(), DbValue::String("A".into()))],
+//!     filters: vec![DbFilter {
+//!         column: "weight".into(),
+//!         op: DbFilterOp::Gte(DbValue::Decimal("10.00".into())),
+//!     }],
+//!     ..Default::default()
+//! };
+//! loop {
+//!     // An error here leaves the list incomplete.
+//!     let page = client.dataset_page(&schema, &request).await?;
+//!     // Use `page.rows`.
+//!     let Some(next) = page.next_cursor else { break };
+//!     // The same request again; only the correlation ID may differ.
+//!     request.cursor = Some(next);
+//! }
+//! # Ok(()) }
+//! ```
+//!
+//! Each page is read on its own: rows added, changed or removed meanwhile can
+//! be skipped or come twice. A cursor lasts at most 5 minutes and can be
+//! dropped earlier; then the Hub answers `cursor_expired` and the reading
+//! starts again from the first page (without a cursor, and without the rows
+//! already taken). This crate does not do that by itself. A file written from
+//! the pages, such as a CSV, is complete only after the page without a
+//! `next_cursor`; do not treat one that stopped earlier as complete.
+//!
 //! The schema can be saved (`Serialize`) and read back (`Deserialize`) in the
-//! form the Hub sends it. Values and the key are never logged, shown by
-//! `Debug` or put into an error.
+//! form the Hub sends it. Values, cursors and the key are never logged, shown
+//! by `Debug` or put into an error.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -46,6 +80,12 @@ use crate::db_command::{
 };
 use crate::db_transport::Failure;
 use crate::error::{Error, ErrorKind, Result};
+
+mod page;
+pub use page::{
+    DbFilter, DbFilterOp, DbFilterRule, DbPage, DbPageDefinition, DbPageRequest, DbPageSort,
+    DbSortDirection,
+};
 
 /// The Hub's limit for a row answer.
 const MAX_ROWS_BYTES: usize = 4 * 1024 * 1024;
@@ -82,8 +122,8 @@ pub struct DbDatasetField {
     pub scale: Option<u32>,
 }
 
-/// The answer of [`DbClient::dataset_schema`]. What a newer Hub adds, and the
-/// settings of a paged dataset, are not kept.
+/// The answer of [`DbClient::dataset_schema`]. What a newer Hub adds is not
+/// kept.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
@@ -98,6 +138,12 @@ pub struct DbDatasetSchema {
     pub operations: Vec<String>,
     pub args: Vec<DbDatasetField>,
     pub columns: Vec<DbDatasetField>,
+    /// Of a `page` dataset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<DbPageDefinition>,
+    /// How many filters one request of a `page` dataset may have.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_filters: Option<u32>,
 }
 
 /// One row: every column of the schema, in the schema's order.
@@ -128,8 +174,9 @@ impl fmt::Debug for DbRow {
     }
 }
 
-/// Why there is no answer to [`DbClient::dataset_one`]. Never contains a
-/// value. None of these means "there is no such row".
+/// Why there is no answer to [`DbClient::dataset_one`] or
+/// [`DbClient::dataset_page`]. Never contains a value. None of these means
+/// "there is no such row" or "there are no more rows".
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DbRowsError {
@@ -204,7 +251,20 @@ impl DbClient {
         args: &[(String, DbValue)],
     ) -> std::result::Result<Option<DbRow>, DbRowsError> {
         let body = encode(schema, correlation_id, args).map_err(DbRowsError::InvalidRequest)?;
-        let url = self.endpoint.datasets_url(&[&schema.name, "rows"]);
+        self.post_rows(&schema.name, body, |status, answer| {
+            classify(status, answer, schema)
+        })
+        .await
+    }
+
+    /// Sends a rows request once and reads the answer with `read`.
+    async fn post_rows<T>(
+        &self,
+        name: &str,
+        body: String,
+        read: impl FnOnce(StatusCode, &[u8]) -> std::result::Result<T, DbRowsError>,
+    ) -> std::result::Result<T, DbRowsError> {
+        let url = self.endpoint.datasets_url(&[name, "rows"]);
         // Cannot fail: `build` made a request from the same parts.
         let request = self
             .http_request(Method::POST, &url, body)
@@ -213,7 +273,7 @@ impl DbClient {
         let result = match self.exchange(request, MAX_ROWS_BYTES, || ready(true)).await {
             Ok((code, body)) => {
                 status = Some(code.as_u16());
-                classify(code, &body, schema)
+                read(code, &body)
             }
             Err(Failure::Unknown(DbUnknownReason::ResponseTooLarge)) => Err(DbRowsError::Protocol),
             Err(_) => Err(DbRowsError::Transport),
@@ -397,11 +457,28 @@ fn encode(
     if !correlation_id(id) {
         return Err(DbRequestError::InvalidCorrelationId);
     }
+    check_args(&schema.args, args)?;
+    let body = serde_json::to_string(&WireRows {
+        contract_version: &schema.contract_version,
+        correlation_id: id,
+        args: WireValues(args),
+    })
+    .expect("strings, finite numbers and string keys always serialize");
+    if body.len() > MAX_REQUEST_BYTES {
+        return Err(DbRequestError::RequestTooLarge);
+    }
+    Ok(body)
+}
+
+/// Every argument of the schema once, in its type.
+fn check_args(
+    declared: &[DbDatasetField],
+    args: &[(String, DbValue)],
+) -> std::result::Result<(), DbRequestError> {
     if args.len() > MAX_VALUES {
         return Err(DbRequestError::TooManyValues);
     }
-    let fields: HashMap<&str, &DbDatasetField> = schema
-        .args
+    let fields: HashMap<&str, &DbDatasetField> = declared
         .iter()
         .map(|field| (field.name.as_str(), field))
         .collect();
@@ -419,8 +496,7 @@ fn encode(
         };
         check_argument(field, value)?;
     }
-    if let Some(field) = schema
-        .args
+    if let Some(field) = declared
         .iter()
         .find(|field| !seen.contains(field.name.as_str()))
     {
@@ -428,16 +504,7 @@ fn encode(
             name: field.name.clone(),
         });
     }
-    let body = serde_json::to_string(&WireRows {
-        contract_version: &schema.contract_version,
-        correlation_id: id,
-        args: WireValues(args),
-    })
-    .expect("strings, finite numbers and string keys always serialize");
-    if body.len() > MAX_REQUEST_BYTES {
-        return Err(DbRequestError::RequestTooLarge);
-    }
-    Ok(body)
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -508,11 +575,13 @@ impl<'de> Deserialize<'de> for Unique {
     }
 }
 
-fn classify(
+/// The object of a 200 answer with the version that was sent; anything else
+/// is an error.
+fn answer_object(
     status: StatusCode,
     body: &[u8],
-    schema: &DbDatasetSchema,
-) -> std::result::Result<Option<DbRow>, DbRowsError> {
+    contract_version: &str,
+) -> std::result::Result<Map<String, Value>, DbRowsError> {
     let Ok(Unique(Value::Object(mut answer))) = serde_json::from_slice(body) else {
         return Err(DbRowsError::Protocol);
     };
@@ -530,9 +599,19 @@ fn classify(
         return Err(DbRowsError::Rejected { code });
     }
     let version = answer.get("contractVersion").and_then(Value::as_str);
-    if version != Some(schema.contract_version.as_str())
-        || answer.get("nextCursor") != Some(&Value::Null)
-    {
+    if version != Some(contract_version) {
+        return Err(DbRowsError::Protocol);
+    }
+    Ok(answer)
+}
+
+fn classify(
+    status: StatusCode,
+    body: &[u8],
+    schema: &DbDatasetSchema,
+) -> std::result::Result<Option<DbRow>, DbRowsError> {
+    let mut answer = answer_object(status, body, &schema.contract_version)?;
+    if answer.get("nextCursor") != Some(&Value::Null) {
         return Err(DbRowsError::Protocol);
     }
     let Some(Value::Array(mut rows)) = answer.remove("rows") else {
@@ -543,26 +622,26 @@ fn classify(
     }
     match rows.pop() {
         None => Ok(None),
-        Some(row) => decode_row(row, &schema.columns)
+        Some(row) => decode_row(row, &schema.columns, true)
             .map(Some)
             .ok_or(DbRowsError::Protocol),
     }
 }
 
 /// Exactly the columns of the schema, each in the Hub's form of its type.
-fn decode_row(row: Value, columns: &[DbDatasetField]) -> Option<DbRow> {
+fn decode_row(row: Value, columns: &[DbDatasetField], year_zero: bool) -> Option<DbRow> {
     let Value::Object(mut row) = row else {
         return None;
     };
     let mut values = Vec::with_capacity(columns.len());
     for column in columns {
-        let value = decode(row.remove(&column.name)?, column)?;
+        let value = decode(row.remove(&column.name)?, column, year_zero)?;
         values.push((column.name.clone(), value));
     }
     row.is_empty().then_some(DbRow(values))
 }
 
-fn decode(value: Value, column: &DbDatasetField) -> Option<DbValue> {
+fn decode(value: Value, column: &DbDatasetField, year_zero: bool) -> Option<DbValue> {
     if value.is_null() {
         return column.nullable.then_some(DbValue::Null);
     }
@@ -590,9 +669,9 @@ fn decode(value: Value, column: &DbDatasetField) -> Option<DbValue> {
             (text.len() <= max_bytes as usize && !text.contains('\0'))
                 .then_some(DbValue::String(text))?
         }
-        (Type::Timestamp, Value::String(text)) => {
-            answered_timestamp(&text).then_some(DbValue::Timestamp(text))?
-        }
+        (Type::Timestamp, Value::String(text)) => ((year_zero || !text.starts_with("0000-"))
+            && answered_timestamp(&text))
+        .then_some(DbValue::Timestamp(text))?,
         _ => return None,
     })
 }

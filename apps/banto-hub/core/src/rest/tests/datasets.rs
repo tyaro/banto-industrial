@@ -56,6 +56,19 @@ pub(super) async fn call(
 
 // 外部通信を伴わず、権限と経路だけを確認する。実際の検証・SELECT は db_resources_live。
 async fn fixture(env: &TestEnv) -> (i64, String) {
+    activated(
+        env,
+        "recipes",
+        json!({"mode":"zeroOrOne","columns":[
+            {"name":"number","column":"private_no","role":"argument","dataType":"int32","nullable":false},
+            {"name":"rpm","column":"private_speed","role":"output","dataType":"int32","nullable":false}
+        ]}),
+    )
+    .await
+}
+
+/// DB に届かないまま有効にした Dataset。`parts` は mode と列など。
+async fn activated(env: &TestEnv, name: &str, parts: serde_json::Value) -> (i64, String) {
     let (status, connection) = admin_post(
         &env.router,
         "/api/plc-connections",
@@ -67,14 +80,17 @@ async fn fixture(env: &TestEnv) -> (i64, String) {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let (status,draft)=admin_post(&env.router,"/api/db-resources",&env.admin_token,json!({
-        "name":"recipes","kind":"dataset",
-        "definition":{"connectionId":connection["id"],"schema":"private_schema","table":"private_table",
-            "mode":"zeroOrOne","columns":[
-                {"name":"number","column":"private_no","role":"argument","dataType":"int32","nullable":false},
-                {"name":"rpm","column":"private_speed","role":"output","dataType":"int32","nullable":false}
-            ]}
-    })).await;
+    let mut definition = parts;
+    definition["connectionId"] = connection["id"].clone();
+    definition["schema"] = json!("private_schema");
+    definition["table"] = json!("private_table");
+    let (status, draft) = admin_post(
+        &env.router,
+        "/api/db-resources",
+        &env.admin_token,
+        json!({"name":name,"kind":"dataset","definition":definition}),
+    )
+    .await;
     assert_eq!(status, StatusCode::CREATED, "{draft}");
     let id = draft["id"].as_i64().unwrap();
     sqlx::query("UPDATE hub_db_resource_versions SET validated=1 WHERE resource_id=?")
@@ -290,5 +306,83 @@ async fn tagclient_reads_the_dataset_answers_of_the_real_routes() {
     let error = reader.list_datasets().await.unwrap_err();
     assert_eq!(error.kind(), ErrorKind::DatasetUnavailable);
     env.manager.set_bundle_pending(false);
+    server.stop().await;
+}
+
+/// #1692: SDK の `dataset_page` を本物のルーターにつなぐ。カーソルの期限切れは DB に接続する前に返る。
+#[tokio::test]
+async fn tagclient_reads_the_page_answers_of_the_real_routes() {
+    use banto_server::{ServerConfig, WriteLedger};
+    use banto_tagclient::{
+        DbApiKey, DbClient, DbFilter, DbFilterOp, DbPageRequest, DbRowsError, DbValue, Endpoint,
+    };
+
+    let env = test_env_unlocked().await;
+    let (id, version) = activated(
+        &env,
+        "batches",
+        json!({"mode":"page",
+            "page":{"key":["id"],"filters":[{"column":"id","ops":["gte"]}],
+                "sorts":[[{"column":"id","direction":"desc"}]],"maxPageSize":50},
+            "columns":[
+                {"name":"line","column":"private_line","role":"argument","dataType":"int32","nullable":false},
+                {"name":"id","column":"private_id","role":"output","dataType":"int64","nullable":false}
+            ]}),
+    )
+    .await;
+    let writes = WriteLedger::new();
+    let server = crate::runtime::serve_plain(
+        ServerConfig {
+            bind: "127.0.0.1".into(),
+            port: 0,
+        },
+        with_local_admin_boundary(env.router.clone(), env.local.clone()),
+        &writes,
+    )
+    .await
+    .unwrap();
+    let (status, issued) = admin_post(
+        &env.router,
+        "/api/db-keys",
+        &env.admin_token,
+        json!({
+            "name":"reader","expiresAt":"2099-01-01T00:00:00Z",
+            "grants":[{"resourceId":id,"contractVersion":version,"operations":["schema","rows"]}]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let endpoint = Endpoint::new(format!("http://{}", server.local_addr())).unwrap();
+    let key = DbApiKey::new(issued["secret"].as_str().unwrap().to_owned()).unwrap();
+    let client = DbClient::new(endpoint, key).unwrap();
+
+    let schema = client.dataset_schema("batches").await.unwrap();
+    let page = schema.page.clone().unwrap();
+    assert_eq!(
+        (schema.mode.as_str(), schema.max_rows, schema.max_filters),
+        ("page", 50, Some(256))
+    );
+    assert_eq!(page.key, ["id"]);
+    assert_eq!(page.filters[0].ops, ["gte"]);
+
+    let mut request = DbPageRequest {
+        correlation_id: "list-1".into(),
+        args: vec![("line".into(), DbValue::Int32(1))],
+        filters: vec![DbFilter {
+            column: "id".into(),
+            op: DbFilterOp::Gte(DbValue::Int64(1)),
+        }],
+        sort: Some(page.sorts[0].clone()),
+        page_size: Some(10),
+        cursor: Some("unknown".into()),
+    };
+    let rejected = |code: &str| Err(DbRowsError::Rejected { code: code.into() });
+    let read = client.dataset_page(&schema, &request).await;
+    assert_eq!(read, rejected("cursor_expired"));
+    let mut stale = schema.clone();
+    stale.contract_version = "obsolete".into();
+    request.cursor = None;
+    let read = client.dataset_page(&stale, &request).await;
+    assert_eq!(read, rejected("contract_changed"));
     server.stop().await;
 }

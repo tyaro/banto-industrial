@@ -2,7 +2,7 @@ use super::*;
 use crate::db_command::tests::{client, quick, reply, serve, test_key, Then};
 use serde_json::json;
 
-fn field(name: &str, data_type: &str, nullable: bool) -> DbDatasetField {
+pub(super) fn field(name: &str, data_type: &str, nullable: bool) -> DbDatasetField {
     DbDatasetField {
         name: name.into(),
         data_type: data_type.into(),
@@ -13,7 +13,7 @@ fn field(name: &str, data_type: &str, nullable: bool) -> DbDatasetField {
     }
 }
 
-const TYPES: [&str; 9] = [
+pub(super) const TYPES: [&str; 9] = [
     "bool",
     "int16",
     "int32",
@@ -38,6 +38,8 @@ fn schema() -> DbDatasetSchema {
             .iter()
             .map(|t| field(&format!("c_{t}"), t, true))
             .collect(),
+        page: None,
+        max_filters: None,
     }
 }
 
@@ -304,7 +306,9 @@ fn a_saved_schema_is_read_back_and_new_fields_are_ignored() {
     // As the Hub writes it: absent limits, and things this crate does not keep.
     let hub = json!({
         "name": "recipe", "contractVersion": "v-r17", "mode": "page", "maxRows": 500,
-        "maxFilters": 256, "page": {"key": ["id"]}, "operations": ["schema"],
+        "maxFilters": 256, "operations": ["schema"],
+        "page": {"key": ["id"], "filters": [{"column": "w", "ops": ["gte", "like"]}],
+            "sorts": [[{"column": "id", "direction": "desc"}]], "maxPageSize": 500, "added": 1},
         "args": [], "columns": [
             {"name": "id", "type": "int64", "nullable": false, "added": 1},
             {"name": "w", "type": "decimal", "nullable": true, "precision": 8, "scale": 2},
