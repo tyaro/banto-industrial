@@ -5180,7 +5180,7 @@
                 }
               }
             },
-            "description": "受付停止・実行不可・DB 障害。設定の再反映待ちは started=false の failed。通信断等で確定不明なら unknown"
+            "description": "受付停止・実行不可・DB 障害。設定の再反映待ちは failed（受付前は started=false）。通信断等で確定不明なら unknown"
           },
           "504": {
             "content": {

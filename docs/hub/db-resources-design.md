@@ -281,7 +281,7 @@ RETURNING 1
 | 未実行または不成立を確認                    | 4xx `failed`（入力・権限・版）、503 `failed`（実行前の受付不能・DB 失敗）、504 `failed`（未確定のままロールバック確認済み） | NG、原因を記録                          |
 | COMMIT 送信後に応答喪失、確定を判別できない | 504 `unknown`（時間切れ）、503 `unknown`（接続断）                                                                          | done も NG も立てず、結果不明を知らせる |
 
-認証前の拒否や相関 ID が読めない場合は、Hub が処理を開始していないことを示す専用の応答（例 `{"outcome":"failed","code":"unauthenticated","started":false}`）を返す。この早期拒否に限り相関 ID と版の省略を認める。SCADA は当該要求への Hub の早期拒否を受け取った場合だけ、相関 ID なしでも失敗と確定できる。HTTP の番号だけから成功・失敗を推定しない。設定の一括適用の再反映待ちも、同じ形（503 `reflection_pending`、`started: false`）で返す。
+認証前の拒否や相関 ID が読めない場合は、Hub が処理を開始していないことを示す専用の応答（例 `{"outcome":"failed","code":"unauthenticated","started":false}`）を返す。この早期拒否に限り相関 ID と版の省略を認める。SCADA は当該要求への Hub の早期拒否を受け取った場合だけ、相関 ID なしでも失敗と確定できる。HTTP の番号だけから成功・失敗を推定しない。設定の一括適用の再反映待ちも、同じ形（503 `reflection_pending`、`started: false`）で返す。受付の後、登録を始める前に再反映待ちになった場合も、版と相関 ID の付いた 503 `reflection_pending` で断る。始めた登録は完了させる。
 
 Hub も SCADA も暗黙に再試行しない。SCADA が応答を受け取れない、相関 ID が一致しない、または保存後に実行記録を確定できず再起動した場合も結果不明として扱う。要求が落ちるまで実行を保持し、復旧後に記録名とバッチ識別子で権限のある利用者が Dataset または DB で照合する。未決の処理がある間は行が見えなくても未保存と断定しない。PLC から新たな要求が出たときは別の実行 ID を使い、同じバッチなら同じ識別子を渡す。
 
@@ -328,7 +328,7 @@ where C: FnOnce() -> Fut + Send, Fut: Future<Output = bool> + Send;
 - Hub の応答は要求 ID を持たないので返さない。Hub の監査とは相関 ID で突き合わせる。
 - 送る前に要求の形（名前、相関 ID、`decimal`・`timestamp` の形、非有限値、名前の重複、256 件、1 MiB）を調べる。schema との照合は Hub が行い、`Failed`（`invalid_request`）で返る。
 - 口の無い古い Hub の一覧・schema は `ErrorKind::DbCommandsUnsupported`（404）。資源の名前が無い場合は、権限なしと同じ 403（`DbCommandForbidden`）なので紛れない。ただしローカル管理中の古い Hub は、別 PC からの知らない経路に 403 を返す。
-- 設定の一括適用の再反映待ちでは、登録は 503 `reflection_pending` で `Rejected` になる。この直しの前の Hub（v0.3.0-alpha.12 まで）では、`outcome` の無い 409 で `Unknown` になる。
+- 設定の一括適用の再反映待ちでは、登録は 503 `reflection_pending` で `Rejected` になる（受付の後、開始の前に再反映待ちになった場合は `Failed`）。この直しの前の Hub（v0.3.0-alpha.12 まで）では、`outcome` の無い 409 で `Unknown` になる。
 
 Hub の本物の待受とルーターにつないだ試験で、権限なし・版違い・入力不正・受付停止と、同じ PC の PostgreSQL への成功・重複・取りやめを確かめた。証明書を固定した TLS は模擬サーバーで確かめた。別 PC の Hub との TLS 経由と、利用側のアプリとの結合は未確認。
 
