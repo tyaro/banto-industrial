@@ -106,12 +106,12 @@ use crate::pinned_tls::PinnedHubTls;
 use crate::secret::DbApiKey;
 
 /// The Hub's request limit.
-const MAX_REQUEST_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 /// The Hub's limit for a list or schema.
-const MAX_METADATA_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_METADATA_BYTES: usize = 4 * 1024 * 1024;
 /// An execute answer is a few short fields.
 const MAX_RESULT_BYTES: usize = 16 * 1024;
-const MAX_VALUES: usize = 256;
+pub(crate) const MAX_VALUES: usize = 256;
 
 const DEFAULT_CONNECT: Duration = Duration::from_secs(5);
 const DEFAULT_RESPONSE: Duration = Duration::from_secs(10);
@@ -335,6 +335,29 @@ pub enum DbRequestError {
     },
     /// The request is larger than the Hub's 1 MiB.
     RequestTooLarge,
+    /// [`DbClient::dataset_one`]: the dataset name is not
+    /// `[a-z][a-z0-9_]{0,62}`.
+    InvalidDatasetName,
+    /// [`DbClient::dataset_one`]: the schema is not of a `zeroOrOne` dataset.
+    NotZeroOrOne,
+    /// [`DbClient::dataset_one`]: the schema cannot be used (a malformed or
+    /// repeated name, an unknown type, a missing limit), for example a saved
+    /// copy that was damaged. `name` is the column or argument.
+    InvalidSchema {
+        name: String,
+    },
+    /// An argument of the schema was not given.
+    MissingArgument {
+        name: String,
+    },
+    /// The schema has no such argument.
+    UnknownArgument {
+        name: String,
+    },
+    /// Not the type of the schema, or null where it is not nullable.
+    TypeMismatch {
+        name: String,
+    },
 }
 
 impl fmt::Display for DbRequestError {
@@ -353,6 +376,12 @@ impl fmt::Display for DbRequestError {
             Self::InvalidTimestamp { name } => ("invalid_timestamp", Some(name)),
             Self::NonFiniteFloat { name } => ("non_finite_float", Some(name)),
             Self::RequestTooLarge => ("request_too_large", None),
+            Self::InvalidDatasetName => ("invalid_dataset_name", None),
+            Self::NotZeroOrOne => ("not_zero_or_one", None),
+            Self::InvalidSchema { name } => ("invalid_schema", Some(name)),
+            Self::MissingArgument { name } => ("missing_argument", Some(name)),
+            Self::UnknownArgument { name } => ("unknown_argument", Some(name)),
+            Self::TypeMismatch { name } => ("type_mismatch", Some(name)),
         };
         match name {
             Some(name) => write!(f, "{code}: {name:?}"),
@@ -437,7 +466,7 @@ pub enum DbExecuteOutcome {
 
 /// A client of the Hub's DB Commands. See the [module doc](self).
 pub struct DbClient {
-    endpoint: Endpoint,
+    pub(crate) endpoint: Endpoint,
     secret: DbApiKey,
     transport: Transport,
     timeouts: DbTimeouts,
@@ -596,7 +625,7 @@ impl DbClient {
         outcome
     }
 
-    async fn exchange<C, Fut>(
+    pub(crate) async fn exchange<C, Fut>(
         &self,
         request: Request<String>,
         limit: usize,
@@ -612,7 +641,12 @@ impl DbClient {
             .await
     }
 
-    fn http_request(&self, method: Method, url: &Url, body: String) -> Result<Request<String>> {
+    pub(crate) fn http_request(
+        &self,
+        method: Method,
+        url: &Url,
+        body: String,
+    ) -> Result<Request<String>> {
         Request::builder()
             .method(method)
             .uri(url.path())
@@ -661,7 +695,7 @@ impl DbClient {
 }
 
 /// The Hub's rule for resource and value names.
-fn public_name(name: &str) -> bool {
+pub(crate) fn public_name(name: &str) -> bool {
     name.len() <= 63
         && name
             .as_bytes()
@@ -672,7 +706,7 @@ fn public_name(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
-fn correlation_id(id: &str) -> bool {
+pub(crate) fn correlation_id(id: &str) -> bool {
     (1..=128).contains(&id.len())
         && id
             .bytes()
@@ -680,7 +714,7 @@ fn correlation_id(id: &str) -> bool {
 }
 
 /// The Hub's form; precision and scale come from the schema and are left to it.
-fn decimal(text: &str) -> bool {
+pub(crate) fn decimal(text: &str) -> bool {
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     let text = text.strip_prefix('-').unwrap_or(text);
     match text.split_once('.') {
@@ -691,7 +725,7 @@ fn decimal(text: &str) -> bool {
 
 /// `YYYY-MM-DDThh:mm:ss[.f{1,6}]Z`. Field ranges only: a day that its month
 /// does not have is left to the Hub.
-fn timestamp(text: &str) -> bool {
+pub(crate) fn timestamp(text: &str) -> bool {
     let Some(b) = text.strip_suffix('Z').map(str::as_bytes) else {
         return false;
     };
@@ -788,7 +822,7 @@ struct WireRequest<'a> {
 }
 
 /// Private, so that the public value type does not offer to print itself.
-struct WireValue<'a>(&'a DbValue);
+pub(crate) struct WireValue<'a>(pub(crate) &'a DbValue);
 
 impl Serialize for WireValue<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
@@ -818,7 +852,7 @@ fn widen(value: f32) -> f64 {
     }
 }
 
-struct WireValues<'a>(&'a [(String, DbValue)]);
+pub(crate) struct WireValues<'a>(pub(crate) &'a [(String, DbValue)]);
 
 impl Serialize for WireValues<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
@@ -916,4 +950,4 @@ fn classify(status: StatusCode, body: &[u8], sent: &DbCommandRequest) -> DbExecu
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

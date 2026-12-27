@@ -144,6 +144,18 @@ pub enum ErrorKind {
     /// but could not answer now (for example its audit database is not
     /// available, or its settings need to be applied again).
     DbCommandUnavailable,
+    /// Dataset (#1692): the resource name is not `[a-z][a-z0-9_]{0,62}`.
+    /// Nothing was sent.
+    InvalidDatasetName,
+    /// Dataset list/schema: 404 - this Hub has no Dataset routes (an older
+    /// Hub, or a wrong path prefix).
+    DatasetsUnsupported,
+    /// Dataset list/schema: 403 - no such permission or no such name, or
+    /// plain HTTP from another PC.
+    DatasetForbidden,
+    /// Dataset list/schema: 409, 422, 503 or 504 - the Hub could not answer
+    /// now.
+    DatasetUnavailable,
 }
 
 impl ErrorKind {
@@ -186,6 +198,10 @@ impl ErrorKind {
             Self::DbCommandsUnsupported => "db_commands_unsupported",
             Self::DbCommandForbidden => "db_command_forbidden",
             Self::DbCommandUnavailable => "db_command_unavailable",
+            Self::InvalidDatasetName => "invalid_dataset_name",
+            Self::DatasetsUnsupported => "datasets_unsupported",
+            Self::DatasetForbidden => "dataset_forbidden",
+            Self::DatasetUnavailable => "dataset_unavailable",
         }
     }
 

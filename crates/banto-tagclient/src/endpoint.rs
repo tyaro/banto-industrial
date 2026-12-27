@@ -127,6 +127,15 @@ impl Endpoint {
         url
     }
 
+    /// `/api/v1/datasets` followed by `rest`, one path segment each (#1692).
+    pub(crate) fn datasets_url(&self, rest: &[&str]) -> Url {
+        let mut url = append_path(&self.base, "datasets");
+        url.path_segments_mut()
+            .expect("HTTP URLs always support path segment mutation")
+            .extend(rest);
+        url
+    }
+
     /// `GET /api/v1/values/{external_name}/read-now` (#1670).
     pub(crate) fn read_now_url(&self, external_name: &str) -> Url {
         let mut url = self.value_url(external_name);

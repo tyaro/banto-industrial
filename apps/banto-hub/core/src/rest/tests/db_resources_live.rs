@@ -323,3 +323,143 @@ pub(super) async fn transition(env: &TestEnv, row: &Value, action: &str) -> Valu
     assert!(next["generation"].as_i64().unwrap() > row["generation"].as_i64().unwrap());
     next
 }
+
+/// #1692: SDK の `dataset_one` を実 DB まで通し、全部の公開型と NULL・0 件・複数件を読む。
+#[tokio::test]
+async fn postgres_dataset_one_through_tagclient() {
+    with_postgres(dataset_one_through_tagclient).await;
+}
+
+async fn dataset_one_through_tagclient(
+    pg: &mut PgConnection,
+    env: &TestEnv,
+    connection_id: i64,
+    schema: &str,
+    role: &str,
+    local: bool,
+) {
+    use banto_server::{ServerConfig, WriteLedger};
+    use banto_tagclient::{DbApiKey, DbClient, DbRowsError, DbValue, Endpoint};
+
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "CREATE TABLE {schema}.typed(id bigint NOT NULL, b boolean, i2 smallint, i4 integer,
+             i8 bigint, d numeric(8,2), f4 real, f8 double precision, s text, t timestamptz);
+         INSERT INTO {schema}.typed VALUES
+             (1, true, -32768, 2147483647, -9223372036854775808, -0.5, 0.1, 0.1, 'recipe',
+              '2026-12-19T01:00:00.5Z'),
+             (2, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+             (3, false, 0, 0, 0, 0, 0, 0, '', '0001-02-29 00:00:00+00 BC'),
+             (4, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+             (4, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL);
+         GRANT SELECT ON {schema}.typed TO {role};"
+    )))
+    .execute(&mut *pg)
+    .await
+    .unwrap();
+    let types = [
+        ("b", "bool"),
+        ("i2", "int16"),
+        ("i4", "int32"),
+        ("i8", "int64"),
+        ("d", "decimal"),
+        ("f4", "float32"),
+        ("f8", "float64"),
+        ("s", "string"),
+        ("t", "timestamp"),
+    ];
+    let mut columns = vec![
+        json!({"name":"id","column":"id","role":"argument","dataType":"int64","nullable":false}),
+    ];
+    for (name, data_type) in types {
+        let mut column =
+            json!({"name":name,"column":name,"role":"output","dataType":data_type,"nullable":true});
+        if data_type == "decimal" {
+            column["precision"] = json!(8);
+            column["scale"] = json!(2);
+        }
+        if data_type == "string" {
+            column["maxBytes"] = json!(32);
+        }
+        columns.push(column);
+    }
+    let (status, draft) = admin_post(
+        &env.router,
+        "/api/db-resources",
+        &env.admin_token,
+        json!({
+            "name":"typed","kind":"dataset",
+            "definition":{"connectionId":connection_id,"schema":schema,"table":"typed",
+                "allowInsecureLoopback":local,"mode":"zeroOrOne","columns":columns}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{draft}");
+    let validated = transition(env, &draft, "validate").await;
+    let active = transition(env, &validated, "activate").await;
+    let (status, issued) = admin_post(
+        &env.router,
+        "/api/db-keys",
+        &env.admin_token,
+        json!({
+            "name":"typed-reader","expiresAt":"2099-01-01T00:00:00Z",
+            "grants":[{"resourceId":active["id"],"contractVersion":active["contractVersion"],
+                "operations":["schema","rows"]}]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let writes = WriteLedger::new();
+    let server = crate::runtime::serve_plain(
+        ServerConfig {
+            bind: "127.0.0.1".into(),
+            port: 0,
+        },
+        crate::rest::with_local_admin_boundary(env.router.clone(), env.local.clone()),
+        &writes,
+    )
+    .await
+    .unwrap();
+    let endpoint = Endpoint::new(format!("http://{}", server.local_addr())).unwrap();
+    let secret = issued["secret"].as_str().unwrap().to_owned();
+    let client = DbClient::new(endpoint, DbApiKey::new(secret).unwrap()).unwrap();
+    let contract = client.dataset_schema("typed").await.unwrap();
+    let one = |id: i64| [("id".to_owned(), DbValue::Int64(id))];
+    let read = async |id: i64| client.dataset_one(&contract, "sdk-1", &one(id)).await;
+
+    let row = read(1).await.unwrap().unwrap();
+    assert_eq!(
+        row.into_values()
+            .into_iter()
+            .map(|(_, value)| value)
+            .collect::<Vec<_>>(),
+        [
+            DbValue::Bool(true),
+            DbValue::Int16(i16::MIN),
+            DbValue::Int32(i32::MAX),
+            DbValue::Int64(i64::MIN),
+            DbValue::Decimal("-0.50".into()),
+            DbValue::Float32(0.1),
+            DbValue::Float64(0.1),
+            DbValue::String("recipe".into()),
+            DbValue::Timestamp("2026-12-19T01:00:00.500Z".into()),
+        ]
+    );
+    let row = read(2).await.unwrap().unwrap();
+    assert!(row.iter().all(|(_, value)| *value == DbValue::Null));
+    assert_eq!(row.iter().count(), types.len());
+    let row = read(3).await.unwrap().unwrap();
+    assert_eq!(
+        row.get("t"),
+        Some(&DbValue::Timestamp("0000-02-29T00:00:00Z".into()))
+    );
+    assert_eq!(row.get("d"), Some(&DbValue::Decimal("0.00".into())));
+    assert_eq!(
+        read(4).await,
+        Err(DbRowsError::Rejected {
+            code: "multiple_rows".into()
+        })
+    );
+    assert_eq!(read(5).await, Ok(None));
+    server.stop().await;
+}
