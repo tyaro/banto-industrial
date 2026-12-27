@@ -259,6 +259,8 @@ pub async fn dataset_page(&self, schema: &DbDatasetSchema, request: &DbPageReque
 
 ## 7. DB Command（#1580）
 
+> 2026-12-28 のオーナー決定で、定義ごとの設定による無人の送り直し、重複のときの中身の比較、受付の自動再開を足す（[設計](db-command-unattended-design.md)、#1710、未実装）。実装するまで、この章と §8 のとおり動く。
+
 ### 7.1 バッチの登録
 
 `GET /api/v1/db-commands` は名前と版を返す。`GET /api/v1/db-commands/{name}/schema` は固定した記録名、バッチ識別子の型、計測値の定義を返す。次は schema と `POST /api/v1/db-commands/save_batch/execute` の要求例。
