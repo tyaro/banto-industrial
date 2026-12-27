@@ -160,7 +160,10 @@ async fn postgres_command_roundtrip() {
         .unwrap());
     assert_eq!(attempt(&mut tx, &d, &body).await, Ok(()));
     body["correlationId"] = json!("run-2");
-    assert_eq!(attempt(&mut tx, &d, &body).await, Err(Error::Duplicate));
+    assert_eq!(
+        attempt(&mut tx, &d, &body).await,
+        Err(Error::Duplicate(None))
+    );
     body["batchId"] = json!("00043");
     assert_eq!(attempt(&mut tx, &d, &body).await, Err(Error::Database));
     body["values"]["serial"] = json!("1");
@@ -185,5 +188,176 @@ async fn postgres_command_roundtrip() {
     .await
     .unwrap();
     assert_eq!(saved, vec![true]);
+
+    // 256 計測値の比較（#1710）。
+    d.resend = Some("automatic".into());
+    body["batchId"] = json!("00042");
+    body["values"]["serial"] = json!("9223372036854775807");
+    sqlx::raw_sql(
+        r#"DROP TRIGGER discard ON hub_command_fixture."batch.1";
+        GRANT SELECT ON hub_command_fixture."batch.1" TO hub_command_writer;
+        SET LOCAL ROLE hub_command_writer;"#,
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(
+        attempt(&mut tx, &d, &body).await,
+        Err(Error::Duplicate(Some(Content::Match)))
+    );
+    body["values"]["value255"] = json!(0);
+    assert_eq!(
+        attempt(&mut tx, &d, &body).await,
+        Err(Error::Duplicate(Some(Content::Mismatch)))
+    );
+    tx.rollback().await.unwrap();
+}
+
+/// #1710: 型ごとの一致・相違。非決定的な照合順序の列でもバイト単位で比べる。
+#[tokio::test]
+async fn postgres_duplicate_content_by_type() {
+    let Ok(url) = std::env::var("BANTO_TEST_PG_URL") else {
+        return;
+    };
+    let mut pg = PgConnection::connect(&url)
+        .await
+        .expect("試験 DB への接続失敗");
+    let mut tx = pg.begin().await.unwrap();
+    let (mut d, mut body) = fixture();
+    d.schema = "hub_compare_fixture".into();
+    d.table = "batch".into();
+    d.unique_constraint = Some("identity".into());
+    d.resend = Some("automatic".into());
+    body["values"]["weight"] = json!("11.50");
+    body["values"]["rate"] = json!(1.1);
+    body["values"]["ratio"] = json!(0.1);
+    body["values"]["label"] = json!("Abc");
+    body["batchId"] = json!("Key");
+    sqlx::raw_sql(
+        r#"CREATE ROLE hub_compare_writer NOLOGIN;
+        CREATE SCHEMA hub_compare_fixture;
+        CREATE COLLATION hub_compare_fixture.nocase
+            (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+        CREATE TABLE hub_compare_fixture.batch(
+            record text NOT NULL, batch text COLLATE hub_compare_fixture.nocase NOT NULL,
+            at timestamptz NOT NULL, ok boolean NOT NULL, small smallint NOT NULL,
+            count integer NOT NULL, serial bigint NOT NULL, weight numeric(6,2) NOT NULL,
+            rate real NOT NULL, ratio double precision NOT NULL,
+            label varchar(10) COLLATE hub_compare_fixture.nocase NOT NULL, taken timestamptz,
+            CONSTRAINT identity UNIQUE(record,batch)
+        );
+        GRANT USAGE ON SCHEMA hub_compare_fixture TO hub_compare_writer;
+        GRANT INSERT, SELECT ON hub_compare_fixture.batch TO hub_compare_writer;
+        SET LOCAL ROLE hub_compare_writer;
+        SET LOCAL search_path=pg_catalog;"#,
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(attempt(&mut tx, &d, &body).await, Ok(()));
+
+    let duplicate = |content| Err(Error::Duplicate(Some(content)));
+    assert_eq!(
+        attempt(&mut tx, &d, &body).await,
+        duplicate(Content::Match),
+        "NULL どうしを含めて同じ"
+    );
+    // 表記だけが違い、列に入れると同じ値。
+    for (key, value) in [("weight", json!("11.5")), ("rate", json!(1.1000000001))] {
+        let mut same = body.clone();
+        same["values"][key] = value;
+        assert_eq!(
+            attempt(&mut tx, &d, &same).await,
+            duplicate(Content::Match),
+            "{key}"
+        );
+    }
+    let mut same = body.clone();
+    same["triggeredAt"] = json!("2026-12-19T00:00:00.123456Z");
+    assert_eq!(attempt(&mut tx, &d, &same).await, duplicate(Content::Match));
+    for (key, value) in [
+        ("ok", json!(false)),
+        ("small", json!(1)),
+        ("count", json!(1)),
+        ("serial", json!("1")),
+        ("weight", json!("11.51")),
+        ("rate", json!(1.2)),
+        ("ratio", json!(0.10000000000000002)),
+        ("label", json!("abc")),
+        ("label", json!("Abc ")),
+        ("taken", json!("2026-12-19T00:00:00Z")),
+    ] {
+        let mut different = body.clone();
+        different["values"][key] = value;
+        assert_eq!(
+            attempt(&mut tx, &d, &different).await,
+            duplicate(Content::Mismatch),
+            "{key}"
+        );
+    }
+    let mut different = body.clone();
+    different["triggeredAt"] = json!("2026-12-19T00:00:00.123457Z");
+    assert_eq!(
+        attempt(&mut tx, &d, &different).await,
+        duplicate(Content::Mismatch)
+    );
+    // 保存済みが値で、送ったのが NULL。
+    let mut filled = body.clone();
+    filled["batchId"] = json!("filled");
+    filled["values"]["taken"] = json!("2026-12-19T00:00:00.5Z");
+    assert_eq!(attempt(&mut tx, &d, &filled).await, Ok(()));
+    let mut same = filled.clone();
+    same["values"]["taken"] = json!("2026-12-19T00:00:00.500000Z");
+    assert_eq!(attempt(&mut tx, &d, &same).await, duplicate(Content::Match));
+    filled["values"]["taken"] = Value::Null;
+    assert_eq!(
+        attempt(&mut tx, &d, &filled).await,
+        duplicate(Content::Mismatch)
+    );
+    // 一意制約は同じキーとみなすが、バイト列が違う識別子。
+    let mut folded = body.clone();
+    folded["batchId"] = json!("key");
+    assert_eq!(
+        attempt(&mut tx, &d, &folded).await,
+        duplicate(Content::Unverified)
+    );
+    // 重複の判定の後に行が消えた場合は、比較の関数を直接呼ぶ。
+    sqlx::raw_sql("RESET ROLE; DELETE FROM hub_compare_fixture.batch;")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let params = params::parse(&d, &body).unwrap();
+    assert_eq!(
+        compare(
+            &mut tx,
+            &d,
+            &params,
+            Instant::now() + Duration::from_secs(5)
+        )
+        .await,
+        Ok(Content::Unverified)
+    );
+    // 比較の時間切れは failed（Timeout）。
+    assert_eq!(
+        compare(&mut tx, &d, &params, Instant::now()).await,
+        Err(Error::Timeout)
+    );
+
+    // SELECT 権限の無い列があると、登録の前の照合で断る。
+    sqlx::raw_sql(
+        "REVOKE SELECT ON hub_compare_fixture.batch FROM hub_compare_writer;
+        GRANT SELECT(record,batch) ON hub_compare_fixture.batch TO hub_compare_writer;
+        SET LOCAL ROLE hub_compare_writer;",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(attempt(&mut tx, &d, &body).await, Err(Error::SchemaChanged));
+    d.resend = None;
+    assert_eq!(attempt(&mut tx, &d, &body).await, Ok(()));
+    assert_eq!(
+        attempt(&mut tx, &d, &body).await,
+        Err(Error::Duplicate(None))
+    );
     tx.rollback().await.unwrap();
 }

@@ -1,4 +1,4 @@
-use super::{input::identifier, outcome, Command, CommandError, Outcome};
+use super::{input::identifier, outcome, Command, CommandError, Content, Outcome};
 use crate::{
     db_resources::{audit, Error},
     hub::CollectorManager,
@@ -110,7 +110,7 @@ struct Completion {
 impl Completion {
     async fn save(&self, db: &mut SqliteConnection) -> Result<(), sqlx::Error> {
         let changed = sqlx::query(
-            "UPDATE hub_db_audit SET result=?,reason=?,held=?,elapsed_ms=?,row_count=?
+            "UPDATE hub_db_audit SET result=?,reason=?,held=?,elapsed_ms=?,row_count=?,content=?
             WHERE id=? AND category='command' AND result='pending'",
         )
         .bind(outcome(self.result))
@@ -118,6 +118,10 @@ impl Completion {
         .bind(self.investigate)
         .bind(self.elapsed)
         .bind(i64::from(self.result.is_ok()))
+        .bind(match self.result {
+            Err(CommandError::Duplicate(content)) => content.map(Content::as_str),
+            _ => None,
+        })
         .bind(self.id)
         .execute(&mut *db)
         .await?
@@ -492,18 +496,20 @@ pub(crate) async fn command_status(manager: &CollectorManager) -> Result<Value, 
     let state = manager.command_state.lock().await;
     let mut tx = manager.pool().begin().await?;
     let (pending, unresolved) = unfinished(&mut tx).await?;
-    let investigations:Vec<_>=sqlx::query("SELECT i.id,i.request_id,i.source_id,i.correlation_id,i.opened_at,a.result
+    let investigations:Vec<_>=sqlx::query("SELECT i.id,i.request_id,i.source_id,i.correlation_id,i.opened_at,a.result,a.content
         FROM hub_db_investigations i JOIN hub_db_audit a ON a.id=i.audit_id WHERE i.closed_at IS NULL ORDER BY i.id")
         .fetch_all(&mut *tx).await?.iter().map(|r|json!({
         "id":r.get::<i64,_>(0),"requestId":r.get::<Option<i64>,_>(1),"sourceId":r.get::<Option<String>,_>(2),
-        "correlationId":r.get::<String,_>(3),"openedAt":r.get::<String,_>(4),"result":r.get::<String,_>(5)
+        "correlationId":r.get::<String,_>(3),"openedAt":r.get::<String,_>(4),"result":r.get::<String,_>(5),
+        "content":r.get::<Option<String>,_>(6)
     })).collect();
-    let recent:Vec<_>=sqlx::query("SELECT id,at,correlation_id,result,reason,resource_id,contract_version FROM hub_db_audit
+    let recent:Vec<_>=sqlx::query("SELECT id,at,correlation_id,result,reason,resource_id,contract_version,content FROM hub_db_audit
         WHERE action='execute' AND category='command' AND correlation_id IS NOT NULL
         AND resource_id IS NOT NULL AND contract_version IS NOT NULL ORDER BY id DESC LIMIT 100")
         .fetch_all(&mut *tx).await?.iter().map(|r|json!({
         "id":r.get::<i64,_>(0),"at":r.get::<String,_>(1),"correlationId":r.get::<String,_>(2),"result":r.get::<String,_>(3),
-        "reason":r.get::<Option<String>,_>(4),"resourceId":r.get::<i64,_>(5),"contractVersion":r.get::<String,_>(6)
+        "reason":r.get::<Option<String>,_>(4),"resourceId":r.get::<i64,_>(5),"contractVersion":r.get::<String,_>(6),
+        "content":r.get::<Option<String>,_>(7)
     })).collect();
     let retention:Vec<_>=sqlx::query("SELECT category,retained,(SELECT coalesce(a.closed_at,a.at) FROM hub_db_audit a
         WHERE a.category=l.category AND a.held=0 AND a.result<>'pending' ORDER BY coalesce(a.closed_at,a.at),a.id LIMIT 1)

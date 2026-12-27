@@ -976,6 +976,13 @@
           "at": {
             "type": "string"
           },
+          "content": {
+            "description": "重複のときの中身の区分（match / mismatch / unverified）。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "contractVersion": {
             "type": "string"
           },
@@ -1083,6 +1090,13 @@
       },
       "DbCommandInvestigation": {
         "properties": {
+          "content": {
+            "description": "重複のときの中身の区分（match / mismatch / unverified）。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "correlationId": {
             "type": "string"
           },
@@ -1165,6 +1179,13 @@
               "null"
             ]
           },
+          "content": {
+            "description": "automatic の定義の duplicate だけに付く。match / mismatch / unverified。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "contractVersion": {
             "type": [
               "string",
@@ -1214,6 +1235,10 @@
           "recordName": {
             "type": "string"
           },
+          "resend": {
+            "description": "manual / automatic。automatic の定義だけ、条件付きで送り直せる（#1710）。",
+            "type": "string"
+          },
           "values": {
             "items": {
               "$ref": "#/components/schemas/DbCommandField"
@@ -1227,7 +1252,8 @@
           "recordName",
           "batchId",
           "values",
-          "operations"
+          "operations",
+          "resend"
         ],
         "type": "object"
       },
@@ -1430,6 +1456,13 @@
             ]
           },
           "recordName": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "resend": {
+            "description": "DB Command の無人の送り直し（#1710）。`manual`（省略時と同じ）か `automatic`。\n省いた定義の JSON は変えないので、既存の版も変わらない。",
             "type": [
               "string",
               "null"

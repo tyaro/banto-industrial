@@ -45,6 +45,11 @@ describe('DB連携管理', () => {
 		d.mode = 'zeroOrOne';
 		expect(forSave(d).page).toBeUndefined();
 	});
+	it('画面で編集して保存しても resend を落とさない', () => {
+		const d = { ...newDefinition('command'), resend: 'automatic' as const };
+		expect(forSave(d).resend).toBe('automatic');
+		expect(forSave(newDefinition('command'))).not.toHaveProperty('resend');
+	});
 	it('引数から用途を推測せず、レシピでは番号1列と公開列1〜200列だけを許す', () => {
 		const d = newDefinition('dataset');
 		const arg = newColumn('argument', 'number');

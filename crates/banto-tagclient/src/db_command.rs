@@ -20,11 +20,14 @@
 //! let still_wanted = || async { true };
 //! match client.execute("save_batch", &request, still_wanted).await {
 //!     DbExecuteOutcome::Success => { /* stored */ }
-//!     DbExecuteOutcome::Duplicate => { /* already stored earlier: not a success */ }
+//!     DbExecuteOutcome::Duplicate { content: DbDuplicateContent::Match } => {
+//!         /* an identical row is already there: may be treated as recorded */
+//!     }
+//!     DbExecuteOutcome::Duplicate { .. } => { /* a row with this id: not a success */ }
 //!     DbExecuteOutcome::Failed { .. }
 //!     | DbExecuteOutcome::Rejected { .. }
 //!     | DbExecuteOutcome::NotSent { .. } => { /* certainly not stored by this request */ }
-//!     DbExecuteOutcome::Unknown { .. } => { /* may be stored: never resend automatically */ }
+//!     DbExecuteOutcome::Unknown { .. } => { /* may be stored: see "Resending" */ }
 //! }
 //! # Ok(()) }
 //! ```
@@ -34,6 +37,27 @@
 //! [`DbClient::execute`] opens a new HTTP/1.1 connection for every call,
 //! sends the request at most once and never resends, reconnects or follows a
 //! redirect. A system proxy is not used.
+//!
+//! # Resending
+//!
+//! This client never resends by itself, and by default the application must
+//! not do so automatically either. Only for a command whose schema says
+//! [`DbResendPolicy::Automatic`] may the application send the same batch again
+//! after an unknown result, and only if all of this holds (design
+//! docs/hub/db-command-unattended-design.md, #1710):
+//!
+//! - a batch id is never reused for another batch, and one sender with one
+//!   record of its own writes a record name;
+//! - the recorded record name, batch id, trigger time and every value are sent
+//!   unchanged, with a new correlation id only;
+//! - the recorded contract version is used; after a version change nothing is
+//!   resent automatically;
+//! - the batch counts as recorded only on [`DbExecuteOutcome::Success`] or a
+//!   duplicate with [`DbDuplicateContent::Match`];
+//! - attempts are at least 5 s apart, longer if the failure lasts.
+//!
+//! **Do not use unattended resending yet**: it needs the Hub to keep accepting
+//! registrations after an unknown result, which is not implemented.
 //!
 //! # The confirmation
 //!
@@ -194,6 +218,46 @@ pub struct DbCommandSchema {
     pub values: Vec<DbCommandField>,
     /// What this key may do (`schema`, `execute`).
     pub operations: Vec<String>,
+    /// Whether the definition allows unattended resending; see the
+    /// [module doc](self). A Hub without this setting means `Manual`.
+    #[serde(default)]
+    pub resend: DbResendPolicy,
+}
+
+/// The `resend` setting of a command's definition.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(from = "String")]
+pub enum DbResendPolicy {
+    /// Never resend automatically. Also what an unknown value means.
+    #[default]
+    Manual,
+    /// The application may resend under the conditions of the
+    /// [module doc](self).
+    Automatic,
+}
+
+impl From<String> for DbResendPolicy {
+    fn from(value: String) -> Self {
+        match value.as_str() {
+            "automatic" => Self::Automatic,
+            _ => Self::Manual,
+        }
+    }
+}
+
+/// What the Hub says about the row that made an execution a duplicate. It
+/// does not say which request wrote that row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DbDuplicateContent {
+    /// The trigger time and every value are the same (nulls equal nulls).
+    Match,
+    /// At least one of them differs.
+    Mismatch,
+    /// The row to compare with was not found. Not a match.
+    Unverified,
+    /// The Hub did not say: a `manual` command, an older Hub, or a value this
+    /// crate does not know.
+    NotReported,
 }
 
 /// One value of a batch. The variant must be the type the schema declares.
@@ -466,9 +530,9 @@ pub enum DbExecuteOutcome {
     /// The Hub confirmed the commit of this request.
     Success,
     /// The same record name and batch id were already stored, by another
-    /// request. This one stored nothing. Whether the stored values are the
-    /// same is not known.
-    Duplicate,
+    /// request. This one stored nothing. Only [`DbDuplicateContent::Match`]
+    /// says that the stored values are the ones sent.
+    Duplicate { content: DbDuplicateContent },
     /// The Hub accepted the request's identity and confirms that it stored
     /// nothing. `code` is the Hub's, also when this crate does not know it.
     Failed { code: String },
@@ -476,8 +540,9 @@ pub enum DbExecuteOutcome {
     Rejected { code: String },
     /// Not one byte of the request was sent.
     NotSent { reason: DbNotSentReason },
-    /// The batch may or may not be stored. Record it, look it up later, and
-    /// never resend automatically. `code` is the Hub's, if it gave one.
+    /// The batch may or may not be stored. Record it and look it up later;
+    /// never resend automatically unless the conditions of the
+    /// [module doc](self) hold. `code` is the Hub's, if it gave one.
     Unknown {
         reason: DbUnknownReason,
         code: Option<String>,
@@ -962,10 +1027,24 @@ fn classify(status: StatusCode, body: &[u8], sent: &DbCommandRequest) -> DbExecu
     }
     match (outcome.as_str(), code) {
         ("success", _) => DbExecuteOutcome::Success,
-        ("duplicate", _) => DbExecuteOutcome::Duplicate,
+        ("duplicate", _) => DbExecuteOutcome::Duplicate {
+            content: duplicate_content(body),
+        },
         (_, Some(code)) if not_started => DbExecuteOutcome::Rejected { code },
         (_, Some(code)) => DbExecuteOutcome::Failed { code },
         (_, None) => unknown(Reason::UnreadableResponse, None),
+    }
+}
+
+/// Read apart from [`WireResult`], so that nothing about `content` can change
+/// which outcome the answer is.
+fn duplicate_content(body: &[u8]) -> DbDuplicateContent {
+    let answer = serde_json::from_slice::<serde_json::Value>(body).unwrap_or_default();
+    match answer.get("content").and_then(serde_json::Value::as_str) {
+        Some("match") => DbDuplicateContent::Match,
+        Some("mismatch") => DbDuplicateContent::Mismatch,
+        Some("unverified") => DbDuplicateContent::Unverified,
+        _ => DbDuplicateContent::NotReported,
     }
 }
 

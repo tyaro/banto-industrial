@@ -6,6 +6,10 @@ banto-industrial のリリースノート。日付は JST。バージョンは [
 
 ### Hub
 
+追加
+
+- DB Command の定義に `resend: "automatic"`（無人の送り直しを認める。省略は `manual`）を指定できます。この定義では全列に `SELECT` 権限が要り、重複のときに中身が同じか（`content`: `match` / `mismatch` / `unverified`）を返して監査に残します。`schema` の応答に `resend` が加わります。結果不明の後の受付停止は今のままなので、無人の送り直しはまだ使わないでください（[契約](docs/hub/db-resources-design.md)、#1710）。
+
 修正
 
 - 設定の一括適用の再反映待ちの間の DB 登録（`db-commands/{name}/execute`）は、`outcome` の無い 409 でなく、503 `reflection_pending`（`outcome: failed`・`started: false`）で断ります。登録は始まっていないので、`DbClient` では `Unknown` でなく `Rejected` になります。受付の後、登録を始める前に再反映待ちになった場合は、版と相関 ID の付いた同じコードで断ります（`Failed`）（[契約](docs/hub/db-resources-design.md)、#1692）。
@@ -16,6 +20,10 @@ banto-industrial のリリースノート。日付は JST。バージョンは [
 
 - `DbClient` で、Hub の DB Command（既設の表への 1 バッチの登録）と、その一覧・schema を呼べます。キーは DB 操作専用キー（`DbApiKey`）です。`execute` は要求を 1 回だけ送り、送る直前に利用側の確認を呼びます。結果は `Result` でなく 6 区分の `DbExecuteOutcome` で返ります。`Unknown` は保存されたかもしれないので、自動で再送しないでください（[契約と使い方](docs/hub/db-resources-design.md)、#1692）。
 - `DbClient` で、Dataset の一覧・schema と、レシピ照会（`zeroOrOne`、`dataset_one`）を呼べます。行は schema の全列を照合してから返します。行が無いのは `Ok(None)` だけで、失敗は `DbRowsError` です。一覧（`page`）は `dataset_page` で 1 ページずつ読み、続きは `next_cursor` で取ります（[契約と使い方](docs/hub/db-resources-design.md)、#1692）。
+
+変更
+
+- **破壊的変更:** `DbExecuteOutcome::Duplicate` は `Duplicate { content }`（`DbDuplicateContent`）になりました。記録済みとみなせるのは `Match` だけです。`DbCommandSchema` に `resend`（`DbResendPolicy`）が加わりました（#1710）。
 
 ## v0.3.0-alpha.12 — 2026-12-27（アルファ）
 

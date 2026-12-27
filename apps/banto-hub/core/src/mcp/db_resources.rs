@@ -53,7 +53,8 @@ pub(super) fn register(
             "mode":{"enum":["zeroOrOne","page",null],"description":"一覧は page と page 設定を指定。レシピ照会は zeroOrOne。NULL 不可の整数または文字列の引数 1 列と公開列 1〜200 列。未指定では照会不可。"},
             "page":page,
             "recordName":{"type":["string","null"]},"uniqueConstraint":{"type":["string","null"]},
-            "allowInsecureLoopback":{"type":"boolean","default":false,"description":"開発用のループバック IP だけで平文接続を許す。"}
+            "allowInsecureLoopback":{"type":"boolean","default":false,"description":"開発用のループバック IP だけで平文接続を許す。"},
+            "resend":{"enum":["manual","automatic",null],"description":"command のみ。無人の送り直しを認めるなら automatic（全列に SELECT 権限が必要）。省略は manual。"}
         }
     });
     registry.tool(json!({

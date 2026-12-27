@@ -39,17 +39,37 @@ pub(crate) enum CommandError {
     SchemaChanged,
     Stopped,
     ReflectionPending,
-    Duplicate,
+    /// 中身の区分は `resend: automatic` の定義だけが持つ（#1710）。
+    Duplicate(Option<Content>),
     Unknown,
     UnknownTimeout,
 }
 use CommandError::*;
+
+/// 重複のとき、既にある行が送られた内容と同じか。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Content {
+    Match,
+    Mismatch,
+    /// 比べる行が見つからなかった。
+    Unverified,
+}
+
+impl Content {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Match => "match",
+            Self::Mismatch => "mismatch",
+            Self::Unverified => "unverified",
+        }
+    }
+}
 impl CommandError {
     pub(crate) fn status(self) -> u16 {
         match self {
             Unauthorized => 401,
             Forbidden => 403,
-            ContractChanged | SchemaChanged | Duplicate => 409,
+            ContractChanged | SchemaChanged | Duplicate(_) => 409,
             Invalid | TooLarge => 422,
             Timeout | UnknownTimeout => 504,
             Busy | Database | Storage | Stopped | ReflectionPending | Unknown
@@ -71,7 +91,7 @@ impl CommandError {
             SchemaChanged => "schema_changed",
             Stopped => "registration_stopped",
             ReflectionPending => "reflection_pending",
-            Duplicate => "already_recorded",
+            Duplicate(_) => "already_recorded",
         }
     }
 }
@@ -80,7 +100,7 @@ type Outcome = Result<(), CommandError>;
 fn outcome(result: Outcome) -> &'static str {
     match result {
         Ok(()) => "success",
-        Err(Duplicate) => "duplicate",
+        Err(Duplicate(_)) => "duplicate",
         Err(Unknown | UnknownTimeout) => "unknown",
         Err(_) => "failed",
     }
@@ -221,7 +241,8 @@ pub(crate) async fn command_schema(
             .collect::<Vec<_>>();
         Ok(
             json!({"name":name,"contractVersion":c.version,"recordName":c.definition.record_name,
-            "batchId":batch,"values":values,"operations":c.operations}),
+            "batchId":batch,"values":values,"operations":c.operations,
+            "resend":if c.definition.resend_automatic() { "automatic" } else { "manual" }}),
         )
     }
     .await;
@@ -235,6 +256,9 @@ fn response(result: Outcome, identity: Option<(&str, &str)>) -> (u16, Value) {
     let mut reply = json!({"outcome":outcome(result)});
     if let Err(e) = result {
         reply["code"] = json!(e.code())
+    }
+    if let Err(Duplicate(Some(content))) = result {
+        reply["content"] = json!(content.as_str())
     }
     if let Some((version, correlation)) = identity {
         reply["contractVersion"] = json!(version);

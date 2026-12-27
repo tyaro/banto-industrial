@@ -46,6 +46,8 @@ struct DbCommandSchema {
     batch_id: DbCommandField,
     values: Vec<DbCommandField>,
     operations: Vec<String>,
+    /// manual / automatic。automatic の定義だけ、条件付きで送り直せる（#1710）。
+    resend: String,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -71,6 +73,8 @@ struct DbCommandResult {
     contract_version: Option<String>,
     correlation_id: Option<String>,
     code: Option<String>,
+    /// automatic の定義の duplicate だけに付く。match / mismatch / unverified。
+    content: Option<String>,
     /// 相関 ID のない早期拒否では false。応答喪失時は登録結果を推定しない。
     started: Option<bool>,
 }

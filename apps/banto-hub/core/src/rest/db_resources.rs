@@ -432,6 +432,8 @@ struct DbCommandStatus {
 struct DbCommandInvestigation {
     id: i64,
     result: String,
+    /// 重複のときの中身の区分（match / mismatch / unverified）。
+    content: Option<String>,
     source_id: Option<String>,
     request_id: Option<i64>,
     correlation_id: String,
@@ -446,6 +448,8 @@ struct DbCommandAudit {
     correlation_id: String,
     result: String,
     reason: Option<String>,
+    /// 重複のときの中身の区分（match / mismatch / unverified）。
+    content: Option<String>,
     resource_id: i64,
     contract_version: String,
 }
