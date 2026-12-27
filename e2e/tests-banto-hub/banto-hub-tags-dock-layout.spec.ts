@@ -30,6 +30,9 @@
  * 15. #1199: 低い画面（1093×614 と、800×600 の 150% = 533×400）で収集グループを選んでも、
  * ホイールで中央を送るとタグの行が画面に入り押せる（複数選択でも同じ）。1920×1080 では中央は
  * スクロールしない。
+ * 16〜18. #1199（2026-12-27 オーナー決定）: 中間の幅（901〜1199px）では、編集していない右（属性）を
+ *    自動で右端の帯へ畳む。編集を始めると開き、閉じるとまた畳む。利用者が開いたら畳まない。
+ *    畳んだこと・戻したことは保存せず、ほかの変更は右が開いた配置で保存する。
  *
  * どのテストも既定の配置で終える（後の spec に残さない）。ファイル名は
  * `banto-hub-smoke.spec.ts` より辞書順で後（`banto-hub-auth.ts` の注記）。前提データは REST で
@@ -741,5 +744,302 @@ test.describe.serial('banto-hub タグ登録のドックの枠 (#1253)', () => {
 		} finally {
 			await page.setViewportSize(WIDE);
 		}
+	});
+
+	const rightBandTab = () => page.locator('button[data-dock-band-tab="right"]');
+	const attributeNote = () => page.getByTestId('tag-attribute-empty');
+
+	/** 自動で畳まれている（帯のタブが出て、案内は見えず、「属性」は押されていない）。 */
+	async function expectAutoCollapsed(): Promise<void> {
+		await expect(rightBandTab()).toBeVisible();
+		await expect(attributeNote()).toBeHidden();
+		await expect(attributeToggle()).toHaveAttribute('aria-pressed', 'false');
+	}
+
+	async function expectRightOpen(): Promise<void> {
+		await expect(attributeNote()).toBeVisible();
+		await expect(rightBandTab()).toHaveCount(0);
+		await expect(attributeToggle()).toHaveAttribute('aria-pressed', 'true');
+	}
+
+	/** 保存値（JSON）の右（属性）が帯に入っているか。 */
+	function rightIsBanded(raw: string | null): boolean {
+		const value = JSON.parse(raw ?? '{}') as { layout?: { autoHidden?: { node: unknown }[] } };
+		return (value.layout?.autoHidden ?? []).some((entry) =>
+			JSON.stringify(entry.node).includes('"id":"right"')
+		);
+	}
+
+	/** `action` の間（と、保存の待ちの後まで）に送った配置の保存。 */
+	async function layoutPutsDuring(action: () => Promise<void>): Promise<string[]> {
+		const puts: string[] = [];
+		const onRequest = (req: Request) => {
+			if (req.url().includes(DOCK_SETTING) && req.method() === 'PUT')
+				puts.push(req.postData() ?? '');
+		};
+		page.on('request', onRequest);
+		try {
+			await action();
+			await page.waitForTimeout(800);
+		} finally {
+			page.off('request', onRequest);
+		}
+		return puts;
+	}
+
+	test('16. 中間の幅（1093×614）では属性を畳んで始め、編集で開き、閉じると畳む。配置は書かない（#1199）', async () => {
+		await clearSavedLayout();
+		// 広い幅で開いて幅だけ狭めると畳み、広げると元の場所と幅へ戻る。写しも変わらない。
+		await openTags();
+		await expectRightOpen();
+		await expect.poll(async () => (await localCopies()).length).toBe(1);
+		const copies = await localCopies();
+		const noteBox = await attributeNote().boundingBox();
+
+		try {
+			const puts = await layoutPutsDuring(async () => {
+				await page.setViewportSize(SCALED_125);
+				await expectAutoCollapsed();
+				await page.setViewportSize(WIDE);
+				await expectRightOpen();
+				expect((await attributeNote().boundingBox())!.width).toBeCloseTo(noteBox!.width, 0);
+				await page.waitForTimeout(800);
+				expect(await localCopies()).toEqual(copies);
+
+				// 中間の幅で開いても、畳んで始まる。
+				await page.setViewportSize(SCALED_125);
+				await openTags();
+				await expectAutoCollapsed();
+
+				// 帯のタブで引き出すだけなら、開いたとは数えない。
+				await rightBandTab().click();
+				await expect(attributeNote()).toBeVisible();
+				await page.keyboard.press('Escape');
+				await expectAutoCollapsed();
+
+				// タグを選ぶと元の場所に開き、一覧を押しても閉じない。閉じるとまた畳む。
+				await openEditor();
+				await expect(editPane()).toBeVisible();
+				await expect(rightBandTab()).toHaveCount(0);
+				await expect(attributeToggle()).toHaveAttribute('aria-pressed', 'true');
+				await page.getByRole('gridcell', { name: TAG_NAME, exact: true }).click();
+				await expect(editPane().getByLabel('単位')).toBeVisible();
+				await editPane().getByRole('button', { name: '閉じる' }).click();
+				await expect(editPane()).toHaveCount(0);
+				await expectAutoCollapsed();
+				await page.getByPlaceholder('名前・アドレスで検索').fill('');
+
+				// 狭い幅との行き来の後も畳んだまま。広げると開く。
+				await page.setViewportSize(NARROW);
+				await expect(treeToggle()).toHaveCount(0);
+				await page.setViewportSize(SCALED_125);
+				await expect(treeToggle()).toBeVisible();
+				await expectAutoCollapsed();
+				await page.setViewportSize(WIDE);
+				await expectRightOpen();
+			});
+			expect(puts).toEqual([]);
+			expect(await savedLayout()).toBeNull();
+			for (const [, value] of await localCopies()) expect(rightIsBanded(value)).toBe(false);
+		} finally {
+			await page.setViewportSize(WIDE);
+		}
+		await clearSavedLayout();
+	});
+
+	test('17. 中間の幅で利用者が開いた属性は、その幅を出るまで畳まない（#1199）', async () => {
+		await clearSavedLayout();
+		await page.setViewportSize(SCALED_125);
+		try {
+			await openTags();
+			const openers: [string, () => Promise<void>][] = [
+				['「属性」ボタン（1 回）', () => attributeToggle().click()],
+				[
+					'「表示」メニュー',
+					async () => {
+						await page.getByTestId('tag-view-menu').click();
+						const item = page.getByRole('menuitemcheckbox', { name: '属性', exact: true });
+						await expect(item).toHaveAttribute('aria-checked', 'false');
+						await item.click();
+					}
+				],
+				[
+					'帯のピン',
+					async () => {
+						await rightBandTab().click();
+						await page
+							.getByRole('button', { name: '属性を元の場所に固定（ピンを留める）' })
+							.click();
+					}
+				]
+			];
+			for (const [name, open] of openers) {
+				await test.step(name, async () => {
+					await expectAutoCollapsed();
+					await open();
+					await expectRightOpen();
+					// 編集を開いて閉じても、開いたまま。
+					await openEditor();
+					await expect(editPane()).toBeVisible();
+					await editPane().getByRole('button', { name: '閉じる' }).click();
+					await expect(editPane()).toHaveCount(0);
+					await expectRightOpen();
+					await page.getByPlaceholder('名前・アドレスで検索').fill('');
+					// 広げてから戻すと、また畳む。
+					await page.setViewportSize(WIDE);
+					await expectRightOpen();
+					await page.setViewportSize(SCALED_125);
+				});
+			}
+			await expectAutoCollapsed();
+			expect(await savedLayout()).toBeNull();
+		} finally {
+			await page.setViewportSize(WIDE);
+		}
+		await clearSavedLayout();
+	});
+
+	test('18. 中間の幅での変更は属性が開いた配置で保存し、保存済みの配置も畳んで見せるだけで上書きしない（#1199）', async () => {
+		await clearSavedLayout();
+		await page.setViewportSize(SCALED_125);
+		try {
+			await openTags();
+			await expectAutoCollapsed();
+			// ツリーの幅を変える。
+			const before = (await tree().boundingBox())!;
+			const put = dockSetting('PUT');
+			await page.mouse.move(before.x + before.width + 3, before.y + before.height / 2);
+			await page.mouse.down();
+			await page.mouse.move(before.x + before.width + 63, before.y + before.height / 2, {
+				steps: 4
+			});
+			await page.mouse.up();
+			expect((await put).ok()).toBe(true);
+			expect((await tree().boundingBox())!.width).toBeGreaterThan(before.width + 30);
+			await expectAutoCollapsed();
+			const saved = await savedLayout();
+			expect(saved).toContain('"id":"right"');
+			expect(rightIsBanded(saved)).toBe(false);
+
+			// 保存した後の開き直し・編集・広い幅との行き来でも、保存値を書かない。
+			const puts = await layoutPutsDuring(async () => {
+				await openTags();
+				await expectAutoCollapsed();
+				await openEditor();
+				await expect(editPane()).toBeVisible();
+				await editPane().getByRole('button', { name: '閉じる' }).click();
+				await expectAutoCollapsed();
+				await page.getByPlaceholder('名前・アドレスで検索').fill('');
+				await page.setViewportSize(WIDE);
+				await expectRightOpen();
+				await page.setViewportSize(SCALED_125);
+				await expectAutoCollapsed();
+			});
+			expect(puts).toEqual([]);
+			expect(await savedLayout()).toBe(saved);
+
+			// 「既定に戻す」の後も畳み、保存するのは属性が開いた既定。
+			const reset = dockSetting('PUT');
+			await resetLayout();
+			expect((await reset).ok()).toBe(true);
+			await expectAutoCollapsed();
+			await page.waitForTimeout(800);
+			const restored = await savedLayout();
+			expect(restored).not.toBe(saved);
+			expect(rightIsBanded(restored)).toBe(false);
+			expect(logIsBanded(restored)).toBe(true);
+		} finally {
+			await page.setViewportSize(WIDE);
+		}
+		await clearSavedLayout();
+	});
+
+	/** 保存値の木の右（属性）を、中央の左か上へ単独で動かした保存値にする。 */
+	function moveRight(raw: string, place: 'left' | 'top'): string {
+		type Node = { type: string; id: string; children?: Node[]; sizes?: number[] };
+		const value = JSON.parse(raw) as { layout: { docked: Node } };
+		let right: Node | undefined;
+		const take = (node: Node): void => {
+			const index = node.children?.findIndex((child) => child.id === 'right') ?? -1;
+			if (index >= 0) {
+				right = node.children!.splice(index, 1)[0];
+				node.sizes!.splice(index, 1);
+				const total = node.sizes!.reduce((a, b) => a + b, 0);
+				node.sizes = node.sizes!.map((size) => size / total);
+			}
+			node.children?.forEach(take);
+		};
+		take(value.layout.docked);
+		expect(right).toBeDefined();
+		const put = (node: Node): boolean => {
+			const index = node.children?.findIndex((child) => child.id === 'center') ?? -1;
+			if (index < 0) return node.children?.some(put) ?? false;
+			node.children![index] = {
+				type: 'split',
+				id: 'e2e-moved-right',
+				...{ direction: place === 'left' ? 'row' : 'column' },
+				children: [right!, node.children![index]],
+				sizes: [0.4, 0.6]
+			};
+			return true;
+		};
+		expect(put(value.layout.docked)).toBe(true);
+		return JSON.stringify(value);
+	}
+
+	test('19. 中央の左や上へ単独で動かした属性は、中間の幅でも畳まず、配置を書かない（#1199）', async () => {
+		/** 属性が中央の左（上）に見えていて、帯に無い。 */
+		async function expectMovedRight(place: 'left' | 'top'): Promise<void> {
+			await expectRightOpen();
+			const note = (await attributeNote().boundingBox())!;
+			const list = (await page.locator('.list-pane').boundingBox())!;
+			if (place === 'left') expect(note.x + note.width).toBeLessThanOrEqual(list.x + 1);
+			else expect(note.y + note.height).toBeLessThanOrEqual(list.y + 1);
+		}
+
+		try {
+			for (const place of ['left', 'top'] as const) {
+				await test.step(place, async () => {
+					// 広い幅で既定の配置を保存させ、その値の属性を動かして入れ直す。
+					await page.setViewportSize(WIDE);
+					await clearSavedLayout();
+					await openTags();
+					const saving = dockSetting('PUT');
+					await resetLayout();
+					expect((await saving).ok()).toBe(true);
+					const value = moveRight((await savedLayout())!, place);
+					const put = await page.request.put(DOCK_SETTING, {
+						headers: authedHeaders,
+						data: { value }
+					});
+					expect(put.ok(), await put.text()).toBe(true);
+					await page.evaluate(() => {
+						for (const key of Object.keys(localStorage)) {
+							if (key.startsWith('banto.dock.v2.tags:')) localStorage.removeItem(key);
+						}
+					});
+
+					const puts = await layoutPutsDuring(async () => {
+						// 中間の幅で開き直す。
+						await page.setViewportSize(SCALED_125);
+						await openTags();
+						await expectMovedRight(place);
+						// 広い幅で開いて狭める。
+						await page.setViewportSize(WIDE);
+						await openTags();
+						await expectMovedRight(place);
+						await page.setViewportSize(SCALED_125);
+						await expect(treeToggle()).toBeVisible();
+						await page.waitForTimeout(800);
+						await expectMovedRight(place);
+					});
+					expect(puts).toEqual([]);
+					expect(await savedLayout()).toBe(value);
+				});
+			}
+		} finally {
+			await page.setViewportSize(WIDE);
+		}
+		await clearSavedLayout();
 	});
 });
