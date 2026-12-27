@@ -146,7 +146,7 @@ impl ServerCertVerifier for ExactCertificateVerifier {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::process::Command;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -157,14 +157,14 @@ mod tests {
 
     const CATALOG: &str = r#"{"revision":1,"run_id":2,"collection_mode":"configured","tags":[]}"#;
 
-    struct TestCertificate {
+    pub(crate) struct TestCertificate {
         _temp: tempfile::TempDir,
-        pem: String,
-        server: Arc<rustls::ServerConfig>,
+        pub(crate) pem: String,
+        pub(crate) server: Arc<rustls::ServerConfig>,
     }
 
     impl TestCertificate {
-        fn generate() -> Self {
+        pub(crate) fn generate() -> Self {
             let temp = tempfile::tempdir().unwrap();
             let cert = temp.path().join("server.pem");
             let key = temp.path().join("server.key");

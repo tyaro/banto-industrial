@@ -2,6 +2,14 @@
 
 banto-industrial のリリースノート。日付は JST。バージョンは [SemVer](https://semver.org/lang/ja/) 準拠（`publish = false` のワークスペースで、タグはリポジトリ状態の目印）。
 
+## 未リリース
+
+### banto-tagclient
+
+追加
+
+- `DbClient` で、Hub の DB Command（既設の表への 1 バッチの登録）と、その一覧・schema を呼べます。キーは DB 操作専用キー（`DbApiKey`）です。`execute` は要求を 1 回だけ送り、送る直前に利用側の確認を呼びます。結果は `Result` でなく 6 区分の `DbExecuteOutcome` で返ります。`Unknown` は保存されたかもしれないので、自動で再送しないでください（[契約と使い方](docs/hub/db-resources-design.md)、#1692）。
+
 ## v0.3.0-alpha.12 — 2026-12-27（アルファ）
 
 Hub に、要求の順に書いて失敗したら止める口と、離れた番地の複数のタグを PLC への 1 回の要求で読む口・書く口を足しました。どれも、利用側のアプリ向けの SDK（`banto-tagclient`）から呼べます。警報サーバーは、種別ごとに履歴を引けるようになりました。ChronoGazer の機能は変わりません。**新しい読み書きの口は模擬の PLC で確かめたもので、実機の PLC では未確認です。**

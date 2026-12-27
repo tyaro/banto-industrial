@@ -146,6 +146,7 @@ async fn exercise_batch(
     .await
     .unwrap();
     concurrent(pg, &app, schema, &secret, version).await;
+    through_tagclient(pg, env, schema, &secret, version).await;
     disconnected(pg, env, schema, &secret, version).await;
     disconnect_during_insert_and_commit(pg, env, schema, &secret, version).await;
     audit_recovery(pg, env, &app, schema, &secret, version).await;
@@ -424,6 +425,63 @@ async fn concurrent(
     assert_eq!(duplicate.1["outcome"], "duplicate");
     assert_eq!(duplicate.1["code"], "already_recorded");
     assert_eq!(row_count(pg, schema).await, before + 1);
+}
+
+/// #1692: SDK の口から実 DB まで通し、成功・重複と、取りやめで 1 行も増えないことを確かめる。
+async fn through_tagclient(
+    pg: &mut PgConnection,
+    env: &TestEnv,
+    schema: &str,
+    secret: &str,
+    version: &str,
+) {
+    use banto_server::{ServerConfig, WriteLedger};
+    use banto_tagclient::{
+        DbApiKey, DbBatchId, DbClient, DbCommandRequest, DbExecuteOutcome, DbNotSentReason,
+        DbValue, Endpoint,
+    };
+    let before = row_count(pg, schema).await;
+    let writes = WriteLedger::new();
+    let server = crate::runtime::serve_plain(
+        ServerConfig {
+            bind: "127.0.0.1".into(),
+            port: 0,
+        },
+        with_local_admin_boundary(env.router.clone(), env.local.clone()),
+        &writes,
+    )
+    .await
+    .unwrap();
+    let endpoint = Endpoint::new(format!("http://{}", server.local_addr())).unwrap();
+    let client = DbClient::new(endpoint, DbApiKey::new(secret.into()).unwrap()).unwrap();
+    for (correlation, second, approve, expected, rows) in [
+        (
+            "sdk-cancel",
+            20,
+            false,
+            DbExecuteOutcome::NotSent {
+                reason: DbNotSentReason::Cancelled,
+            },
+            0,
+        ),
+        ("sdk-first", 21, true, DbExecuteOutcome::Success, 1),
+        ("sdk-again", 22, true, DbExecuteOutcome::Duplicate, 1),
+    ] {
+        let request = DbCommandRequest {
+            contract_version: version.into(),
+            correlation_id: correlation.into(),
+            record_name: "line1".into(),
+            batch_id: DbBatchId::string("sdk").unwrap(),
+            triggered_at: format!("2026-12-19T02:00:{second}.5Z"),
+            values: vec![("weight".into(), DbValue::Decimal("11.25".into()))],
+        };
+        let outcome = client
+            .execute("save_batch", &request, || std::future::ready(approve))
+            .await;
+        assert_eq!(outcome, expected, "{correlation}");
+        assert_eq!(row_count(pg, schema).await, before + rows);
+    }
+    server.stop().await;
 }
 
 async fn disconnected(
