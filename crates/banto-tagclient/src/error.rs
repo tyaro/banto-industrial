@@ -126,6 +126,24 @@ pub enum ErrorKind {
     /// changes that are not applied, or its settings or collection changed
     /// during the read. No value is returned.
     ReadTargetChanged,
+    /// DB Command (#1692): the resource name is not `[a-z][a-z0-9_]{0,62}`.
+    /// Nothing was sent.
+    InvalidDbCommandName,
+    /// DB Command list/schema: 404 - this Hub has no DB Command routes (an
+    /// older Hub, or a wrong path prefix). It never means "no such name":
+    /// that is [`Self::DbCommandForbidden`], because the Hub does not tell
+    /// which names exist.
+    DbCommandsUnsupported,
+    /// DB Command list/schema: 403 - the key has no `schema` permission for
+    /// this name or the name does not exist (the Hub does not tell which), or
+    /// the connection is plain HTTP from another PC. An older Hub without the
+    /// routes that is still in local administration mode also answers 403 to
+    /// another PC.
+    DbCommandForbidden,
+    /// DB Command list/schema: 409, 422, 503 or 504 - the Hub has the route
+    /// but could not answer now (for example its audit database is not
+    /// available, or its settings need to be applied again).
+    DbCommandUnavailable,
 }
 
 impl ErrorKind {
@@ -164,6 +182,10 @@ impl ErrorKind {
             Self::ReadFailed => "read_failed",
             Self::ReadNotOneRequest => "read_not_one_request",
             Self::ReadTargetChanged => "read_target_changed",
+            Self::InvalidDbCommandName => "invalid_db_command_name",
+            Self::DbCommandsUnsupported => "db_commands_unsupported",
+            Self::DbCommandForbidden => "db_command_forbidden",
+            Self::DbCommandUnavailable => "db_command_unavailable",
         }
     }
 

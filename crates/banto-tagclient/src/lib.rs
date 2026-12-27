@@ -56,6 +56,13 @@
 //! resend automatically: a read showing the old value does not prove that
 //! nothing was written.
 //!
+//! [`DbClient`] (#1692) calls the Hub's DB Commands: one batch into an
+//! existing database table, sent at most once, with a last confirmation right
+//! before the request leaves. It takes a [`DbApiKey`], not a [`SecretApiKey`].
+//! [`DbClient::execute`] returns a [`DbExecuteOutcome`] instead of a `Result`;
+//! treat [`DbExecuteOutcome::Unknown`], and a future dropped after the
+//! confirmation, as "may have been stored". See the [`db_command`] module doc.
+//!
 //! [`RestClient::write_tag`] is deliberately independent of `worker.rs`'s
 //! reconnect/backoff supervisor: it is a single request that never retries
 //! automatically (2026-09-01 owner decision), because resending a write the
@@ -109,6 +116,8 @@
 
 pub mod binding;
 pub mod close;
+pub mod db_command;
+mod db_transport;
 pub mod endpoint;
 pub mod error;
 mod handle;
@@ -134,6 +143,10 @@ pub use binding::{
     resolve_bindings, BindingRequest, BindingResolution, ResolvedBinding, UnresolvedBinding,
     UnresolvedReason,
 };
+pub use db_command::{
+    DbBatchId, DbClient, DbCommandEntry, DbCommandField, DbCommandRequest, DbCommandSchema,
+    DbExecuteOutcome, DbNotSentReason, DbRequestError, DbTimeouts, DbUnknownReason, DbValue,
+};
 pub use endpoint::{Endpoint, RestUrls};
 pub use error::{Error, ErrorKind, Result, WriteErrorDetail};
 pub use handle::TagClientHandle;
@@ -141,7 +154,7 @@ pub use pinned_tls::PinnedHubTls;
 pub use read_now::{ReadNowValue, ReadValue};
 pub use read_together::ReadTogetherValues;
 pub use rest::RestClient;
-pub use secret::{SecretApiKey, SecretError};
+pub use secret::{DbApiKey, SecretApiKey, SecretError};
 pub use types::{
     BindingView, CatalogSnapshot, CatalogTag, CollectionMode, GenerationSnapshot, HubStatus,
     StableTagId, TagClientConnectionState, TagClientState, ValueEntry, ValueQuality, ValueSource,

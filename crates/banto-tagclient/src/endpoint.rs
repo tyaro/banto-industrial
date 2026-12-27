@@ -118,6 +118,15 @@ impl Endpoint {
         self.value_url("read-now")
     }
 
+    /// `/api/v1/db-commands` followed by `rest`, one path segment each (#1692).
+    pub(crate) fn db_commands_url(&self, rest: &[&str]) -> Url {
+        let mut url = append_path(&self.base, "db-commands");
+        url.path_segments_mut()
+            .expect("HTTP URLs always support path segment mutation")
+            .extend(rest);
+        url
+    }
+
     /// `GET /api/v1/values/{external_name}/read-now` (#1670).
     pub(crate) fn read_now_url(&self, external_name: &str) -> Url {
         let mut url = self.value_url(external_name);

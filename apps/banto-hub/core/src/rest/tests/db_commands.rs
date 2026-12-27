@@ -271,3 +271,96 @@ async fn command_lan_requires_tls_and_separate_db_grants() {
     assert_eq!(body["code"], "registration_stopped");
     assert_eq!(body["correlationId"], "stopped");
 }
+
+/// #1692: 利用側の SDK（`banto_tagclient::DbClient`）を、本物の待受とルーターにつなぐ。
+/// PostgreSQL には届かない場面（権限なし・版違い・入力不正・受付停止）で、契約の読み方をそろえる。
+#[tokio::test]
+async fn tagclient_reads_the_answers_of_the_real_routes() {
+    use banto_server::{ServerConfig, WriteLedger};
+    use banto_tagclient::{
+        DbApiKey, DbBatchId, DbClient, DbCommandRequest, DbExecuteOutcome, DbValue, Endpoint,
+        ErrorKind,
+    };
+
+    let env = test_env().await;
+    let (status, conn) = admin_post(
+        &env.router,
+        "/api/plc-connections",
+        &env.admin_token,
+        json!({
+            "name":"writer","protocol":"postgres","enabled":true,"simulation":false,
+            "settings":{"host":"127.0.0.1","port":5432,"database":"erp","username":"writer"}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let id = conn["id"].as_i64().unwrap();
+    let active = publish(&env, id, "private_schema", false, false).await;
+    let version = active["contractVersion"].as_str().unwrap();
+    let writes = WriteLedger::new();
+    let server = crate::runtime::serve_plain(
+        ServerConfig {
+            bind: "127.0.0.1".into(),
+            port: 0,
+        },
+        with_local_admin_boundary(env.router.clone(), env.local.clone()),
+        &writes,
+    )
+    .await
+    .unwrap();
+    let client = |secret: String| {
+        let endpoint = Endpoint::new(format!("http://{}", server.local_addr())).unwrap();
+        DbClient::new(endpoint, DbApiKey::new(secret).unwrap()).unwrap()
+    };
+    let writer = client(issue(&env, &active, "writer", &["schema", "execute"]).await);
+    let reader = client(issue(&env, &active, "reader", &["schema"]).await);
+    let stranger = client(format!("bdb_{}", "0".repeat(64)));
+
+    let list = writer.list_commands().await.unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].contract_version, version);
+    let schema = writer.command_schema("save_batch").await.unwrap();
+    assert_eq!(schema.contract_version, version);
+    assert_eq!(schema.record_name, "line1");
+    assert_eq!(schema.batch_id.data_type, "string");
+    assert_eq!(schema.batch_id.name, None);
+    assert_eq!(schema.values[0].name.as_deref(), Some("weight"));
+    assert_eq!(schema.values[0].scale, Some(2));
+    // 名前が無いことは 404 でなく 403 で返る（SDK の「対応していない」と紛れない）。
+    let error = writer.command_schema("missing").await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::DbCommandForbidden);
+    let error = stranger.list_commands().await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unauthorized);
+
+    let request = |version: &str, weight: &str| DbCommandRequest {
+        contract_version: version.into(),
+        correlation_id: "run-1".into(),
+        record_name: "line1".into(),
+        batch_id: DbBatchId::string("00042").unwrap(),
+        triggered_at: "2026-12-19T01:00:00Z".into(),
+        values: vec![("weight".into(), DbValue::Decimal(weight.into()))],
+    };
+    let good = request(version, "11.25");
+    let failed = |code: &str| DbExecuteOutcome::Failed { code: code.into() };
+    let rejected = |code: &str| DbExecuteOutcome::Rejected { code: code.into() };
+    for (client, request, expected) in [
+        (&stranger, &good, rejected("unauthorized")),
+        (&reader, &good, rejected("forbidden")),
+        (
+            &writer,
+            &request("obsolete", "11.25"),
+            failed("contract_changed"),
+        ),
+        (
+            &writer,
+            &request(version, "11.255"),
+            failed("invalid_request"),
+        ),
+        (&writer, &good, failed("registration_stopped")),
+    ] {
+        let outcome = client
+            .execute("save_batch", request, || std::future::ready(true))
+            .await;
+        assert_eq!(outcome, expected);
+    }
+}

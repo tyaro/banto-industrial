@@ -1,6 +1,6 @@
 # Hub の外部 DB 連携 — Dataset と DB Command
 
-**2026-12-19 段 4**。定義の管理・検証、DB 操作専用キー、Dataset の一覧・schema、§6.1 のページ取得、§6.2 のレシピ照会、§7 のバッチ登録と登録受付・復旧を実装した。利用側での画面表示・CSV 作成は下流の範囲。2026-12-27 にバッチ登録中の Hub の強制終了と無通信を確かめた（§10）。
+**2026-12-19 段 4**。定義の管理・検証、DB 操作専用キー、Dataset の一覧・schema、§6.1 のページ取得、§6.2 のレシピ照会、§7 のバッチ登録と登録受付・復旧を実装した。利用側での画面表示・CSV 作成は下流の範囲。2026-12-27 にバッチ登録中の Hub の強制終了と無通信を確かめた（§10）。同日、利用側のアプリ向けの SDK（`banto-tagclient`）に DB Command の口 `DbClient` を足した（§7.4、#1692。Dataset の口は無い）。
 
 ## 1. 決定済みの境界と今回の対象
 
@@ -297,6 +297,40 @@ B 段への引渡し案として、SCADA は初回送信前に実行 ID、定義
 照合結果は担当者の判断記録として残し、元の応答や重複時の NG を書き替えない。照合を契機に再送したり、完了ビットを立てたりしない。
 
 保存結果と調査状態は別に扱う。今回の COMMIT を証明できないときも、§3.2 の管理者が後述の手順で「証明不能・調査終了」を記録できる。保存結果は `unknown` のまま残す。成功監査が保持期限を過ぎ、SCADA 側だけに結果不明の記録が残った場合も同じ扱いとする。
+
+### 7.4 クライアントの口 `DbClient`（#1692、2026-12-27）
+
+利用側のアプリは `banto-tagclient` の `DbClient` で一覧・schema・登録を呼べる。DB 操作専用キーは、タグ用の `SecretApiKey` と別の型 `DbApiKey` で渡す。使い方と型の正は [`db_command.rs`](../../crates/banto-tagclient/src/db_command.rs) の冒頭。
+
+```rust
+pub async fn list_commands(&self) -> Result<Vec<DbCommandEntry>>;
+pub async fn command_schema(&self, name: &str) -> Result<DbCommandSchema>;
+pub async fn execute<C, Fut>(&self, name: &str, request: &DbCommandRequest, confirm: C) -> DbExecuteOutcome
+where C: FnOnce() -> Fut + Send, Fut: Future<Output = bool> + Send;
+```
+
+`execute` は `Result` でなく、次の 6 区分を直接返す。
+
+| 区分                       | 条件                                                                                                    | 保存                       |
+| -------------------------- | ------------------------------------------------------------------------------------------------------- | -------------------------- |
+| `Success`                  | 200 `success`。版と相関 ID が送ったものと一致                                                           | この要求で保存済み         |
+| `Duplicate`                | 409 `duplicate`。同じく一致                                                                             | 以前の要求で保存済み       |
+| `Failed { code }`          | `failed`（4xx・503・504）。同じく一致                                                                   | この要求では保存していない |
+| `Rejected { code }`        | `failed` かつ `"started": false`。版と相関 ID は、両方の省略か、両方の一致だけを認める                  | 同上                       |
+| `NotSent { reason }`       | 要求を 1 バイトも送っていない。要求の形の誤り、接続・TLS の失敗、接続の時間切れ、切断、取りやめを分ける | 同上                       |
+| `Unknown { reason, code }` | 上のどれとも言えないもの全部。Hub の `unknown`、送り始めた後の切断・時間切れ、読めない応答、矛盾        | 不明。自動で再送しない     |
+
+- **平文 `http` は同じ PC だけ。** `DbClient::new` は、ホストがループバック（`localhost`、127.0.0.0/8、`[::1]`）でない `http` を `ErrorKind::InvalidEndpoint` で断る。Hub は別 PC からの平文の DB の要求を必ず 403 で断るので使えず、DB キーだけが平文で流れるため。名前解決が `localhost` を別の PC へ向ける場合に備え、つないだ先の IP もループバックかを確かめ、違えば何も送らず `NotSent`（`Connect`）にする。
+- **1 回だけ送る。** 毎回新しい HTTP/1.1 の接続を張り、再送・転送先への追従をしない。
+- **送る直前の確認。** 名前解決・TCP・TLS が済み、要求を送る前に `confirm` を 1 回だけ呼ぶ。`false` なら接続を閉じて `NotSent`（`Cancelled`）、`true` ならほかの待ちを挟まずに送る。形の誤りや接続の失敗では呼ばない。
+- **時間の上限。** 接続（名前解決・TCP・TLS の合計）は既定 5 秒。応答（本文を含む）は `confirm` が `true` を返してから既定 10 秒で、Hub が 5 秒かけて返す結果を取りこぼさないように 6 秒より短くできない。`confirm` の待ちには上限が無く、利用側のアプリが切る。
+- **途中で捨てたら結果不明。** `execute` の future を捨てると接続を閉じ、背後では何も続かない。`confirm` が `true` を返す前なら送られていない。後、または分からないときは `Unknown` と同じに扱う。
+- Hub の応答は要求 ID を持たないので返さない。Hub の監査とは相関 ID で突き合わせる。
+- 送る前に要求の形（名前、相関 ID、`decimal`・`timestamp` の形、非有限値、名前の重複、256 件、1 MiB）を調べる。schema との照合は Hub が行い、`Failed`（`invalid_request`）で返る。
+- 口の無い古い Hub の一覧・schema は `ErrorKind::DbCommandsUnsupported`（404）。資源の名前が無い場合は、権限なしと同じ 403（`DbCommandForbidden`）なので紛れない。ただしローカル管理中の古い Hub は、別 PC からの知らない経路に 403 を返す。
+- 設定の一括適用の再反映待ちでは、Hub は `outcome` の無い 409 を返すので、登録は `Unknown` になる。
+
+Hub の本物の待受とルーターにつないだ試験で、権限なし・版違い・入力不正・受付停止と、同じ PC の PostgreSQL への成功・重複・取りやめを確かめた。証明書を固定した TLS は模擬サーバーで確かめた。別 PC の Hub との TLS 経由と、利用側のアプリとの結合は未確認。
 
 ## 8. 接続・実行制御・監査
 

@@ -10,7 +10,7 @@
 #![cfg(test)]
 
 use std::fmt::Write as _;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
@@ -81,6 +81,16 @@ impl Subscriber for RecordingSubscriber {
 /// `#[tokio::test]` provides by default, so a thread-local default stays
 /// active across `.await` points for as long as the guard is held.
 pub(crate) fn capture() -> (CapturedLog, tracing::subscriber::DefaultGuard) {
+    // While only one dispatcher exists, tracing lets the thread that first
+    // reaches a log line decide for good whether anyone listens to it. A test
+    // running in parallel without a subscriber would then switch the line off
+    // for this one. A second dispatcher that is never dropped avoids that.
+    static SECOND: LazyLock<tracing::Dispatch> = LazyLock::new(|| {
+        tracing::Dispatch::new(RecordingSubscriber {
+            lines: Arc::default(),
+        })
+    });
+    LazyLock::force(&SECOND);
     let lines = Arc::new(Mutex::new(Vec::new()));
     let subscriber = RecordingSubscriber {
         lines: Arc::clone(&lines),

@@ -54,9 +54,75 @@ impl Drop for SecretApiKey {
     }
 }
 
+/// A validated banto-hub **database** key (`bdb_` followed by 64 characters),
+/// the only credential the DB Command routes accept (#1692). A separate type
+/// from [`SecretApiKey`] so that a tag key is never sent to those routes and a
+/// database key never to the tag routes. Zeroized when dropped; `Debug` is
+/// redacted and there is no accessor.
+pub struct DbApiKey {
+    value: Zeroizing<String>,
+}
+
+/// The Hub's fixed key shape: `bdb_` and 32 random bytes in hexadecimal.
+const DB_KEY_PREFIX: &str = "bdb_";
+const DB_KEY_LEN: usize = 68;
+
+impl DbApiKey {
+    /// Accepts only the shape the Hub issues; anything else is
+    /// [`ErrorKind::InvalidSecret`].
+    pub fn new(value: String) -> Result<Self, Error> {
+        let value = Zeroizing::new(value);
+        if value.len() != DB_KEY_LEN
+            || !value.starts_with(DB_KEY_PREFIX)
+            || !value.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
+        {
+            return Err(Error::new(ErrorKind::InvalidSecret));
+        }
+        Ok(Self { value })
+    }
+
+    /// The `Authorization` value, marked sensitive.
+    pub(crate) fn authorization(&self) -> Result<HeaderValue, Error> {
+        let mut bearer = Zeroizing::new(String::with_capacity(7 + self.value.len()));
+        bearer.push_str("Bearer ");
+        bearer.push_str(&self.value);
+        let mut value =
+            HeaderValue::from_str(&bearer).map_err(|_| Error::new(ErrorKind::InvalidSecret))?;
+        value.set_sensitive(true);
+        Ok(value)
+    }
+}
+
+impl std::fmt::Debug for DbApiKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DbApiKey(<redacted>)")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn db_key_accepts_only_the_hub_shape_and_never_shows_itself() {
+        let secret = format!("bdb_{}", "5e".repeat(32));
+        let key = DbApiKey::new(secret.clone()).unwrap();
+        assert_eq!(format!("{key:?}"), "DbApiKey(<redacted>)");
+        let header = key.authorization().unwrap();
+        assert!(header.is_sensitive());
+        assert_eq!(header.to_str().unwrap(), format!("Bearer {secret}"));
+        for bad in [
+            String::new(),
+            secret[..67].to_owned(),
+            format!("{secret}0"),
+            secret.replace("bdb_", "bh__"),
+            format!("{}\n", &secret[..67]),
+            format!("{} ", &secret[..67]),
+        ] {
+            let error = DbApiKey::new(bad).unwrap_err();
+            assert_eq!(error.to_string(), "invalid_secret");
+        }
+    }
 
     fn test_secret() -> String {
         ["part", "-", "one", ".", "two"].concat()
