@@ -63,6 +63,7 @@
 - [ ] **同じ文字列の一括置換（例: ユーザー名の `admin`）を任せるときは、渡す先の引数の意味を関数の signature で確かめさせる**。名前の `admin` を替えるつもりで、ロールを受ける引数（`auth_config_apply_body` の `disabled_role` など）まで替えると、`Role::from_str` の失敗から既定へ落ちる経路の試験になり、試験は緑のまま意味が変わる（#1336、Codex の P2）。
 - [ ] **Hub の REST のルートを足す・消すときは `apps/banto-hub/core/tests/snapshots/routes.txt` も直させる**（`rest::tests::api_keys::routes_snapshot_matches`。名前で絞ったテストでは落ちず CI で落ちた、#816）。
 - [ ] **ChronoGazer の MCP のツールの引数・説明（上限の数を含む）を変えたら、`apps/chronogazer/core/tests/snapshots/mcp_tools_list.json` を `UPDATE_MCP_TOOLS_SNAPSHOT=1` で作り直させる**（`rest::mcp_tests::mcp_tools_list_snapshot_matches`。上限を 8 → 16 にした PR で、`colorSlot` の説明だけ変えて CI で落ちた、#1244）。
+- [ ] **Hub の MCP のツールの引数・説明を変えたら、`apps/banto-hub/host/tests/snapshots/mcp_tools_list.json` を `UPDATE_MCP_TOOLS_SNAPSHOT=1` で作り直させる**（`cargo test -p banto-hub-host --test mcp tools_list_snapshot`。定義は `banto-hub-core`、照合は `banto-hub-host` にあるので、core の試験だけでは落ちず CI で落ちた、#1712）。
 - [ ] 難易度でモデルを選ぶ（機械的 = haiku / 標準 = sonnet / 並行・安全・横断 = opus・fable）。CLAUDE.md の分担に従う。
 
 ## 2. 検証の順序（この順番で、全部）

@@ -1374,6 +1374,14 @@
                   "null"
                 ]
               },
+              "resend": {
+                "description": "command のみ。無人の送り直しを認めるなら automatic（全列に SELECT 権限が必要）。省略は manual。結果不明の後の受付停止は今のままなので、automatic でも利用側はまだ自動で送り直さない（#1710）。",
+                "enum": [
+                  "manual",
+                  "automatic",
+                  null
+                ]
+              },
               "schema": {
                 "type": "string"
               },
@@ -1612,6 +1620,14 @@
                 "type": [
                   "string",
                   "null"
+                ]
+              },
+              "resend": {
+                "description": "command のみ。無人の送り直しを認めるなら automatic（全列に SELECT 権限が必要）。省略は manual。結果不明の後の受付停止は今のままなので、automatic でも利用側はまだ自動で送り直さない（#1710）。",
+                "enum": [
+                  "manual",
+                  "automatic",
+                  null
                 ]
               },
               "schema": {
