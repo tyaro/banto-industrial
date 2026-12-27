@@ -4,6 +4,10 @@
       "AcceptanceInput": {
         "additionalProperties": false,
         "properties": {
+          "autoResume": {
+            "description": "Hub の再起動の後も受付を続ける（#1710）。`enabled: true` のときだけ指定でき、\n省略は false（起動のたびに停止）。",
+            "type": "boolean"
+          },
           "enabled": {
             "type": "boolean"
           },
@@ -1005,6 +1009,10 @@
           },
           "result": {
             "type": "string"
+          },
+          "unknownReply": {
+            "description": "`resend: automatic` の定義で、応答が結果不明だったか、処理中に Hub が止まった（#1710）。\n`result` は後で分かった事実なので、success などのこともある。manual の定義では常に false。",
+            "type": "boolean"
           }
         },
         "required": [
@@ -1013,7 +1021,8 @@
           "correlationId",
           "result",
           "resourceId",
-          "contractVersion"
+          "contractVersion",
+          "unknownReply"
         ],
         "type": "object"
       },
@@ -1262,6 +1271,10 @@
           "auditFailed": {
             "type": "boolean"
           },
+          "autoResume": {
+            "description": "Hub の再起動の後も受付を続ける（#1710）。人の確認が要る停止で外れる。",
+            "type": "boolean"
+          },
           "enabled": {
             "type": "boolean"
           },
@@ -1304,6 +1317,16 @@
             },
             "type": "array"
           },
+          "stopUnsaved": {
+            "description": "停止を設定 DB に保存できていない。このまま Hub を再起動すると受付が戻ることがある。",
+            "type": "boolean"
+          },
+          "unknownReplies": {
+            "items": {
+              "$ref": "#/components/schemas/DbCommandUnknownReplies"
+            },
+            "type": "array"
+          },
           "unresolved": {
             "format": "int64",
             "type": "integer"
@@ -1311,6 +1334,8 @@
         },
         "required": [
           "enabled",
+          "autoResume",
+          "stopUnsaved",
           "inFlight",
           "pending",
           "unresolved",
@@ -1318,7 +1343,31 @@
           "slots",
           "investigations",
           "recent",
+          "unknownReplies",
           "retention"
+        ],
+        "type": "object"
+      },
+      "DbCommandUnknownReplies": {
+        "description": "定義ごとの、`unknownReply` の付いた登録の件数。監査の保持期間の中だけを数える。",
+        "properties": {
+          "count": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "lastAt": {
+            "description": "最後の 1 件を受け付けた日時（UTC）。",
+            "type": "string"
+          },
+          "resourceId": {
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "resourceId",
+          "count",
+          "lastAt"
         ],
         "type": "object"
       },

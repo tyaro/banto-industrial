@@ -155,7 +155,15 @@ async fn exercise_batch(
     audit_recovery(pg, env, &app, schema, &secret, version).await;
     lost_commit_reply(pg, env, &app, schema, role, &secret, version).await;
     scada_report_before_and_after_retention(pg, env, schema).await;
-    resend_automatic(pg, env, &app, connection_id, schema, role, local).await;
+    let automatic = resend_automatic(pg, env, &app, connection_id, schema, role, local).await;
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "GRANT SELECT(gross_weight) ON {schema}.auto_batches TO {role}"
+    )))
+    .execute(&mut *pg)
+    .await
+    .unwrap();
+    let automatic = (automatic.0.as_str(), automatic.1.as_str());
+    unattended_acceptance(pg, env, &app, schema, (&secret, version), automatic).await;
 }
 
 /// #1710: `resend: automatic` の定義だけが、重複のときに中身の区分を返して監査に残す。
@@ -168,7 +176,7 @@ async fn resend_automatic(
     schema: &str,
     role: &str,
     local: bool,
-) {
+) -> (String, String) {
     sqlx::raw_sql(AssertSqlSafe(format!(
         "CREATE TABLE {schema}.auto_batches(
             record_name varchar(32) NOT NULL, batch_id varchar(64) NOT NULL,
@@ -323,6 +331,134 @@ async fn resend_automatic(
     .await
     .unwrap();
     assert_eq!(rows, 1);
+    (secret.clone(), version.to_owned())
+}
+
+/// #1710 §8 の 1・2・7: 結果不明と強制終了の後も人の操作なしに受付が続き、
+/// 送り直しで同じバッチが 1 行だけになる。`manual` の結果不明は `automatic` も止める。
+/// 組はどちらも（専用キー、版）。
+async fn unattended_acceptance(
+    pg: &mut PgConnection,
+    env: &TestEnv,
+    app: &Router,
+    schema: &str,
+    manual: (&str, &str),
+    automatic: (&str, &str),
+) {
+    use crate::db_resources::{postgres::command::lost_reply, recover_commands};
+    let execute = EXECUTE.replace("save_batch", "save_auto");
+    let send = |correlation: &str, id: &str| {
+        call(
+            app,
+            Some(automatic.0),
+            &execute,
+            payload(automatic.1, correlation, id, 40),
+        )
+    };
+    let marked = |state: &Value| state["unknownReplies"][0]["count"].as_i64().unwrap_or(0);
+    let stop = json!({"enabled":false});
+    let (status, _) = admin_put(&env.router, CONTROL, &env.admin_token, stop).await;
+    assert_eq!(status, StatusCode::OK);
+    let mut keep = enable();
+    keep["autoResume"] = json!(true);
+    let (status, state) = admin_put(&env.router, CONTROL, &env.admin_token, keep).await;
+    assert_eq!(status, StatusCode::OK, "{state}");
+    assert_eq!(state["autoResume"], true);
+    assert_eq!(marked(&state), 0);
+
+    // COMMIT の応答が失われても止まらず、送り直しが一致になり、後ろのバッチも入る。
+    let (status, lost) = {
+        let _fault = lost_reply::arm(schema);
+        send("auto-lost", "lost").await
+    };
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{lost}");
+    assert_eq!(lost["outcome"], "unknown");
+    let (_, state) = admin_get(&env.router, CONTROL, &env.admin_token).await;
+    assert_eq!(state["enabled"], true);
+    assert_eq!(state["autoResume"], true);
+    assert_eq!(state["unresolved"], 0);
+    assert_eq!(marked(&state), 1);
+    assert_eq!(state["recent"][0]["result"], "unknown");
+    assert_eq!(state["recent"][0]["unknownReply"], true);
+    let (_, again) = send("auto-lost-again", "lost").await;
+    assert_eq!(again["outcome"], "duplicate", "{again}");
+    assert_eq!(again["content"], "match");
+    let (status, next) = send("auto-next", "next").await;
+    assert_eq!(status, StatusCode::OK, "{next}");
+
+    // 並んだ 2 件の一方が結果不明になっても、もう一方は断られない。
+    let (one, two) = {
+        let _fault = lost_reply::arm(schema);
+        tokio::join!(send("auto-pair-a", "pair-a"), send("auto-pair-b", "pair-b"))
+    };
+    let mut outcomes = [one.1["outcome"].clone(), two.1["outcome"].clone()];
+    outcomes.sort_by_key(|v| v.to_string());
+    assert_eq!(outcomes, [json!("success"), json!("unknown")]);
+
+    // 外部の COMMIT の後、監査を書く前に強制終了した状態を作って起動し直す。
+    sqlx::query(
+        "CREATE TRIGGER killed BEFORE UPDATE OF result ON hub_db_audit
+        WHEN NEW.correlation_id='auto-killed' BEGIN SELECT RAISE(ABORT,'test: killed'); END",
+    )
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    send("auto-killed", "killed").await;
+    sqlx::query("DROP TRIGGER killed")
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    recover_commands(&env.pool).await.unwrap();
+    *env.manager.command_state.lock().await = Default::default();
+    let (_, stopped) = send("auto-too-early", "killed").await;
+    assert_eq!(stopped["code"], "registration_stopped");
+    let resumed = crate::db_resources::resume_commands_at_startup(&env.manager).await;
+    assert_eq!(resumed, Ok(true));
+    let (_, state) = admin_get(&env.router, CONTROL, &env.admin_token).await;
+    assert_eq!(state["enabled"], true);
+    assert_eq!(state["unresolved"], 0);
+    let killed = state["recent"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["correlationId"] == "auto-killed")
+        .unwrap();
+    assert_eq!(killed["result"], "unknown");
+    assert_eq!(killed["unknownReply"], true);
+    assert_eq!(marked(&state), 3);
+    let (_, again) = send("auto-killed-again", "killed").await;
+    assert_eq!(again["outcome"], "duplicate", "{again}");
+    assert_eq!(again["content"], "match");
+    let stored: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT batch_id::text FROM {schema}.auto_batches ORDER BY batch_id COLLATE \"C\""
+    )))
+    .fetch_all(&mut *pg)
+    .await
+    .unwrap();
+    assert_eq!(
+        stored,
+        ["00042", "killed", "lost", "next", "pair-a", "pair-b"]
+    );
+
+    // manual の結果不明は、automatic の登録も止める。
+    let (_, lost) = {
+        let _fault = lost_reply::arm(schema);
+        call(
+            app,
+            Some(manual.0),
+            EXECUTE,
+            payload(manual.1, "manual-lost", "manual-lost", 41),
+        )
+        .await
+    };
+    assert_eq!(lost["outcome"], "unknown", "{lost}");
+    let (_, refused) = send("auto-refused", "refused").await;
+    assert_eq!(refused["code"], "registration_stopped");
+    let (_, state) = admin_get(&env.router, CONTROL, &env.admin_token).await;
+    assert_eq!(state["enabled"], false);
+    assert_eq!(state["autoResume"], false);
+    assert_eq!(state["unresolved"], 1);
+    assert_eq!(marked(&state), 3);
 }
 
 async fn scada_report_before_and_after_retention(

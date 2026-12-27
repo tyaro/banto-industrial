@@ -271,6 +271,7 @@ fn response(result: Outcome, identity: Option<(&str, &str)>) -> (u16, Value) {
 
 // HTTP の期限と PG の結果確定を直列化。終了待ちのタイムアウトでも
 // 開始前の実行は拒否し、開始後の未確認は直ちに全体の受付を閉じる。
+// 無人の送り直しを認めた定義（automatic）の未確認では閉じない（#1710）。
 #[derive(Default)]
 enum Progress {
     #[default]
@@ -289,7 +290,12 @@ impl Progress {
         *self = Self::Started;
         Ok(())
     }
-    fn interrupt(&mut self, manager: &CollectorManager, reason: CommandError) -> Outcome {
+    fn interrupt(
+        &mut self,
+        manager: &CollectorManager,
+        automatic: bool,
+        reason: CommandError,
+    ) -> Outcome {
         match self {
             Self::Finished(r) => *r,
             Self::Waiting | Self::Cancelled => {
@@ -297,20 +303,23 @@ impl Progress {
                 Err(Timeout)
             }
             Self::Started | Self::Unconfirmed => {
-                manager.command_halted.store(true, Ordering::SeqCst);
+                if !automatic {
+                    manager.command_halted.store(true, Ordering::SeqCst);
+                }
                 *self = Self::Unconfirmed;
                 Err(reason)
             }
         }
     }
-    fn confirm(&mut self, manager: &CollectorManager, result: Outcome) -> bool {
-        let investigate =
+    /// 応答が結果不明になる（なった）かを返す。
+    fn confirm(&mut self, manager: &CollectorManager, automatic: bool, result: Outcome) -> bool {
+        let unknown_reply =
             matches!(self, Self::Unconfirmed) || matches!(result, Err(Unknown | UnknownTimeout));
-        if investigate {
+        if unknown_reply && !automatic {
             manager.command_halted.store(true, Ordering::SeqCst)
         }
         *self = Self::Finished(result);
-        investigate
+        unknown_reply
     }
 }
 
@@ -415,12 +424,19 @@ impl Execution {
         .catch_unwind()
         .await
         .unwrap_or(Err(Unknown));
-        let investigate = self
+        let unknown_reply = self
             .progress
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .confirm(&self.manager, result);
-        finish(&self.manager, receipt, result, start.elapsed(), investigate).await;
+            .confirm(&self.manager, c.definition.resend_automatic(), result);
+        finish(
+            &self.manager,
+            receipt,
+            result,
+            start.elapsed(),
+            unknown_reply,
+        )
+        .await;
         result
     }
 }
@@ -470,6 +486,7 @@ pub(crate) async fn command_execute(
         return response(Err(e), identity);
     }
     let progress = Arc::new(Mutex::new(Progress::default()));
+    let automatic = command.definition.resend_automatic();
     let request = Execution {
         manager: manager.clone(),
         command,
@@ -489,11 +506,11 @@ pub(crate) async fn command_execute(
         Ok(Err(_)) => progress
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .interrupt(manager, Unknown),
+            .interrupt(manager, automatic, Unknown),
         Err(_) => progress
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .interrupt(manager, UnknownTimeout),
+            .interrupt(manager, automatic, UnknownTimeout),
     };
     response(result, identity)
 }

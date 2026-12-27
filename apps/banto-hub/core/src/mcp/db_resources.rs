@@ -54,7 +54,7 @@ pub(super) fn register(
             "page":page,
             "recordName":{"type":["string","null"]},"uniqueConstraint":{"type":["string","null"]},
             "allowInsecureLoopback":{"type":"boolean","default":false,"description":"開発用のループバック IP だけで平文接続を許す。"},
-            "resend":{"enum":["manual","automatic",null],"description":"command のみ。無人の送り直しを認めるなら automatic（全列に SELECT 権限が必要）。省略は manual。結果不明の後の受付停止は今のままなので、automatic でも利用側はまだ自動で送り直さない（#1710）。"}
+            "resend":{"enum":["manual","automatic",null],"description":"command のみ。無人の送り直しを認めるなら automatic（全列に SELECT 権限が必要）。省略は manual。automatic では結果不明の後も登録受付を止めず、調査も起こさない。監査の障害からの自動復帰と運用手順がまだ無いので、automatic でも利用側はまだ自動で送り直さない（#1710）。"}
         }
     });
     registry.tool(json!({

@@ -415,6 +415,10 @@ async fn revoke(
 #[serde(rename_all = "camelCase")]
 struct DbCommandStatus {
     enabled: bool,
+    /// Hub の再起動の後も受付を続ける（#1710）。人の確認が要る停止で外れる。
+    auto_resume: bool,
+    /// 停止を設定 DB に保存できていない。このまま Hub を再起動すると受付が戻ることがある。
+    stop_unsaved: bool,
     in_flight: i64,
     pending: i64,
     unresolved: i64,
@@ -424,7 +428,18 @@ struct DbCommandStatus {
     slots: Vec<crate::db_resources::postgres::SlotStatus>,
     investigations: Vec<DbCommandInvestigation>,
     recent: Vec<DbCommandAudit>,
+    unknown_replies: Vec<DbCommandUnknownReplies>,
     retention: Vec<DbAuditRetention>,
+}
+
+/// 定義ごとの、`unknownReply` の付いた登録の件数。監査の保持期間の中だけを数える。
+#[derive(serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct DbCommandUnknownReplies {
+    resource_id: i64,
+    count: i64,
+    /// 最後の 1 件を受け付けた日時（UTC）。
+    last_at: String,
 }
 
 #[derive(serde::Serialize, utoipa::ToSchema)]
@@ -452,6 +467,9 @@ struct DbCommandAudit {
     content: Option<String>,
     resource_id: i64,
     contract_version: String,
+    /// `resend: automatic` の定義で、応答が結果不明だったか、処理中に Hub が止まった（#1710）。
+    /// `result` は後で分かった事実なので、success などのこともある。manual の定義では常に false。
+    unknown_reply: bool,
 }
 
 #[derive(serde::Serialize, utoipa::ToSchema)]
