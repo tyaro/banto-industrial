@@ -1,6 +1,6 @@
 # Hub の外部 DB 連携 — Dataset と DB Command
 
-**2026-12-19 段 4**。定義の管理・検証、DB 操作専用キー、Dataset の一覧・schema、§6.1 のページ取得、§6.2 のレシピ照会、§7 のバッチ登録と登録受付・復旧を実装した。利用側での画面表示・CSV 作成は下流の範囲。2026-12-27 にバッチ登録中の Hub の強制終了と無通信を確かめた（§10）。同日、利用側のアプリ向けの SDK（`banto-tagclient`）に DB Command の口 `DbClient` を足した（§7.4、#1692）。同じ口に、レシピ照会（`zeroOrOne`）を足した（§6.3。ページ取得の口は未実装）。
+**2026-12-19 段 4**。定義の管理・検証、DB 操作専用キー、Dataset の一覧・schema、§6.1 のページ取得、§6.2 のレシピ照会、§7 のバッチ登録と登録受付・復旧を実装した。利用側での画面表示・CSV 作成は下流の範囲。2026-12-27 にバッチ登録中の Hub の強制終了と無通信を確かめた（§10）。同日、利用側のアプリ向けの SDK（`banto-tagclient`）に DB Command の口 `DbClient` を足した（§7.4、#1692）。同じ口に、レシピ照会（`zeroOrOne`、§6.3）と一覧のページ取得（§6.4）を足した。
 
 ## 1. 決定済みの境界と今回の対象
 
@@ -217,7 +217,7 @@ LAN からは HTTPS に限る。ローカル管理モードの [LAN 許可リス
 
 ### 6.3 レシピ照会の口 `DbClient::dataset_one`（#1692、2026-12-27）
 
-`banto-tagclient` の `DbClient` で、一覧・schema・レシピ照会を呼べる。型と使い方の正は [`db_dataset.rs`](../../crates/banto-tagclient/src/db_dataset.rs) の冒頭。ページ取得の口（`dataset_page`）は未実装。
+`banto-tagclient` の `DbClient` で、一覧・schema・レシピ照会を呼べる。型と使い方の正は [`db_dataset.rs`](../../crates/banto-tagclient/src/db_dataset.rs) の冒頭。ページ取得の口は §6.4。
 
 ```rust
 pub async fn list_datasets(&self) -> Result<Vec<DbDatasetEntry>>;
@@ -240,6 +240,22 @@ pub async fn dataset_one(&self, schema: &DbDatasetSchema, correlation_id: &str, 
 | `Err(Protocol)`           | 読めない・schema と合わない・大きすぎる応答、`code` の無いエラー。行は返さない           |
 
 設定の再反映待ちの 409 は `code` を持たないので、`kind` が `reflectionPending` のときだけ `Rejected`（`reflection_pending`）にする。一覧・schema の失敗は `ErrorKind` で返る（`DatasetsUnsupported`・`DatasetForbidden`・`DatasetUnavailable` など）。控えた schema は、Hub の定義の制約（型ごとの `precision`・`scale`・`maxBytes`、1 行、公開列 1〜200、NULL 不可の整数か文字列の引数 1 個）に合わなければ接続前に断る。文字列の引数の値が `maxBytes` に収まるかは Hub が調べる。
+
+### 6.4 一覧のページを読む口 `DbClient::dataset_page`（#1692、2026-12-27）
+
+§6.1 の 1 ページを読む。Hub の契約は変えていない。schema の `page` と `maxFilters` は、控えに保存して読み戻せる。
+
+```rust
+pub async fn dataset_page(&self, schema: &DbDatasetSchema, request: &DbPageRequest)
+    -> std::result::Result<DbPage, DbRowsError>;
+```
+
+続きは、同じ要求に前のページの `next_cursor` を入れて呼ぶ（相関 ID だけは変えてよい）。全ページを回す補助は無く、SDK は再送も先頭からの読み直しもしない。ページの間の更新で行の抜けや重複がありうる。cursor は最長 5 分で、`Rejected`（`cursor_expired`）なら先頭から読み直す。`next_cursor` の無いページまで読めていない CSV は、完成と扱わない。
+
+- 控えた schema が一覧の定義の制約（§6.1）に合わないとき、引数・フィルター・並べ方・ページの大きさが schema に合わないときは、接続せず `InvalidRequest`。控えにある知らない演算子と方向は、新しい Hub のものとして残す（要求の側は `DbFilterOp` の型で指定するので、知らない演算子は送れない）。値の精度・桁・最大バイト数は Hub が調べる。
+- 応答は、版、行数（ページの大きさ以下）、`nextCursor`（`null` か、ちょうど満杯のページに付く、送ったものと違う空でない文字列）、全行の全列を照合する。時刻は西暦 1〜9999 年。1 つでも違えば `Protocol` で、行は 1 つも返さない。
+- 空のページ（行が無く `next_cursor` も無い）は「条件に合う行が（もう）無い」で、失敗はこの形にならない。
+- 値と cursor は、`Debug`・エラー・ログに出さない。
 
 ## 7. DB Command（#1580）
 

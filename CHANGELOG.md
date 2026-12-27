@@ -15,7 +15,7 @@ banto-industrial のリリースノート。日付は JST。バージョンは [
 追加
 
 - `DbClient` で、Hub の DB Command（既設の表への 1 バッチの登録）と、その一覧・schema を呼べます。キーは DB 操作専用キー（`DbApiKey`）です。`execute` は要求を 1 回だけ送り、送る直前に利用側の確認を呼びます。結果は `Result` でなく 6 区分の `DbExecuteOutcome` で返ります。`Unknown` は保存されたかもしれないので、自動で再送しないでください（[契約と使い方](docs/hub/db-resources-design.md)、#1692）。
-- `DbClient` で、Dataset の一覧・schema と、レシピ照会（`zeroOrOne`、`dataset_one`）を呼べます。行は schema の全列を照合してから返します。行が無いのは `Ok(None)` だけで、失敗は `DbRowsError` です。ページ取得の口はまだありません（[契約と使い方](docs/hub/db-resources-design.md)、#1692）。
+- `DbClient` で、Dataset の一覧・schema と、レシピ照会（`zeroOrOne`、`dataset_one`）を呼べます。行は schema の全列を照合してから返します。行が無いのは `Ok(None)` だけで、失敗は `DbRowsError` です。一覧（`page`）は `dataset_page` で 1 ページずつ読み、続きは `next_cursor` で取ります（[契約と使い方](docs/hub/db-resources-design.md)、#1692）。
 
 ## v0.3.0-alpha.12 — 2026-12-27（アルファ）
 

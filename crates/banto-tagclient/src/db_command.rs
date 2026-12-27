@@ -312,7 +312,8 @@ pub enum DbRequestError {
     EmptyBatchId,
     /// `triggered_at` is not UTC RFC 3339 with `Z`.
     InvalidTriggeredAt,
-    /// More than 256 values.
+    /// More than 256 values, or more filters than the Hub takes (256, or the
+    /// `maxFilters` of the schema).
     TooManyValues,
     /// A value name is not `[a-z][a-z0-9_]{0,62}`.
     InvalidValueName {
@@ -335,15 +336,16 @@ pub enum DbRequestError {
     },
     /// The request is larger than the Hub's 1 MiB.
     RequestTooLarge,
-    /// [`DbClient::dataset_one`]: the dataset name is not
-    /// `[a-z][a-z0-9_]{0,62}`.
+    /// [`DbClient::dataset_one`] and [`DbClient::dataset_page`]: the dataset
+    /// name is not `[a-z][a-z0-9_]{0,62}`.
     InvalidDatasetName,
     /// [`DbClient::dataset_one`]: the schema is not of a `zeroOrOne` dataset.
     NotZeroOrOne,
-    /// [`DbClient::dataset_one`]: the schema cannot be used (a malformed or
-    /// repeated name, an unknown type, a missing limit), for example a saved
-    /// copy that was damaged. `name` is the column or argument, or `maxRows`,
-    /// `columns` or `args` for their number.
+    /// [`DbClient::dataset_one`] and [`DbClient::dataset_page`]: the schema
+    /// cannot be used (a malformed or repeated name, an unknown type, a
+    /// missing limit), for example a saved copy that was damaged. `name` is
+    /// the column or argument, or the part of the schema (`maxRows`,
+    /// `columns`, `args`, `page`, `maxPageSize`, `key`, `filters`, `sorts`).
     InvalidSchema {
         name: String,
     },
@@ -359,6 +361,18 @@ pub enum DbRequestError {
     TypeMismatch {
         name: String,
     },
+    /// [`DbClient::dataset_page`]: the schema is not of a `page` dataset.
+    NotPaged,
+    /// The schema does not allow this operator on the column `name`.
+    FilterNotAllowed {
+        name: String,
+    },
+    /// Not one of the sort orders of the schema.
+    SortNotAllowed,
+    /// The page size is not 1 to the `maxPageSize` of the schema.
+    InvalidPageSize,
+    /// The cursor is empty.
+    EmptyCursor,
 }
 
 impl fmt::Display for DbRequestError {
@@ -383,6 +397,11 @@ impl fmt::Display for DbRequestError {
             Self::MissingArgument { name } => ("missing_argument", Some(name)),
             Self::UnknownArgument { name } => ("unknown_argument", Some(name)),
             Self::TypeMismatch { name } => ("type_mismatch", Some(name)),
+            Self::NotPaged => ("not_paged", None),
+            Self::FilterNotAllowed { name } => ("filter_not_allowed", Some(name)),
+            Self::SortNotAllowed => ("sort_not_allowed", None),
+            Self::InvalidPageSize => ("invalid_page_size", None),
+            Self::EmptyCursor => ("empty_cursor", None),
         };
         match name {
             Some(name) => write!(f, "{code}: {name:?}"),
