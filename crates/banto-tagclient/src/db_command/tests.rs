@@ -537,6 +537,50 @@ async fn a_refused_connection_is_not_sent() {
     assert_eq!(refused(&client).await, not_sent(DbNotSentReason::Connect));
 }
 
+/// This PC's address on its network, if it has one. No packet is sent.
+fn own_address() -> std::io::Result<IpAddr> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0")?;
+    socket.connect("192.0.2.1:9")?;
+    Ok(socket.local_addr()?.ip())
+}
+
+/// Stands for a `localhost` that resolves to another PC, so the check of
+/// [`DbClient::new`] is passed by.
+#[tokio::test]
+async fn plain_http_sends_nothing_to_a_non_loopback_address() {
+    let ip = match own_address() {
+        Ok(ip) if !ip.is_loopback() && !ip.is_unspecified() => ip,
+        other => {
+            eprintln!("skipped: no non-loopback address on this PC ({other:?})");
+            return;
+        }
+    };
+    let listener = TcpListener::bind("0.0.0.0:0").await.unwrap();
+    let url = format!("http://{ip}:{}", listener.local_addr().unwrap().port());
+    let seen = Seen::default();
+    let log = seen.clone();
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            log.connections.fetch_add(1, Ordering::SeqCst);
+            let then = Then::Reply(reply("200 OK", SUCCESS));
+            tokio::spawn(answer(stream, then, log.clone()));
+        }
+    });
+    let client = DbClient::build(Endpoint::new(url).unwrap(), key(), None).unwrap();
+    let asked = AtomicUsize::new(0);
+    let outcome = quick(client, 20_000, 1000)
+        .execute("save_batch", &sample(), || {
+            asked.fetch_add(1, Ordering::SeqCst);
+            ready(true)
+        })
+        .await;
+    assert_eq!(outcome, not_sent(DbNotSentReason::Connect));
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
+    seen.wait_closed().await;
+    assert_eq!((seen.connections(), seen.text().as_str()), (1, ""));
+}
+
 #[tokio::test]
 async fn a_silent_tls_server_is_a_connect_timeout() {
     let cert = TestCertificate::generate();

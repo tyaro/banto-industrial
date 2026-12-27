@@ -100,7 +100,12 @@ impl Transport {
             .map_err(|_| DbNotSentReason::Connect)?
             .into_inner();
         match &self.tls {
-            None => Ok(Box::new(tcp)),
+            // Plain HTTP: the name may have led to another PC, so check where
+            // the connection really goes before anything is written.
+            None => match tcp.peer_addr() {
+                Ok(peer) if peer.ip().to_canonical().is_loopback() => Ok(Box::new(tcp)),
+                _ => Err(DbNotSentReason::Connect),
+            },
             Some((tls, name)) => match tls.connect(name.clone(), tcp).await {
                 Ok(stream) => Ok(Box::new(stream)),
                 Err(_) => Err(DbNotSentReason::Tls),

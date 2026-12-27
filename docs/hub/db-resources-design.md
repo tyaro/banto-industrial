@@ -320,7 +320,7 @@ where C: FnOnce() -> Fut + Send, Fut: Future<Output = bool> + Send;
 | `NotSent { reason }`       | 要求を 1 バイトも送っていない。要求の形の誤り、接続・TLS の失敗、接続の時間切れ、切断、取りやめを分ける | 同上                       |
 | `Unknown { reason, code }` | 上のどれとも言えないもの全部。Hub の `unknown`、送り始めた後の切断・時間切れ、読めない応答、矛盾        | 不明。自動で再送しない     |
 
-- **平文 `http` は同じ PC だけ。** `DbClient::new` は、ホストがループバック（`localhost`、127.0.0.0/8、`[::1]`）でない `http` を `ErrorKind::InvalidEndpoint` で断る。Hub は別 PC からの平文の DB の要求を必ず 403 で断るので使えず、DB キーだけが平文で流れるため。
+- **平文 `http` は同じ PC だけ。** `DbClient::new` は、ホストがループバック（`localhost`、127.0.0.0/8、`[::1]`）でない `http` を `ErrorKind::InvalidEndpoint` で断る。Hub は別 PC からの平文の DB の要求を必ず 403 で断るので使えず、DB キーだけが平文で流れるため。名前解決が `localhost` を別の PC へ向ける場合に備え、つないだ先の IP もループバックかを確かめ、違えば何も送らず `NotSent`（`Connect`）にする。
 - **1 回だけ送る。** 毎回新しい HTTP/1.1 の接続を張り、再送・転送先への追従をしない。
 - **送る直前の確認。** 名前解決・TCP・TLS が済み、要求を送る前に `confirm` を 1 回だけ呼ぶ。`false` なら接続を閉じて `NotSent`（`Cancelled`）、`true` ならほかの待ちを挟まずに送る。形の誤りや接続の失敗では呼ばない。
 - **時間の上限。** 接続（名前解決・TCP・TLS の合計）は既定 5 秒。応答（本文を含む）は `confirm` が `true` を返してから既定 10 秒で、Hub が 5 秒かけて返す結果を取りこぼさないように 6 秒より短くできない。`confirm` の待ちには上限が無く、利用側のアプリが切る。

@@ -369,7 +369,8 @@ impl std::error::Error for DbRequestError {}
 pub enum DbNotSentReason {
     /// Refused before connecting.
     InvalidRequest(DbRequestError),
-    /// The name could not be resolved or TCP could not connect.
+    /// The name could not be resolved or TCP could not connect. For plain
+    /// `http`, also a connection that does not lead to a loopback address.
     Connect,
     /// The TLS handshake did not complete: a refused certificate, but also a
     /// connection cut during the handshake.
@@ -469,6 +470,10 @@ impl DbClient {
     /// [`ErrorKind::InvalidEndpoint`]. The Hub always answers 403 to plain
     /// `http` DB requests from another PC, so it could not work and would only
     /// send the DB key unprotected.
+    ///
+    /// The address actually connected to is checked too: if a name such as
+    /// `localhost` leads to another PC, nothing is sent and `confirm` is not
+    /// asked ([`DbNotSentReason::Connect`]).
     pub fn new(endpoint: Endpoint, secret: DbApiKey) -> Result<Self> {
         if endpoint.scheme() == "http" && !endpoint.host().is_some_and(is_loopback) {
             return Err(Error::new(ErrorKind::InvalidEndpoint));
