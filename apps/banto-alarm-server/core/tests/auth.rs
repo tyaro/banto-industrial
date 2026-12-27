@@ -43,8 +43,10 @@ async fn request(
         head.push_str(&format!("{name}: {value}\r\n"));
     }
     head.push_str("\r\n");
+    // 1 回で送る。分けて送ると、本文を読まずに断る要求（401・403）ではサーバーが閉じた後に
+    // 本文が届き、RST で応答ごと失われることがある（Os 10053・10054）。
+    head.push_str(&body);
     stream.write_all(head.as_bytes()).await.unwrap();
-    stream.write_all(body.as_bytes()).await.unwrap();
     let mut raw = String::new();
     stream.read_to_string(&mut raw).await.unwrap();
     let (head, body) = raw.split_once("\r\n\r\n").expect("ヘッダーと本文");
