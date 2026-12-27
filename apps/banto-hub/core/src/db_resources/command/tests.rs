@@ -931,7 +931,10 @@ async fn an_unsaved_stop_or_report_stays_in_effect() {
 async fn a_dropped_stop_or_report_stays_in_effect() {
     for reporting in [false, true] {
         let (m, c) = setup_automatic().await;
-        // DB の最初の await で待っている間に、呼び出し側が捨てる。
+        // 書込みの順番を先に取り、DB の最初の await で必ず待たせてから、呼び出し側が捨てる。
+        // 取らないと、DB が速いときに 1 回の poll で最後まで進む。
+        let pool = m.pool();
+        let writer = pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
         let done = if reporting {
             open_investigation(&m, "admin", report("line1", None))
                 .now_or_never()
@@ -942,6 +945,7 @@ async fn a_dropped_stop_or_report_stays_in_effect() {
                 .is_some()
         };
         assert!(!done);
+        writer.rollback().await.unwrap();
         let state = command_status(&m).await.unwrap();
         assert_eq!(state["stopUnsaved"], true);
         expect_stopped_without_mark(&m, &c).await;
