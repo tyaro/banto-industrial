@@ -1225,6 +1225,20 @@ impl HubRuntime {
         };
         let shell_router = app.clone();
 
+        // #1710: DB 登録の受付を、管理者が選んでいたときだけ戻す。デスクトップ版・サービス版・
+        // コンソールの起動はどれもここを通り、設定 DB を開くだけの道具や試験は通らない。
+        // 失敗しても停止のまま起動を続ける。
+        match crate::db_resources::resume_commands_at_startup(&manager).await {
+            Ok(true) => log_line("banto-hub: DB 登録の受付を自動で再開しました"),
+            Ok(false) => {}
+            Err(crate::db_resources::Error::Conflict) => log_err_line(
+                "banto-hub: [WARN] DB 登録の調査中の案件があるため、受付を停止のまま起動します",
+            ),
+            Err(_) => log_err_line(
+                "banto-hub: [WARN] DB 登録の受付を自動で再開できませんでした。停止のまま起動します",
+            ),
+        }
+
         // #947（banto ADR-0035 §9、tyaro/banto#981）: 平文・TLS（とその作り直しの世代）の
         // 待ち受けを 1 つの書き込みの台帳に入れる。枠を共有し、終了で全部の門を先に閉じ、止めた
         // 世代に残った書き込みも待つ（`crate::tls_listener` のモジュール doc「書き込みの切り離し」）。
@@ -2491,6 +2505,64 @@ mod tests {
             .if_publication_current(hub.manager.revision(), || ())
             .is_none());
         hub.shutdown().await;
+    }
+
+    /// #1710: 製品の起動の手順だけが、選ばれていた受付を戻す。設定 DB を開くだけでは戻らない。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn db_command_acceptance_resumes_only_when_chosen() {
+        use crate::db_resources::{command_status, set_command_acceptance, AcceptanceInput};
+        let dir = crate::test_support::TempDir::new("hub-runtime-db-acceptance");
+        let db_path = dir.path().join("registry.sqlite3");
+        let config = || HubConfig {
+            drivers: crate::test_support::test_drivers(),
+            db_path: db_path.to_string_lossy().into_owned(),
+            port_override: Some(0),
+            bind_override: Some("127.0.0.1".to_string()),
+            data_dir_override: Some(dir.path().join("data")),
+            profile_id: "test".to_string(),
+            host_kind: HubHostKind::Console,
+            skip_profile_lock: true,
+            default_tls: None,
+        };
+        for auto_resume in [true, false] {
+            let hub = HubRuntime::start(config()).await.unwrap();
+            let state = command_status(&hub.manager).await.unwrap();
+            assert_eq!(state["enabled"], false);
+            let input = AcceptanceInput {
+                enabled: true,
+                transactions_ended: true,
+                replay_prevented: true,
+                auto_resume,
+            };
+            set_command_acceptance(&hub.manager, "admin", input)
+                .await
+                .unwrap();
+            hub.shutdown().await;
+
+            let pool = crate::db::init_db(&db_path).await.unwrap();
+            let saved: (bool, bool) =
+                sqlx::query_as("SELECT enabled,auto_resume FROM hub_db_command_control")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(saved, (false, auto_resume));
+            pool.close().await;
+
+            let hub = HubRuntime::start(config()).await.unwrap();
+            let state = command_status(&hub.manager).await.unwrap();
+            assert_eq!(state["enabled"], auto_resume);
+            assert_eq!(state["autoResume"], auto_resume);
+            let stop = AcceptanceInput {
+                enabled: false,
+                transactions_ended: false,
+                replay_prevented: false,
+                auto_resume: false,
+            };
+            set_command_acceptance(&hub.manager, "admin", stop)
+                .await
+                .unwrap();
+            hub.shutdown().await;
+        }
     }
 
     fn plain_profile_dirs(dir: &crate::test_support::TempDir) -> ProfileDirs {

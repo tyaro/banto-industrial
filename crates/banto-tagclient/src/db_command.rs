@@ -56,8 +56,10 @@
 //!   duplicate with [`DbDuplicateContent::Match`];
 //! - attempts are at least 5 s apart, longer if the failure lasts.
 //!
-//! **Do not use unattended resending yet**: it needs the Hub to keep accepting
-//! registrations after an unknown result, which is not implemented.
+//! **Do not use unattended resending yet**: the Hub now keeps accepting
+//! registrations of such a command after an unknown result, but it does not yet
+//! resume by itself after an audit failure, and the operating procedures are
+//! not written.
 //!
 //! # The confirmation
 //!

@@ -14,6 +14,10 @@ pub(crate) struct CommandState {
     pub(super) enabled: bool,
     pub(super) epoch: u64,
     in_flight: usize,
+    /// 自動で戻してよいかの印（#1710）。受付と同じくメモリの値を正とする。
+    auto_resume: bool,
+    /// 人の確認が要る停止を、まだ DB に保存できていない。
+    stop_unsaved: bool,
     audit_failed: bool,
     last_audit_failure_at: Option<String>,
     // DB 障害後に再試行するのは監査の UPDATE のみ。要求の業務値は保持しない。
@@ -25,6 +29,17 @@ impl CommandState {
         self.enabled = false;
         self.epoch += 1;
     }
+    /// 人の確認が要る停止。要求が途中で捨てられても止まったままになるよう、
+    /// 最初の DB の await の前に呼び、保存できたら [`Self::stop_saved`] を呼ぶ。
+    fn stop_for_review(&mut self) {
+        self.stop();
+        self.auto_resume = false;
+        self.stop_unsaved = true;
+    }
+    fn stop_saved(&mut self) {
+        self.stop_unsaved = false;
+    }
+    /// 監査の障害による停止。人の確認が要る停止ではないので、自動で戻す印は変えない。
     fn failure(&mut self) {
         self.stop();
         self.audit_failed = true;
@@ -42,6 +57,10 @@ pub(crate) struct AcceptanceInput {
     pub transactions_ended: bool,
     #[serde(default)]
     pub replay_prevented: bool,
+    /// Hub の再起動の後も受付を続ける（#1710）。`enabled: true` のときだけ指定でき、
+    /// 省略は false（起動のたびに停止）。
+    #[serde(default)]
+    pub auto_resume: bool,
 }
 #[derive(Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -62,6 +81,7 @@ pub(crate) struct ResolutionInput {
 pub(super) struct Receipt {
     id: i64,
     pub epoch: u64,
+    automatic: bool,
 }
 
 pub(crate) async fn recover_commands(pool: &SqlitePool) -> Result<(), sqlx::Error> {
@@ -69,12 +89,58 @@ pub(crate) async fn recover_commands(pool: &SqlitePool) -> Result<(), sqlx::Erro
     sqlx::query("UPDATE hub_db_command_control SET enabled=0")
         .execute(&mut *tx)
         .await?;
+    // #1710: 受け付けたときに無人の送り直しを認めていた登録は、印だけを残して調査を起こさない。
+    sqlx::query(
+        "UPDATE hub_db_audit SET result='unknown',reason='restart',unknown_reply=1
+        WHERE category='command' AND result='pending' AND resend='automatic'",
+    )
+    .execute(&mut *tx)
+    .await?;
+    // 残り（更新の前の行を含む）は人が調べるまで受付を戻さない。
+    sqlx::query(
+        "UPDATE hub_db_command_control SET auto_resume=0
+        WHERE EXISTS(SELECT 1 FROM hub_db_audit WHERE category='command' AND result='pending')",
+    )
+    .execute(&mut *tx)
+    .await?;
     sqlx::query("INSERT INTO hub_db_investigations(audit_id,request_id,correlation_id,opened_by)
         SELECT id,id,coalesce(correlation_id,'request-'||id),'restart' FROM hub_db_audit WHERE category='command' AND result='pending'")
         .execute(&mut *tx).await?;
     sqlx::query("UPDATE hub_db_audit SET result='unknown',reason='restart',held=1 WHERE category='command' AND result='pending'")
         .execute(&mut *tx).await?;
     tx.commit().await
+}
+
+/// 起動時の判定（#1710）。製品の起動の手順が、待受を開く前に 1 回だけ呼ぶ。
+/// 印「自動で戻す」が無ければ `Ok(false)`、受付を戻したら `Ok(true)`。
+/// 失敗したら停止のままで、起動は続ける。
+pub(crate) async fn resume_commands_at_startup(manager: &CollectorManager) -> Result<bool, Error> {
+    let mut state = manager.command_state.lock().await;
+    let result = async {
+        let mut tx = manager.pool().begin_with("BEGIN IMMEDIATE").await?;
+        state.auto_resume = sqlx::query_scalar("SELECT auto_resume FROM hub_db_command_control")
+            .fetch_one(&mut *tx)
+            .await?;
+        if !state.auto_resume {
+            return Ok(false);
+        }
+        if unfinished(&mut tx).await? != (0, 0) {
+            return Err(Error::Conflict);
+        }
+        sqlx::query("UPDATE hub_db_command_control SET enabled=1")
+            .execute(&mut *tx)
+            .await?;
+        audit(&mut tx, "hub", "command_resume", None, None, None, None).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+    .await;
+    match result {
+        Ok(resumed) => state.enabled = resumed,
+        Err(Error::Storage) => state.failure(),
+        Err(_) => {}
+    }
+    result
 }
 
 pub(super) async fn begin(
@@ -89,14 +155,18 @@ pub(super) async fn begin(
         let _ = super::command_rejected(&pool, "execute", "registration_stopped").await;
         return Err(CommandError::Stopped);
     }
-    let id=sqlx::query("INSERT INTO hub_db_audit(category,actor,action,resource_id,key_id,contract_version,correlation_id,result)
-        VALUES ('command','db_key','execute',?,?,?,?,'pending')")
+    let automatic = c.definition.resend_automatic();
+    // 定義は後から変わる・消えるので、受け付けたときの resend を残す。
+    let id=sqlx::query("INSERT INTO hub_db_audit(category,actor,action,resource_id,key_id,contract_version,correlation_id,result,resend)
+        VALUES ('command','db_key','execute',?,?,?,?,'pending',?)")
         .bind(c.id).bind(c.key_id).bind(&c.version).bind(correlation)
+        .bind(if automatic { "automatic" } else { "manual" })
         .execute(&pool).await.map_err(|_|{state.failure();CommandError::Storage})?.last_insert_rowid();
     state.in_flight += 1;
     Ok(Receipt {
         id,
         epoch: state.epoch,
+        automatic,
     })
 }
 
@@ -105,12 +175,14 @@ struct Completion {
     result: Outcome,
     elapsed: i64,
     investigate: bool,
+    /// automatic の定義で、応答は結果不明。`investigate` と両方は立たない。
+    unknown_reply: bool,
 }
 
 impl Completion {
     async fn save(&self, db: &mut SqliteConnection) -> Result<(), sqlx::Error> {
         let changed = sqlx::query(
-            "UPDATE hub_db_audit SET result=?,reason=?,held=?,elapsed_ms=?,row_count=?,content=?
+            "UPDATE hub_db_audit SET result=?,reason=?,held=?,elapsed_ms=?,row_count=?,content=?,unknown_reply=?
             WHERE id=? AND category='command' AND result='pending'",
         )
         .bind(outcome(self.result))
@@ -122,6 +194,7 @@ impl Completion {
             Err(CommandError::Duplicate(content)) => content.map(Content::as_str),
             _ => None,
         })
+        .bind(self.unknown_reply)
         .bind(self.id)
         .execute(&mut *db)
         .await?
@@ -145,7 +218,7 @@ impl Completion {
             .bind(self.id)
             .execute(&mut *db)
             .await?;
-            sqlx::query("UPDATE hub_db_command_control SET enabled=0")
+            sqlx::query("UPDATE hub_db_command_control SET enabled=0,auto_resume=0")
                 .execute(db)
                 .await?;
         }
@@ -158,17 +231,19 @@ pub(super) async fn finish(
     receipt: Receipt,
     result: Outcome,
     elapsed: Duration,
-    investigate: bool,
+    unknown_reply: bool,
 ) {
+    let investigate = unknown_reply && !receipt.automatic;
     let mut state = manager.command_state.lock().await;
     if investigate {
-        state.stop()
+        state.stop_for_review()
     }
     let event = Completion {
         id: receipt.id,
         result,
         elapsed: elapsed.as_millis() as i64,
         investigate,
+        unknown_reply: unknown_reply && receipt.automatic,
     };
     let saved = async {
         let mut tx = manager.pool().begin_with("BEGIN IMMEDIATE").await?;
@@ -179,6 +254,8 @@ pub(super) async fn finish(
     if saved.is_err() {
         state.failure();
         state.retry.push(event);
+    } else if investigate {
+        state.stop_saved()
     }
     state.in_flight -= 1;
 }
@@ -197,6 +274,11 @@ pub(crate) async fn set_command_acceptance(
     actor: &str,
     input: AcceptanceInput,
 ) -> Result<Value, Error> {
+    if input.auto_resume && !input.enabled {
+        return Err(Error::Invalid(
+            "再起動の後も受付を続ける指定は、受付の再開にだけ使えます".into(),
+        ));
+    }
     let mut state = manager.command_state.lock().await;
     if input.enabled {
         if !input.transactions_ended || !input.replay_prevented {
@@ -208,7 +290,7 @@ pub(crate) async fn set_command_acceptance(
             return Err(Error::Conflict);
         }
     } else {
-        state.stop()
+        state.stop_for_review()
     }
     let result = async {
         let mut tx = manager.pool().begin_with("BEGIN IMMEDIATE").await?;
@@ -218,8 +300,9 @@ pub(crate) async fn set_command_acceptance(
         for event in &state.retry {
             event.save(&mut tx).await?
         }
-        sqlx::query("UPDATE hub_db_command_control SET enabled=?")
+        sqlx::query("UPDATE hub_db_command_control SET enabled=?,auto_resume=?")
             .bind(input.enabled)
+            .bind(input.auto_resume)
             .execute(&mut *tx)
             .await?;
         audit(
@@ -249,6 +332,8 @@ pub(crate) async fn set_command_acceptance(
     state.retry.clear();
     state.audit_failed = false;
     state.enabled = input.enabled;
+    state.auto_resume = input.auto_resume;
+    state.stop_saved();
     if input.enabled {
         manager.command_halted.store(false, Ordering::SeqCst)
     }
@@ -328,6 +413,38 @@ pub(crate) async fn open_investigation(
         ));
     }
     let mut state = manager.command_state.lock().await;
+    let before = (
+        state.enabled,
+        state.epoch,
+        state.auto_resume,
+        state.stop_unsaved,
+    );
+    state.stop_for_review();
+    match record_investigation(manager, actor, input).await {
+        Ok(()) => state.stop_saved(),
+        // DB の異常では、保存されたか分からないので止めたままにする。
+        Err(Error::Storage) => return Err(Error::Storage),
+        // 入力の誤り・矛盾では何も変えていない。ロックを保持しているので、
+        // 途中の停止はほかの要求から見えない。
+        Err(e) => {
+            (
+                state.enabled,
+                state.epoch,
+                state.auto_resume,
+                state.stop_unsaved,
+            ) = before;
+            return Err(e);
+        }
+    }
+    drop(state);
+    command_status(manager).await
+}
+
+async fn record_investigation(
+    manager: &CollectorManager,
+    actor: &str,
+    input: InvestigationInput,
+) -> Result<(), Error> {
     let mut tx = manager.pool().begin_with("BEGIN IMMEDIATE").await?;
     let last: i64 = sqlx::query_scalar(
         "SELECT coalesce((SELECT seq FROM sqlite_sequence WHERE name='hub_db_audit'),0)",
@@ -337,7 +454,7 @@ pub(crate) async fn open_investigation(
     if input.request_id.is_some_and(|id| id > last) {
         return Err(Error::Invalid("未発行の要求 ID は指定できません".into()));
     }
-    sqlx::query("UPDATE hub_db_command_control SET enabled=0")
+    sqlx::query("UPDATE hub_db_command_control SET enabled=0,auto_resume=0")
         .execute(&mut *tx)
         .await?;
     // 一意制約で最大 2 件。2 件なら、送信元が起票した未紐付けの調査を先にする。
@@ -426,9 +543,7 @@ pub(crate) async fn open_investigation(
     }
     audit(&mut tx, actor, "investigation_open", None, None, None, None).await?;
     tx.commit().await?;
-    state.stop();
-    drop(state);
-    command_status(manager).await
+    Ok(())
 }
 
 pub(crate) async fn close_investigation(
@@ -503,13 +618,18 @@ pub(crate) async fn command_status(manager: &CollectorManager) -> Result<Value, 
         "correlationId":r.get::<String,_>(3),"openedAt":r.get::<String,_>(4),"result":r.get::<String,_>(5),
         "content":r.get::<Option<String>,_>(6)
     })).collect();
-    let recent:Vec<_>=sqlx::query("SELECT id,at,correlation_id,result,reason,resource_id,contract_version,content FROM hub_db_audit
+    let recent:Vec<_>=sqlx::query("SELECT id,at,correlation_id,result,reason,resource_id,contract_version,content,unknown_reply FROM hub_db_audit
         WHERE action='execute' AND category='command' AND correlation_id IS NOT NULL
         AND resource_id IS NOT NULL AND contract_version IS NOT NULL ORDER BY id DESC LIMIT 100")
         .fetch_all(&mut *tx).await?.iter().map(|r|json!({
         "id":r.get::<i64,_>(0),"at":r.get::<String,_>(1),"correlationId":r.get::<String,_>(2),"result":r.get::<String,_>(3),
         "reason":r.get::<Option<String>,_>(4),"resourceId":r.get::<i64,_>(5),"contractVersion":r.get::<String,_>(6),
-        "content":r.get::<Option<String>,_>(7)
+        "content":r.get::<Option<String>,_>(7),"unknownReply":r.get::<bool,_>(8)
+    })).collect();
+    let unknown_replies:Vec<_>=sqlx::query("SELECT resource_id,count(*),max(at) FROM hub_db_audit
+        WHERE unknown_reply=1 AND resource_id IS NOT NULL GROUP BY resource_id ORDER BY resource_id")
+        .fetch_all(&mut *tx).await?.iter().map(|r|json!({
+        "resourceId":r.get::<i64,_>(0),"count":r.get::<i64,_>(1),"lastAt":r.get::<String,_>(2)
     })).collect();
     let retention:Vec<_>=sqlx::query("SELECT category,retained,(SELECT coalesce(a.closed_at,a.at) FROM hub_db_audit a
         WHERE a.category=l.category AND a.held=0 AND a.result<>'pending' ORDER BY coalesce(a.closed_at,a.at),a.id LIMIT 1)
@@ -517,10 +637,12 @@ pub(crate) async fn command_status(manager: &CollectorManager) -> Result<Value, 
         .fetch_all(&mut *tx).await?.iter().map(|r|json!({
         "category":r.get::<String,_>(0),"count":r.get::<i64,_>(1),"oldestAt":r.get::<Option<String>,_>(2)
     })).collect();
+    // manual の結果不明は、完了の処理より先に `command_halted` で止まる。
+    let halted = manager.command_halted.load(Ordering::SeqCst);
     Ok(
-        json!({"enabled":state.enabled&&!manager.command_halted.load(Ordering::SeqCst),"inFlight":state.in_flight,"pending":pending,"unresolved":unresolved,
+        json!({"enabled":state.enabled&&!halted,"autoResume":state.auto_resume&&!halted,"stopUnsaved":state.stop_unsaved,"inFlight":state.in_flight,"pending":pending,"unresolved":unresolved,
         "auditFailed":state.audit_failed,"lastAuditFailureAt":state.last_audit_failure_at,
         "slots":crate::db_resources::postgres::slot_status(),
-        "investigations":investigations,"recent":recent,"retention":retention}),
+        "investigations":investigations,"recent":recent,"unknownReplies":unknown_replies,"retention":retention}),
     )
 }

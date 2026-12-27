@@ -8,7 +8,9 @@ banto-industrial のリリースノート。日付は JST。バージョンは [
 
 追加
 
-- DB Command の定義に `resend: "automatic"`（無人の送り直しを認める。省略は `manual`）を指定できます。この定義では全列に `SELECT` 権限が要り、重複のときに中身が同じか（`content`: `match` / `mismatch` / `unverified`）を返して監査に残します。`schema` の応答に `resend` が加わります。結果不明の後の受付停止は今のままなので、無人の送り直しはまだ使わないでください（[契約](docs/hub/db-resources-design.md)、#1710）。
+- DB Command の定義に `resend: "automatic"`（無人の送り直しを認める。省略は `manual`）を指定できます。この定義では全列に `SELECT` 権限が要り、重複のときに中身が同じか（`content`: `match` / `mismatch` / `unverified`）を返して監査に残します。`schema` の応答に `resend` が加わります（[契約](docs/hub/db-resources-design.md)、#1710）。
+- `resend: "automatic"` の定義の登録が結果不明になっても、登録受付を止めず、調査も起こしません。監査には後で分かった結果と「応答は結果不明」の印を残し、`GET /api/db-command-acceptance` に定義ごとの件数（`unknownReplies`）と、最近の登録ごとの印（`unknownReply`）を返します。`manual` の定義の結果不明は、今までどおり Hub 全体の登録受付を止めます。**監査の障害からの自動復帰・管理画面・運用手順がまだそろっていないので、無人の送り直しはまだ使わないでください**（[設計](docs/hub/db-command-unattended-design.md)、#1710）。
+- 登録受付を再開するとき、API の `autoResume: true` で、Hub の再起動の後も受付を続けるように選べます。省くと今までどおり、起動のたびに止まります。更新した環境も止まったままです。管理者の停止、応答喪失の報告、`manual` の結果不明でこの選択は外れ、管理者が改めて再開するまで戻りません。停止を設定 DB に保存できていない間は `stopUnsaved` が立ち、そのまま Hub が再起動すると受付が戻ることがあります（#1710）。
 
 修正
 
