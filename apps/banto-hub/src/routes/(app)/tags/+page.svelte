@@ -59,6 +59,7 @@
 	 * 並べ替え・列幅・スクロールを失うため。止まっている旨はツールバーの接続状態が出す）。
 	 */
 	import { onDestroy, tick, untrack } from 'svelte';
+	import { innerWidth } from 'svelte/reactivity/window';
 	import { page } from '$app/state';
 	import { BantoGrid, type CellEdit, type GridColumn } from '@banto/grid-svelte';
 	import { currentSessionScope, isProviderError } from '@banto/admin-core';
@@ -124,6 +125,7 @@
 	import { WATCH_LIMIT, checkIdsConcurrently, type WatchOp } from '#lib/watchList.js';
 	import { createLogFeedState } from '#lib/banto/logFeedState.svelte.js';
 	import { lowScreenLogBand } from '#lib/dockLogBand.svelte.js';
+	import { createRightAutoCollapse } from '#lib/dockRightAutoCollapse.svelte.js';
 	import { canWriteResources, isAdmin } from '#lib/permissions.js';
 	import { getOpcUaSettings } from '#lib/banto/opcuaSettingsAdmin.js';
 	import { opcUaNodeIdLines } from '#lib/banto/opcuaNodeId.js';
@@ -2202,7 +2204,16 @@
 	 */
 	const dock = createDockState();
 	let threePane: ReturnType<typeof ThreePaneDock> | undefined = $state();
-	const dockLayoutTarget = createThreePaneLayoutTarget(dock, () => threePane);
+	const dockLayoutTarget = createThreePaneLayoutTarget(dock, () => {
+		const pane = threePane;
+		return (
+			pane && {
+				layoutSnapshot: () => pane.layoutSnapshot(),
+				// 保存値を当てている間は、右を自動で畳まない。
+				restoreLayout: (saved) => rightCollapse.hold(pane.restoreLayout(saved))
+			}
+		);
+	});
 	// 低い画面でログを帯で始める補正は、保存の口が既定を入れた直後・基準を取る直前に当てる
 	// （`logBand` は下で作る。呼ばれるのは枠のマウントの後）。
 	const dockLayoutStore = createHubDockLayoutStore('tags', {
@@ -2215,11 +2226,21 @@
 	// 配置の保存の報告（`commit`）の答えを `saves` に渡す。別ウィンドウから戻した見張りが「保存された配置に
 	// 入った」と分かるまで、出した id の記憶を残すため（banto の `restore` の約束、#1019）。
 	const saves = createLayoutSaveWatch();
-	const reportLayout: typeof dockLayoutStore.commit = (layout, reason) => {
-		const outcome = dockLayoutStore.commit(layout, reason);
-		saves.track(outcome);
-		return outcome;
-	};
+	// 中間の幅では、編集していない右（属性）を自動で畳む（#1199、`dockRightAutoCollapse.svelte.ts`）。
+	// 配置の報告はここを通し、自動で畳んだことを保存しない。
+	const rightCollapse = createRightAutoCollapse({
+		dock,
+		width: () => innerWidth.current ?? 0,
+		narrow: () => layoutNarrow,
+		editing: () => paneCapableMode,
+		commit: (layout, reason: Parameters<typeof dockLayoutStore.commit>[1]) => {
+			const outcome = dockLayoutStore.commit(layout, reason);
+			saves.track(outcome);
+			return outcome;
+		}
+	});
+	const reportLayout: typeof dockLayoutStore.commit = (layout, reason) =>
+		rightCollapse.report(layout, reason);
 
 	/**
 	 * #1281 PR2: 見張りの窓を OS の別ウィンドウへ（Tauri のシェルだけ。ブラウザでは `onPopOut` が
@@ -2318,6 +2339,11 @@
 	async function revealRightPane(): Promise<void> {
 		const pane = threePane;
 		if (!pane || layoutNarrow || paneOperableIn(dock.layout, 'right')) return;
+		// 編集のために開くのは「利用者が自分で開いた」に数えない（閉じたらまた畳む）。
+		await rightCollapse.hold(showRightPane(pane));
+	}
+
+	async function showRightPane(pane: NonNullable<typeof threePane>): Promise<void> {
 		if (dock.isAutoHidden('right')) {
 			if (dock.flyoutPanel === 'right') dock.closeFlyout();
 			if (!dock.restoreAutoHidden('right')) return;
@@ -2371,7 +2397,10 @@
 		// （banto の `closeWindows`。閉じられなかった窓は別ウィンドウのまま）。
 		onResetStart: () => {
 			const saved = saves.next();
+			const endCollapseHold = rightCollapse.begin();
 			return (outcome) => {
+				if (outcome === 'applied') rightCollapse.forget();
+				endCollapseHold();
 				if (outcome !== 'applied') return;
 				void popOut.closeWindows(['watch'], { saved }).then(({ failed }) => {
 					if (failed.length > 0) {
@@ -2390,7 +2419,9 @@
 			.map((item) =>
 				item.id === 'panel:watch' && item.kind === 'checkbox' && watchPoppedOut
 					? { ...item, checked: true }
-					: item
+					: item.id === 'panel:right' && item.kind === 'checkbox' && rightCollapse.collapsed
+						? { ...item, checked: false, onSelect: () => rightCollapse.open() }
+						: item
 			)
 	);
 
@@ -2408,7 +2439,11 @@
 			const connectPopOut = (): void => {
 				if (!destroyed) popOutDisconnect = popOut.connect();
 			};
-			void dockLayoutStore.load().then(connectPopOut, connectPopOut);
+			const settled = (): void => {
+				connectPopOut();
+				rightCollapse.loaded();
+			};
+			void dockLayoutStore.load().then(settled, settled);
 		});
 	});
 
@@ -7853,9 +7888,12 @@
 						<button
 							type="button"
 							class="tool-button"
-							aria-pressed={rightShown}
+							aria-pressed={rightShown && !rightCollapse.collapsed}
 							data-testid="tag-attribute-toggle"
-							onclick={() => (rightShown = !rightShown)}
+							onclick={() => {
+								if (rightCollapse.collapsed) rightCollapse.open();
+								else rightShown = !rightShown;
+							}}
 						>
 							{ATTRIBUTE_PANE_LABEL}
 						</button>
