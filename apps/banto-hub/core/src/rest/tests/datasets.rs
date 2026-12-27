@@ -203,3 +203,92 @@ async fn lan_requires_tls_and_only_explicit_db_permissions_are_accepted() {
     )
     .await;
 }
+
+/// #1692: 利用側の SDK（`banto_tagclient::DbClient`）を、本物の待受とルーターにつなぐ。
+/// PostgreSQL には届かない場面（一覧・schema・権限なし・版違い・再反映待ち）を確かめる。
+#[tokio::test]
+async fn tagclient_reads_the_dataset_answers_of_the_real_routes() {
+    use banto_server::{ServerConfig, WriteLedger};
+    use banto_tagclient::{DbApiKey, DbClient, DbRowsError, DbValue, Endpoint, ErrorKind};
+
+    let env = test_env_unlocked().await;
+    let (id, version) = fixture(&env).await;
+    let writes = WriteLedger::new();
+    let server = crate::runtime::serve_plain(
+        ServerConfig {
+            bind: "127.0.0.1".into(),
+            port: 0,
+        },
+        with_local_admin_boundary(env.router.clone(), env.local.clone()),
+        &writes,
+    )
+    .await
+    .unwrap();
+    let client = |secret: String| {
+        let endpoint = Endpoint::new(format!("http://{}", server.local_addr())).unwrap();
+        DbClient::new(endpoint, DbApiKey::new(secret).unwrap()).unwrap()
+    };
+    let mut clients = Vec::new();
+    for (name, operations) in [
+        ("reader", &["schema", "rows"][..]),
+        ("viewer", &["schema"][..]),
+    ] {
+        let (status, issued) = admin_post(
+            &env.router,
+            "/api/db-keys",
+            &env.admin_token,
+            json!({
+                "name":name,"expiresAt":"2099-01-01T00:00:00Z",
+                "grants":[{"resourceId":id,"contractVersion":version,"operations":operations}]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        clients.push(client(issued["secret"].as_str().unwrap().to_owned()));
+    }
+    let (reader, viewer) = (&clients[0], &clients[1]);
+    let stranger = client(format!("bdb_{}", "0".repeat(64)));
+
+    let list = reader.list_datasets().await.unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(
+        (list[0].name.as_str(), list[0].contract_version.as_str()),
+        ("recipes", version.as_str())
+    );
+    let schema = reader.dataset_schema("recipes").await.unwrap();
+    assert_eq!(
+        (schema.mode.as_str(), schema.max_rows),
+        ("zeroOrOne", 1),
+        "{schema:?}"
+    );
+    assert_eq!(schema.contract_version, version);
+    assert_eq!(schema.operations, ["schema", "rows"]);
+    assert_eq!(schema.args[0].data_type, "int32");
+    assert_eq!(schema.columns[0].name, "rpm");
+    let error = reader.dataset_schema("missing").await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::DatasetForbidden);
+    let error = stranger.list_datasets().await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unauthorized);
+
+    let args = [("number".to_owned(), DbValue::Int32(1))];
+    let rejected = |code: &str| Err(DbRowsError::Rejected { code: code.into() });
+    let mut stale = schema.clone();
+    stale.contract_version = "obsolete".into();
+    for (client, schema, expected) in [
+        (&stranger, &schema, "unauthorized"),
+        (viewer, &schema, "forbidden"),
+        (reader, &stale, "contract_changed"),
+    ] {
+        let read = client.dataset_one(schema, "run-1", &args).await;
+        assert_eq!(read, rejected(expected));
+    }
+
+    // 設定の一括適用の再反映待ち。`code` の無い 409 を、SDK が読み替える。
+    env.manager.set_bundle_pending(true);
+    let read = reader.dataset_one(&schema, "run-1", &args).await;
+    assert_eq!(read, rejected("reflection_pending"));
+    let error = reader.list_datasets().await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::DatasetUnavailable);
+    env.manager.set_bundle_pending(false);
+    server.stop().await;
+}

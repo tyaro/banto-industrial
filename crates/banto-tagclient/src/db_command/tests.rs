@@ -9,11 +9,11 @@ use tokio::time::{sleep, timeout};
 use tokio_rustls::TlsAcceptor;
 
 /// Built at run time; not a real key.
-fn test_key() -> String {
+pub(crate) fn test_key() -> String {
     format!("bdb_{}", "5e".repeat(32))
 }
 
-fn key() -> DbApiKey {
+pub(crate) fn key() -> DbApiKey {
     DbApiKey::new(test_key()).unwrap()
 }
 
@@ -29,12 +29,12 @@ fn sample() -> DbCommandRequest {
     }
 }
 
-fn client(url: &str) -> DbClient {
+pub(crate) fn client(url: &str) -> DbClient {
     DbClient::new(Endpoint::new(url).unwrap(), key()).unwrap()
 }
 
 /// Shorter than the public API allows, for the tests only.
-fn quick(mut client: DbClient, connect: u64, response: u64) -> DbClient {
+pub(crate) fn quick(mut client: DbClient, connect: u64, response: u64) -> DbClient {
     client.timeouts = DbTimeouts {
         connect: Duration::from_millis(connect),
         response: Duration::from_millis(response),
@@ -42,7 +42,7 @@ fn quick(mut client: DbClient, connect: u64, response: u64) -> DbClient {
     client
 }
 
-fn reply(status: &str, body: &str) -> String {
+pub(crate) fn reply(status: &str, body: &str) -> String {
     format!(
         "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
@@ -61,7 +61,7 @@ fn unknown(reason: DbUnknownReason) -> DbExecuteOutcome {
 
 /// What the server does once a complete request arrived.
 #[derive(Clone)]
-enum Then {
+pub(crate) enum Then {
     Reply(String),
     /// Send this, then close.
     ReplyAndClose(String),
@@ -70,23 +70,23 @@ enum Then {
 
 /// Counts every connection and keeps every byte received.
 #[derive(Clone, Default)]
-struct Seen {
+pub(crate) struct Seen {
     connections: Arc<AtomicUsize>,
     closed: Arc<AtomicUsize>,
     bytes: Arc<Mutex<Vec<u8>>>,
 }
 
 impl Seen {
-    fn connections(&self) -> usize {
+    pub(crate) fn connections(&self) -> usize {
         self.connections.load(Ordering::SeqCst)
     }
-    fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         String::from_utf8(self.bytes.lock().unwrap().clone()).unwrap()
     }
-    fn requests(&self) -> usize {
+    pub(crate) fn requests(&self) -> usize {
         self.text().matches(" HTTP/1.1\r\n").count()
     }
-    async fn wait_closed(&self) {
+    pub(crate) async fn wait_closed(&self) {
         timeout(Duration::from_secs(5), async {
             while self.closed.load(Ordering::SeqCst) == 0 {
                 sleep(Duration::from_millis(5)).await;
@@ -139,7 +139,7 @@ async fn answer<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, then: Then, se
     seen.closed.fetch_add(1, Ordering::SeqCst);
 }
 
-async fn serve(then: Then) -> (String, Seen) {
+pub(crate) async fn serve(then: Then) -> (String, Seen) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let seen = Seen::default();

@@ -63,6 +63,12 @@
 //! treat [`DbExecuteOutcome::Unknown`], and a future dropped after the
 //! confirmation, as "may have been stored". See the [`db_command`] module doc.
 //!
+//! [`DbClient::dataset_one`] (#1692) reads at most one row of a `zeroOrOne`
+//! Dataset (for example a recipe by its number) and checks every column
+//! against the schema. `Ok(None)` means only "there is no such row"; every
+//! failure is a [`DbRowsError`]. Paged datasets are not implemented. See the
+//! [`db_dataset`] module doc.
+//!
 //! [`RestClient::write_tag`] is deliberately independent of `worker.rs`'s
 //! reconnect/backoff supervisor: it is a single request that never retries
 //! automatically (2026-09-01 owner decision), because resending a write the
@@ -117,6 +123,7 @@
 pub mod binding;
 pub mod close;
 pub mod db_command;
+pub mod db_dataset;
 mod db_transport;
 pub mod endpoint;
 pub mod error;
@@ -147,6 +154,7 @@ pub use db_command::{
     DbBatchId, DbClient, DbCommandEntry, DbCommandField, DbCommandRequest, DbCommandSchema,
     DbExecuteOutcome, DbNotSentReason, DbRequestError, DbTimeouts, DbUnknownReason, DbValue,
 };
+pub use db_dataset::{DbDatasetEntry, DbDatasetField, DbDatasetSchema, DbRow, DbRowsError};
 pub use endpoint::{Endpoint, RestUrls};
 pub use error::{Error, ErrorKind, Result, WriteErrorDetail};
 pub use handle::TagClientHandle;

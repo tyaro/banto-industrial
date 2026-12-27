@@ -19,7 +19,8 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 # 証明書の固定が無いときの検証。`RestClient`（reqwest）と同じ OS の信頼先を使う。
 rustls-platform-verifier = "0.7"
 serde = { workspace = true }
-serde_json = { workspace = true }
+# `float_roundtrip`: Dataset の float64 の値を、Hub が返したとおりのビットで読む (#1692)。
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 tokio = { workspace = true, features = ["net", "time", "sync", "macros", "rt"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio-tungstenite = { workspace = true, features = ["rustls-tls-native-roots"] }

@@ -1,6 +1,6 @@
 # Hub の外部 DB 連携 — Dataset と DB Command
 
-**2026-12-19 段 4**。定義の管理・検証、DB 操作専用キー、Dataset の一覧・schema、§6.1 のページ取得、§6.2 のレシピ照会、§7 のバッチ登録と登録受付・復旧を実装した。利用側での画面表示・CSV 作成は下流の範囲。2026-12-27 にバッチ登録中の Hub の強制終了と無通信を確かめた（§10）。同日、利用側のアプリ向けの SDK（`banto-tagclient`）に DB Command の口 `DbClient` を足した（§7.4、#1692。Dataset の口は無い）。
+**2026-12-19 段 4**。定義の管理・検証、DB 操作専用キー、Dataset の一覧・schema、§6.1 のページ取得、§6.2 のレシピ照会、§7 のバッチ登録と登録受付・復旧を実装した。利用側での画面表示・CSV 作成は下流の範囲。2026-12-27 にバッチ登録中の Hub の強制終了と無通信を確かめた（§10）。同日、利用側のアプリ向けの SDK（`banto-tagclient`）に DB Command の口 `DbClient` を足した（§7.4、#1692）。同じ口に、レシピ照会（`zeroOrOne`）を足した（§6.3。ページ取得の口は未実装）。
 
 ## 1. 決定済みの境界と今回の対象
 
@@ -214,6 +214,32 @@ LAN からは HTTPS に限る。ローカル管理モードの [LAN 許可リス
 | 502 / 503 / 504 | `database_error` / `busy` / `audit_unavailable` / `timeout`  | 接続、待機枠、監査の保存先、応答時間。番号なしとは区別する  |
 
 段 2 では Source と独立した照会枠を使い、照会ごとに PostgreSQL に接続して終了時に破棄する。応答期限を過ぎたり利用側が切断したりしても、実行中の読み取りの後処理が終わるまで照会枠を保持する。待機と本文受信を含む 5 秒のうち最後の 200 ms は監査用に残す。SQLite 移行 0123 で照会監査を区分し、照会が中断されて残った `pending` は 1 分経過後の次の受付か Hub の再起動時に中断扱いとする。再実行しない。
+
+### 6.3 レシピ照会の口 `DbClient::dataset_one`（#1692、2026-12-27）
+
+`banto-tagclient` の `DbClient` で、一覧・schema・レシピ照会を呼べる。型と使い方の正は [`db_dataset.rs`](../../crates/banto-tagclient/src/db_dataset.rs) の冒頭。ページ取得の口（`dataset_page`）は未実装。
+
+```rust
+pub async fn list_datasets(&self) -> Result<Vec<DbDatasetEntry>>;
+pub async fn dataset_schema(&self, name: &str) -> Result<DbDatasetSchema>;
+pub async fn dataset_one(&self, schema: &DbDatasetSchema, correlation_id: &str, args: &[(String, DbValue)])
+    -> std::result::Result<Option<DbRow>, DbRowsError>;
+```
+
+利用側のアプリは schema を控え（保存して読み戻せる）、対応付けを確かめてから `dataset_one` に渡す。送る版は渡した schema のもの。SDK は再送も schema の取り直しもしない。接続と時間の上限は §7.4 と同じで、送る前の確認の口は無い。
+
+**番号が無いのは `Ok(None)` だけ。** 失敗はどれも「番号があるか分からない」で、「番号なし」の NG にしない。
+
+| 結果                      | 条件                                                                                     |
+| ------------------------- | ---------------------------------------------------------------------------------------- |
+| `Ok(Some(row))`           | 200。版が一致し、1 行の全列が schema の型・NULL 可否・桁・最大バイト数に合う             |
+| `Ok(None)`                | 200。版が一致し、行が空                                                                  |
+| `Err(InvalidRequest(..))` | 接続前に断った。引数の過不足・型、相関 ID、`zeroOrOne` でない、控えた schema が使えない  |
+| `Err(Rejected { code })`  | Hub のエラー（4xx・502〜504）。§6.2 の表の `code` をそのまま返す。知らない `code` も同じ |
+| `Err(Transport)`          | 接続・TLS の失敗、時間切れ、切断                                                         |
+| `Err(Protocol)`           | 読めない・schema と合わない・大きすぎる応答、`code` の無いエラー。行は返さない           |
+
+設定の再反映待ちの 409 は `code` を持たないので、`kind` が `reflectionPending` のときだけ `Rejected`（`reflection_pending`）にする。一覧・schema の失敗は `ErrorKind` で返る（`DatasetsUnsupported`・`DatasetForbidden`・`DatasetUnavailable` など）。控えた schema は、Hub の定義の制約（型ごとの `precision`・`scale`・`maxBytes`、1 行、公開列 1〜200、NULL 不可の整数か文字列の引数 1 個）に合わなければ接続前に断る。文字列の引数の値が `maxBytes` に収まるかは Hub が調べる。
 
 ## 7. DB Command（#1580）
 
