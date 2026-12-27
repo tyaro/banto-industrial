@@ -219,8 +219,8 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
         head.push_str(&format!("{name}: {value}\r\n"));
     }
     head.push_str("\r\n");
+    head.push_str(&body);
     stream.write_all(head.as_bytes()).await.unwrap();
-    stream.write_all(body.as_bytes()).await.unwrap();
     let mut raw = Vec::new();
     // TLS の終わり（close_notify の無い切断）で読み終えることもあるので、読めた分を使う。
     let _ = tokio::time::timeout(WAIT, stream.read_to_end(&mut raw))
