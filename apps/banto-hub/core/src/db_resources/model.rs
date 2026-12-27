@@ -19,6 +19,16 @@ pub struct Definition {
     /// 開発用。接続先がループバック IP の場合にだけ許可する。
     #[serde(default)]
     pub allow_insecure_loopback: bool,
+    /// DB Command の無人の送り直し（#1710）。`manual`（省略時と同じ）か `automatic`。
+    /// 省いた定義の JSON は変えないので、既存の版も変わらない。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resend: Option<String>,
+}
+
+impl Definition {
+    pub(crate) fn resend_automatic(&self) -> bool {
+        self.resend.as_deref() == Some("automatic")
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
@@ -94,6 +104,11 @@ pub fn validate_definition(kind: &str, definition: &Definition) -> Result<(), St
         "dataset" => false,
         _ => return Err("資源の種類は dataset または command を指定してください".into()),
     };
+    if d.resend.is_some()
+        && (!command || !matches!(d.resend.as_deref(), Some("manual" | "automatic")))
+    {
+        return Err("resend は DB Command にだけ manual または automatic を指定できます".into());
+    }
     if d.columns.len() > if command { 259 } else { 456 } {
         return Err("列の数が上限を超えています".into());
     }
@@ -260,6 +275,39 @@ mod tests {
         d.as_object_mut().unwrap().remove("sql");
         d["columns"][0]["password"] = json!("unused");
         assert!(parse(&d).is_err());
+    }
+
+    #[test]
+    fn resend_is_optional_and_only_for_commands() {
+        let raw = json!({"connectionId":1,"schema":"plant","table":"batch",
+            "recordName":"line1","uniqueConstraint":"identity","columns":[
+            {"name":"record","column":"record","role":"recordName","dataType":"string","nullable":false,"maxBytes":32},
+            {"name":"batch","column":"batch","role":"batchId","dataType":"string","nullable":false,"maxBytes":16},
+            {"name":"at","column":"at","role":"triggeredAt","dataType":"timestamp","nullable":false},
+            {"name":"ok","column":"ok","role":"value","dataType":"bool","nullable":false}]});
+        let mut d: Definition = serde_json::from_value(raw).unwrap();
+        // 省いた定義は JSON に項目を足さない（版の元になる文字列が変わらない）。
+        assert!(!serde_json::to_string(&d).unwrap().contains("resend"));
+        assert!(!d.resend_automatic());
+        for (value, automatic) in [("manual", false), ("automatic", true)] {
+            d.resend = Some(value.into());
+            assert!(validate_definition("command", &d).is_ok(), "{value}");
+            assert_eq!(d.resend_automatic(), automatic);
+            assert_eq!(serde_json::to_value(&d).unwrap()["resend"], value);
+        }
+        for value in ["", "Automatic", "always"] {
+            d.resend = Some(value.into());
+            assert!(validate_definition("command", &d).is_err(), "{value}");
+        }
+        let mut dataset: Definition = serde_json::from_value(json!({"connectionId":1,
+            "schema":"plant","table":"recipe",
+            "columns":[{"name":"rpm","column":"rpm","dataType":"int32","role":"output","nullable":false}]}))
+        .unwrap();
+        assert!(validate_definition("dataset", &dataset).is_ok());
+        for value in ["manual", "automatic"] {
+            dataset.resend = Some(value.into());
+            assert!(validate_definition("dataset", &dataset).is_err(), "{value}");
+        }
     }
 
     #[test]

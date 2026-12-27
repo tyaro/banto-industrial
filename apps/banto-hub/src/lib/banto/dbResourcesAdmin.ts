@@ -30,6 +30,8 @@ export interface DbDefinition {
 	recordName?: string | null;
 	uniqueConstraint?: string | null;
 	allowInsecureLoopback: boolean;
+	/** DB Command の無人の送り直し（#1710）。省略は manual。 */
+	resend?: 'manual' | 'automatic';
 }
 export interface DbResource {
 	id: number;

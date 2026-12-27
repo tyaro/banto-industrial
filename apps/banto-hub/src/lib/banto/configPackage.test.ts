@@ -250,6 +250,61 @@ describe('configPackage', () => {
 			).toThrow(/dbResources/);
 		}
 	});
+	it('DB Command の resend を往復し、照会への指定と未知の値を拒否する', () => {
+		const base = {
+			id: 12,
+			name: 'batches',
+			kind: 'command' as const,
+			generation: 1,
+			validated: true,
+			activeVersion: 1,
+			activeConnectionId: 3,
+			activeMode: null,
+			draftVersion: 1,
+			contractVersion: 'active'
+		};
+		const draft = {
+			connectionId: 3,
+			schema: 'public',
+			table: 'batches',
+			allowInsecureLoopback: false,
+			recordName: 'line1',
+			uniqueConstraint: 'identity',
+			columns: [
+				{
+					name: 'record',
+					column: 'record',
+					role: 'recordName' as const,
+					dataType: 'string',
+					nullable: false,
+					maxBytes: 32
+				}
+			]
+		};
+		for (const resend of ['manual', 'automatic', undefined] as const) {
+			const pkg = buildConfigPackage({
+				plcConnections: [DB_CONNECTION],
+				collectionGroups: [],
+				tags: [],
+				mqtt: MQTT,
+				grpc: GRPC,
+				dbResources: [{ ...base, draft: { ...draft, resend } }]
+			});
+			const read = parseConfigPackage(serializeConfigPackage(pkg)).dbResources?.[0];
+			expect(read?.resend).toBe(resend);
+			if (resend === undefined) expect(read).not.toHaveProperty('resend');
+			for (const patch of [
+				{ resend: 'always' },
+				{ resend: null },
+				{ resend: true },
+				{ kind: 'dataset', resend: 'manual' }
+			]) {
+				expect(() =>
+					parseConfigPackage(JSON.stringify({ ...pkg, dbResources: [{ ...read, ...patch }] }))
+				).toThrow(/resend/);
+			}
+		}
+	});
 	it('DB 定義は接続名と下書きの内容だけを移し、ID・権限・開発用例外の持込を拒否する', () => {
 		const pkg = buildConfigPackage({
 			plcConnections: [DB_CONNECTION],

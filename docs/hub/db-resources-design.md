@@ -259,7 +259,7 @@ pub async fn dataset_page(&self, schema: &DbDatasetSchema, request: &DbPageReque
 
 ## 7. DB Command（#1580）
 
-> 2026-12-28 のオーナー決定で、定義ごとの設定による無人の送り直し、重複のときの中身の比較、受付の自動再開を足す（[設計](db-command-unattended-design.md)、#1710、未実装）。実装するまで、この章と §8 のとおり動く。
+> 2026-12-28 のオーナー決定で、定義ごとの設定による無人の送り直し、重複のときの中身の比較、受付の自動再開を足す（[設計](db-command-unattended-design.md)、#1710）。中身の比較と定義の設定（段 1）は実装済み。受付の停止・再開と「自動で再試行しない」は、残りの段がそろうまでこの章と §8 のとおり。
 
 ### 7.1 バッチの登録
 
@@ -287,6 +287,8 @@ pub async fn dataset_page(&self, schema: &DbDatasetSchema, request: &DbPageReque
 ```
 
 記録名は定義との完全一致を求める。バッチ識別子は空でない文字列または整数で型を固定し、文字列の先頭の 0 を保持する。合図の時刻は `timestamp` とする。記録名、識別子、合図の時刻、監査用の相関 ID は最大 256 個の計測値とは別枠。相関 ID は重複判定にも書込列にも使わない。
+
+定義の `resend`（`manual` / `automatic`、省略は `manual`）は無人の送り直しを認めるかの設定で、schema の応答に常に載る（#1710）。`automatic` の定義は、重複の比較のため全列に SELECT 権限が要り、検証と実行のたびに確かめる（`manual` は記録名とバッチ識別子の 2 列だけ）。
 
 対象は既設の通常表に限る。パーティション親・子、利用者定義の INSERT トリガーや書換えルールがある表を除く。記録名とバッチ識別子の 2 列が NOT NULL で、この 2 列だけを対象とする遅延不可（`NOT DEFERRABLE`）の一意制約を管理者が指定する。登録時に加えて実行時も同じトランザクションで対象表をロックしてからこれらの条件を検証し、条件を満たさなければ INSERT しない。
 
@@ -317,6 +319,8 @@ RETURNING 1
 	"code": "already_recorded"
 }
 ```
+
+`resend: "automatic"` の定義の重複だけは、応答に `content` が付く（#1710）。INSERT が 0 行のとき同じ取引の中で既存の行と比べ、区分だけを返して監査にも残す。`match` は合図の時刻と全計測値が同じ（NULL どうしは同じ）、`mismatch` は 1 つ以上が違う、`unverified` は比べる行が見つからない。送った値は列の型と桁数に入れてから比べ、文字列と記録名・識別子はバイト単位で比べる。比較の失敗は `failed` になる。`manual` の定義の応答は変わらない。
 
 | 判定                                        | HTTP と outcome                                                                                                             | SCADA の扱い                            |
 | ------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- | --------------------------------------- |
@@ -371,6 +375,7 @@ where C: FnOnce() -> Fut + Send, Fut: Future<Output = bool> + Send;
 - **途中で捨てたら結果不明。** `execute` の future を捨てると接続を閉じ、背後では何も続かない。`confirm` が `true` を返す前なら送られていない。後、または分からないときは `Unknown` と同じに扱う。
 - Hub の応答は要求 ID を持たないので返さない。Hub の監査とは相関 ID で突き合わせる。
 - 送る前に要求の形（名前、相関 ID、`decimal`・`timestamp` の形、非有限値、名前の重複、256 件、1 MiB）を調べる。schema との照合は Hub が行い、`Failed`（`invalid_request`）で返る。
+- 重複は `Duplicate { content }` で返る。`Match` のときだけ記録済みとみなせる。`content` が無い・知らない値は `NotReported`（#1710）。
 - 口の無い古い Hub の一覧・schema は `ErrorKind::DbCommandsUnsupported`（404）。資源の名前が無い場合は、権限なしと同じ 403（`DbCommandForbidden`）なので紛れない。ただしローカル管理中の古い Hub は、別 PC からの知らない経路に 403 を返す。
 - 設定の一括適用の再反映待ちでは、登録は 503 `reflection_pending` で `Rejected` になる（受付の後、開始の前に再反映待ちになった場合は `Failed`）。この直しの前の Hub（v0.3.0-alpha.12 まで）では、`outcome` の無い 409 で `Unknown` になる。
 

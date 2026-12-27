@@ -696,7 +696,8 @@ export function buildConfigPackage(input: {
 							table: draft.table,
 							columns: draft.columns,
 							recordName: draft.recordName,
-							uniqueConstraint: draft.uniqueConstraint
+							uniqueConstraint: draft.uniqueConstraint,
+							resend: draft.resend
 						}))
 					)
 				}
@@ -1175,6 +1176,7 @@ function parseDbResources(raw: unknown): ConfigPackageDbResource[] {
 			'table',
 			'recordName',
 			'uniqueConstraint',
+			'resend',
 			'columns'
 		]);
 		if (row.kind !== 'dataset' && row.kind !== 'command')
@@ -1185,6 +1187,14 @@ function parseDbResources(raw: unknown): ConfigPackageDbResource[] {
 		)
 			throw new ConfigPackageParseError(
 				path + '.mode は照会の zeroOrOne または page に対応しています'
+			);
+		const resend = row.resend;
+		if (
+			resend !== undefined &&
+			(row.kind !== 'command' || (resend !== 'manual' && resend !== 'automatic'))
+		)
+			throw new ConfigPackageParseError(
+				path + '.resend は登録の manual または automatic だけを指定できます'
 			);
 		if (row.mode !== 'page' && row.page !== undefined)
 			throw new ConfigPackageParseError(path + '.page は一覧照会だけに指定できます');
@@ -1247,6 +1257,7 @@ function parseDbResources(raw: unknown): ConfigPackageDbResource[] {
 				row.uniqueConstraint ?? null,
 				path + '.uniqueConstraint'
 			),
+			...(resend === 'manual' || resend === 'automatic' ? { resend } : {}),
 			columns
 		};
 	});

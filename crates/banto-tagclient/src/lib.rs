@@ -61,7 +61,9 @@
 //! before the request leaves. It takes a [`DbApiKey`], not a [`SecretApiKey`].
 //! [`DbClient::execute`] returns a [`DbExecuteOutcome`] instead of a `Result`;
 //! treat [`DbExecuteOutcome::Unknown`], and a future dropped after the
-//! confirmation, as "may have been stored". See the [`db_command`] module doc.
+//! confirmation, as "may have been stored". A duplicate says in its
+//! [`DbDuplicateContent`] whether the stored row is the one sent, where the
+//! command reports it. See the [`db_command`] module doc.
 //!
 //! [`DbClient::dataset_one`] (#1692) reads at most one row of a `zeroOrOne`
 //! Dataset (for example a recipe by its number) and checks every column
@@ -153,7 +155,8 @@ pub use binding::{
 };
 pub use db_command::{
     DbBatchId, DbClient, DbCommandEntry, DbCommandField, DbCommandRequest, DbCommandSchema,
-    DbExecuteOutcome, DbNotSentReason, DbRequestError, DbTimeouts, DbUnknownReason, DbValue,
+    DbDuplicateContent, DbExecuteOutcome, DbNotSentReason, DbRequestError, DbResendPolicy,
+    DbTimeouts, DbUnknownReason, DbValue,
 };
 pub use db_dataset::{
     DbDatasetEntry, DbDatasetField, DbDatasetSchema, DbFilter, DbFilterOp, DbFilterRule, DbPage,

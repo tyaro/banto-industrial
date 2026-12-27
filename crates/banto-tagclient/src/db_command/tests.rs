@@ -738,6 +738,7 @@ fn classifies_answers() {
     use DbUnknownReason::*;
     const IDS: &str = r#""contractVersion":"v-c9","correlationId":"run-52""#;
     let failed = |code: &str| DbExecuteOutcome::Failed { code: code.into() };
+    let duplicate = |content| DbExecuteOutcome::Duplicate { content };
     let rejected = |code: &str| DbExecuteOutcome::Rejected { code: code.into() };
     let unsure = |reason, code: &str| DbExecuteOutcome::Unknown {
         reason,
@@ -754,7 +755,48 @@ fn classifies_answers() {
         (
             409,
             r#"{@,"outcome":"duplicate","code":"already_recorded"}"#,
-            DbExecuteOutcome::Duplicate,
+            duplicate(DbDuplicateContent::NotReported),
+        ),
+        (
+            409,
+            r#"{@,"outcome":"duplicate","content":"match"}"#,
+            duplicate(DbDuplicateContent::Match),
+        ),
+        (
+            409,
+            r#"{@,"outcome":"duplicate","content":"mismatch"}"#,
+            duplicate(DbDuplicateContent::Mismatch),
+        ),
+        (
+            409,
+            r#"{@,"outcome":"duplicate","content":"unverified"}"#,
+            duplicate(DbDuplicateContent::Unverified),
+        ),
+        (
+            409,
+            r#"{@,"outcome":"duplicate","content":"newer"}"#,
+            duplicate(DbDuplicateContent::NotReported),
+        ),
+        (
+            409,
+            r#"{@,"outcome":"duplicate","content":null}"#,
+            duplicate(DbDuplicateContent::NotReported),
+        ),
+        (
+            409,
+            r#"{@,"outcome":"duplicate","content":{"match":true}}"#,
+            duplicate(DbDuplicateContent::NotReported),
+        ),
+        // `content` never changes another outcome.
+        (
+            200,
+            r#"{@,"outcome":"success","content":"mismatch"}"#,
+            DbExecuteOutcome::Success,
+        ),
+        (
+            409,
+            r#"{@,"outcome":"failed","code":"contract_changed","content":7}"#,
+            failed("contract_changed"),
         ),
         (
             409,
@@ -990,6 +1032,21 @@ async fn reads_the_list_and_the_schema() {
         (Some(8), Some(2))
     );
     assert_eq!(read.operations, ["schema", "execute"]);
+    // A Hub without the setting.
+    assert_eq!(read.resend, DbResendPolicy::Manual);
+    for (value, expected) in [
+        ("automatic", DbResendPolicy::Automatic),
+        ("manual", DbResendPolicy::Manual),
+        ("newer", DbResendPolicy::Manual),
+    ] {
+        let schema = schema.replacen('{', &format!(r#"{{"resend":"{value}","#), 1);
+        let (url, _seen) = serve(Then::Reply(reply("200 OK", &schema))).await;
+        let read = self::client(&url)
+            .command_schema("save_batch")
+            .await
+            .unwrap();
+        assert_eq!(read.resend, expected, "{value}");
+    }
     // The answer is about another command.
     let error = client.command_schema("other").await.unwrap_err();
     assert_eq!(error.kind(), ErrorKind::ProtocolError);

@@ -1,7 +1,10 @@
 //! バッチ登録。再送・暗黙の再試行を行わず、COMMIT の前後で失敗の扱いを分ける。
 mod params;
 use super::{inspect, options_for, slots, statement_budget, CatalogError, Definition};
-use crate::db_resources::{command::CommandCancellation, CommandError as Error};
+use crate::db_resources::{
+    command::{CommandCancellation, Content},
+    CommandError as Error,
+};
 use serde_json::Value;
 use sqlx::{
     postgres::{PgDatabaseError, PgSeverity},
@@ -182,6 +185,69 @@ fn statement(d: &Definition) -> Result<sqlx::SqlStr, Error> {
     .into_sql_str())
 }
 
+/// 重複した行を同じ取引の中で比べる文（#1710）。返すのは一致したかだけで、
+/// 保存済みの値は取り出さない。パラメーターは INSERT と同じ順。
+fn comparison(d: &Definition) -> Result<sqlx::SqlStr, Error> {
+    let mut keys = Vec::with_capacity(4);
+    let mut same = Vec::with_capacity(d.columns.len());
+    for (i, c) in d.columns.iter().enumerate() {
+        let column = quote(&c.column);
+        let mut value = super::value::placeholder(c, i + 1).ok_or(Error::SchemaChanged)?;
+        // 列へ入れたときと同じ桁数・精度にしてから比べる。
+        if c.data_type == "decimal" {
+            let (Some(precision), Some(scale)) = (c.precision, c.scale) else {
+                return Err(Error::SchemaChanged);
+            };
+            value = format!("{value}({precision},{scale})");
+        }
+        // 文字列は列の照合順序に頼らずバイト単位で比べる。
+        let (exact_column, exact_value) = if c.data_type == "string" {
+            (
+                format!("{column} COLLATE \"C\""),
+                format!("{value} COLLATE \"C\""),
+            )
+        } else {
+            (column.clone(), value.clone())
+        };
+        if matches!(c.role.as_str(), "recordName" | "batchId") {
+            // 普通の等号は一意制約の索引を使うため。
+            keys.push(format!("{column}={value}"));
+            keys.push(format!("{exact_column}={exact_value}"));
+        } else {
+            same.push(format!("{exact_column} IS NOT DISTINCT FROM {exact_value}"));
+        }
+    }
+    Ok(AssertSqlSafe(format!(
+        "SELECT ({}) FROM {}.{} WHERE {} LIMIT 1",
+        same.join(" AND "),
+        quote(&d.schema),
+        quote(&d.table),
+        keys.join(" AND ")
+    ))
+    .into_sql_str())
+}
+
+async fn compare(
+    pg: &mut PgConnection,
+    d: &Definition,
+    params: &params::Params<'_>,
+    deadline: Instant,
+) -> Result<Content, Error> {
+    let sql = comparison(d)?;
+    statement_budget(pg, Some(deadline))
+        .await
+        .map_err(catalog_error)?;
+    let mut query = sqlx::query_scalar::<_, bool>(sql);
+    for p in params {
+        query = query.bind(p.as_deref());
+    }
+    Ok(match query.fetch_optional(pg).await.map_err(db_error)? {
+        Some(true) => Content::Match,
+        Some(false) => Content::Mismatch,
+        None => Content::Unverified,
+    })
+}
+
 async fn insert(
     pg: &mut PgConnection,
     d: &Definition,
@@ -206,7 +272,10 @@ async fn insert(
         .map_err(catalog_error)?;
     let result = query.fetch_all(&mut *pg).await.map_err(db_error)?;
     match result.len() {
-        0 => Err(Error::Duplicate),
+        0 if d.resend_automatic() => Err(Error::Duplicate(Some(
+            compare(pg, d, &params, deadline).await?,
+        ))),
+        0 => Err(Error::Duplicate(None)),
         1 => statement_budget(pg, Some(deadline))
             .await
             .map_err(catalog_error),

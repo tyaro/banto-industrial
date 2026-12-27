@@ -46,6 +46,7 @@ async fn exercise_batch(
     let (status, contract) = call(&app, key, SCHEMA, "").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(contract["values"][0]["precision"], 8);
+    assert_eq!(contract["resend"], "manual");
     assert!(!contract.to_string().contains(schema));
 
     let (status, state) = admin_put(&env.router, CONTROL, &env.admin_token, enable()).await;
@@ -154,6 +155,174 @@ async fn exercise_batch(
     audit_recovery(pg, env, &app, schema, &secret, version).await;
     lost_commit_reply(pg, env, &app, schema, role, &secret, version).await;
     scada_report_before_and_after_retention(pg, env, schema).await;
+    resend_automatic(pg, env, &app, connection_id, schema, role, local).await;
+}
+
+/// #1710: `resend: automatic` の定義だけが、重複のときに中身の区分を返して監査に残す。
+/// 登録の実行枠は接続 ID ごとでプロセス共通なので、別の試験に分けずに順に流す。
+async fn resend_automatic(
+    pg: &mut PgConnection,
+    env: &TestEnv,
+    app: &Router,
+    connection_id: i64,
+    schema: &str,
+    role: &str,
+    local: bool,
+) {
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "CREATE TABLE {schema}.auto_batches(
+            record_name varchar(32) NOT NULL, batch_id varchar(64) NOT NULL,
+            triggered_at timestamptz NOT NULL, gross_weight numeric(8,2),
+            CONSTRAINT auto_identity UNIQUE(record_name,batch_id));
+         GRANT INSERT(record_name,batch_id,triggered_at,gross_weight),SELECT(record_name,batch_id)
+            ON {schema}.auto_batches TO {role};"
+    )))
+    .execute(&mut *pg)
+    .await
+    .unwrap();
+    let mut definition = json!({"connectionId":connection_id,"schema":schema,
+        "table":"auto_batches","allowInsecureLoopback":local,"recordName":"line1",
+        "uniqueConstraint":"auto_identity","resend":"automatic","columns":[
+        {"name":"record","column":"record_name","role":"recordName","dataType":"string","maxBytes":32,"nullable":false},
+        {"name":"batch","column":"batch_id","role":"batchId","dataType":"string","maxBytes":64,"nullable":false},
+        {"name":"trigger","column":"triggered_at","role":"triggeredAt","dataType":"timestamp","nullable":false},
+        {"name":"weight","column":"gross_weight","role":"value","dataType":"decimal","precision":8,"scale":2,"nullable":true}
+    ]});
+    let (status, draft) = admin_post(
+        &env.router,
+        "/api/db-resources",
+        &env.admin_token,
+        json!({"name":"save_auto","kind":"command","definition":definition.take()}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{draft}");
+    // 計測値の列を読めないうちは検証できない。
+    let request = axum::http::Request::post(format!("/api/db-resources/{}/validate", draft["id"]))
+        .header("Authorization", format!("Bearer {}", env.admin_token))
+        .header(
+            super::common::CLIENT_HEADER.0,
+            super::common::CLIENT_HEADER.1,
+        )
+        .header("If-Match", format!("\"{}\"", draft["generation"]))
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let refused = tower::ServiceExt::oneshot(env.router.clone(), request)
+        .await
+        .unwrap();
+    assert!(refused.status().is_client_error(), "{}", refused.status());
+    let grant =
+        format!("GRANT SELECT(triggered_at,gross_weight) ON {schema}.auto_batches TO {role}");
+    sqlx::raw_sql(AssertSqlSafe(grant.clone()))
+        .execute(&mut *pg)
+        .await
+        .unwrap();
+    // 失敗した検証でも世代は進むので読み直す。
+    let path = format!("/api/db-resources/{}", draft["id"]);
+    let (status, draft) = admin_get(&env.router, &path, &env.admin_token).await;
+    assert_eq!(status, StatusCode::OK, "{draft}");
+    let validated = super::db_resources_live::transition(env, &draft, "validate").await;
+    let active = super::db_resources_live::transition(env, &validated, "activate").await;
+    let version = active["contractVersion"].as_str().unwrap();
+    let execute = EXECUTE.replace("save_batch", "save_auto");
+    let secret = issue(env, &active, "auto-writer", &["schema", "execute"]).await;
+    let key = Some(secret.as_str());
+    let (status, contract) = call(app, key, &SCHEMA.replace("save_batch", "save_auto"), "").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(contract["resend"], "automatic");
+    // 前の場面の受付状態に依らないよう、一度止めてから再開する。
+    let (status, state) = admin_put(
+        &env.router,
+        CONTROL,
+        &env.admin_token,
+        json!({"enabled":false}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{state}");
+    let (status, state) = admin_put(&env.router, CONTROL, &env.admin_token, enable()).await;
+    assert_eq!(status, StatusCode::OK, "{state}");
+
+    let (status, first) = call(app, key, &execute, batch(version, "auto-first").to_string()).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert!(first.get("content").is_none(), "{first}");
+    let expect = |correlation: &str, content: &str| {
+        json!({"contractVersion":version,"correlationId":correlation,
+            "outcome":"duplicate","code":"already_recorded","content":content})
+    };
+    let (status, same) = call(app, key, &execute, batch(version, "auto-same").to_string()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{same}");
+    assert_eq!(same, expect("auto-same", "match"));
+    // 違う値の行が先にあるときは、その応答を失って送り直しても一致にならない。
+    for correlation in ["lost", "again"] {
+        let mut other = batch(version, correlation);
+        other["values"]["weight"] = json!("99.99");
+        let (status, reply) = call(app, key, &execute, other.to_string()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+        assert_eq!(reply, expect(correlation, "mismatch"));
+    }
+
+    // 監査を書けなかった重複も、書き直しで区分が残る。
+    sqlx::query(
+        "CREATE TRIGGER fail_content_audit BEFORE UPDATE OF result ON hub_db_audit
+        WHEN NEW.correlation_id='auto-audit-failure'
+        BEGIN SELECT RAISE(ABORT,'test: audit failure'); END",
+    )
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let (status, reply) = call(
+        app,
+        key,
+        &execute,
+        batch(version, "auto-audit-failure").to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply, expect("auto-audit-failure", "match"));
+    sqlx::query("DROP TRIGGER fail_content_audit")
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let (status, summary) = admin_put(
+        &env.router,
+        CONTROL,
+        &env.admin_token,
+        json!({"enabled":false}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{summary}");
+    let recent = summary["recent"].as_array().unwrap();
+    for (correlation, content) in [
+        ("auto-first", Value::Null),
+        ("auto-same", json!("match")),
+        ("again", json!("mismatch")),
+        ("auto-audit-failure", json!("match")),
+    ] {
+        let row = recent
+            .iter()
+            .find(|row| row["correlationId"] == correlation)
+            .unwrap();
+        assert_eq!(row["content"], content, "{correlation}");
+    }
+
+    // 後から読取り権限を外すと、登録の前の照合で断る。
+    let (status, state) = admin_put(&env.router, CONTROL, &env.admin_token, enable()).await;
+    assert_eq!(status, StatusCode::OK, "{state}");
+    sqlx::raw_sql(AssertSqlSafe(format!(
+        "REVOKE SELECT(gross_weight) ON {schema}.auto_batches FROM {role}"
+    )))
+    .execute(&mut *pg)
+    .await
+    .unwrap();
+    let (status, denied) = call(app, key, &execute, batch(version, "revoked").to_string()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{denied}");
+    assert_eq!(denied["code"], "schema_changed");
+    let rows: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT count(*) FROM {schema}.auto_batches"
+    )))
+    .fetch_one(pg)
+    .await
+    .unwrap();
+    assert_eq!(rows, 1);
 }
 
 async fn scada_report_before_and_after_retention(
@@ -439,8 +608,8 @@ async fn through_tagclient(
 ) {
     use banto_server::{ServerConfig, WriteLedger};
     use banto_tagclient::{
-        DbApiKey, DbBatchId, DbClient, DbCommandRequest, DbExecuteOutcome, DbNotSentReason,
-        DbValue, Endpoint,
+        DbApiKey, DbBatchId, DbClient, DbCommandRequest, DbDuplicateContent, DbExecuteOutcome,
+        DbNotSentReason, DbValue, Endpoint,
     };
     let before = row_count(pg, schema).await;
     let writes = WriteLedger::new();
@@ -467,7 +636,15 @@ async fn through_tagclient(
             0,
         ),
         ("sdk-first", 21, true, DbExecuteOutcome::Success, 1),
-        ("sdk-again", 22, true, DbExecuteOutcome::Duplicate, 1),
+        (
+            "sdk-again",
+            22,
+            true,
+            DbExecuteOutcome::Duplicate {
+                content: DbDuplicateContent::NotReported,
+            },
+            1,
+        ),
     ] {
         let request = DbCommandRequest {
             contract_version: version.into(),

@@ -400,6 +400,10 @@ async fn inspect(
         if command && matches!(col.role.as_str(), "recordName" | "batchId") && !attr.readable {
             return Err("記録名とバッチ識別子の両列に SELECT 権限が必要です".into());
         }
+        // #1710: 重複のときに保存済みの行と比べるので、全列を読める必要がある。
+        if command && d.resend_automatic() && !attr.readable {
+            return Err("無人の送り直しを認める定義は、全列に SELECT 権限が必要です".into());
+        }
         if command && !attr.writable {
             return Err("自動生成列には登録できません".into());
         }
