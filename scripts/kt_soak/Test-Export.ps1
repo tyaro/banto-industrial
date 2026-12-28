@@ -35,8 +35,8 @@ try {
     @'
 from pathlib import Path
 import json, sqlite3, sys
-from scripts.soak_report.test_sources import (AFTER_WINDOW, BAD_DETAILS, DROPS, TWO_GROUPS,
-    make_tstore, make_hub, make_historian)
+from scripts.soak_report.test_sources import (AFTER_WINDOW, BAD_DETAILS, DROPS, HUB_LOST,
+    TWO_GROUPS, make_tstore, make_hub, make_historian)
 p = Path(sys.argv[1])
 for folder in ('measure','hub','chrono/events'):
     (p/folder).mkdir(parents=True)
@@ -48,7 +48,8 @@ for product in ('hub','chrono'):
     make_tstore(p/product/'19700102-001.sqlite3', [(86400000,1,2)])
     (p/product/'other.sqlite3').write_bytes(b'SECRET')
 bad = [(2500+i,'conn:1',kind,detail) for i,(kind,detail) in enumerate(BAD_DETAILS)]
-make_hub(p/'settings.sqlite3', [(1000,'conn:1','plc_disconnected'), *TWO_GROUPS, *DROPS, *bad, *AFTER_WINDOW])
+make_hub(p/'settings.sqlite3', [(1000,'conn:1','plc_disconnected'), *TWO_GROUPS, *DROPS, *bad, *AFTER_WINDOW,
+    *HUB_LOST])
 with sqlite3.connect(p/'settings.sqlite3') as db:
     db.execute("CREATE TABLE settings AS SELECT 'SECRET' AS private")
 make_historian(p/'chrono/events/events.sqlite3', [
@@ -92,7 +93,7 @@ from argparse import Namespace
 from pathlib import Path
 import sqlite3, sys
 from scripts.soak_report.__main__ import report
-from scripts.soak_report.sources import events, samples, save_until_stop
+from scripts.soak_report.sources import events, gaps, samples, save_until_stop
 from scripts.soak_report.test_sources import (AFTER_WINDOW, BAD_DETAILS, DROPPED_ROWS, DROPS,
     TWO_GROUPS)
 p = Path(sys.argv[1])
@@ -128,6 +129,8 @@ for product, original in (('hub', p/'settings.sqlite3'), ('chrono', p/'chrono/ev
         saving = save_until_stop(out/product/'events.sqlite3', start, end)
         assert saving == save_until_stop(original, start, end), saving
         assert (saving['status'], saving['dropped_rows']) == (status, lost), saving
+    # 出来事の欠けの範囲も同じになる。
+    assert gaps(out/product/'events.sqlite3', 30000) == gaps(original, 30000)
     good = lateness(2000)
     assert good['max_duration_ms'] == 200 and good['unclosed_since_ms'] == [], good
     assert (good['max_late_ms'], good['over_count'], good['skipped']) == (900, 6, 4), good
@@ -135,11 +138,16 @@ for product, original in (('hub', p/'settings.sqlite3'), ('chrono', p/'chrono/ev
     broken = lateness(3000)
     assert broken['max_duration_ms'] is None and broken['max_late_ms'] is None, broken
     assert broken['incomplete_reasons'], broken
-source, rows, warnings, gaps = events(out/'hub/events.sqlite3',0,2000)
-assert source == 'hub' and not gaps
+assert gaps(out/'hub/events.sqlite3', 30000) == [(21100,21200)]
+saving = save_until_stop(out/'hub/events.sqlite3', 20000, 21000)
+assert (saving['status'], saving['stopped_ms']) == ('unconfirmed', 21500), saving
+source, rows, warnings, has_gaps = events(out/'hub/events.sqlite3',20000,22000)
+assert has_gaps, warnings
+source, rows, warnings, has_gaps = events(out/'hub/events.sqlite3',0,2000)
+assert source == 'hub', source
 assert [r[:3] for r in rows] == [(1000,'conn:1','plc_disconnected')] + [r[:3] for r in TWO_GROUPS], rows
-source, rows, warnings, gaps = events(out/'chrono/events.sqlite3',0,2000)
-assert source == 'chronogazer' and gaps and warnings
+source, rows, warnings, has_gaps = events(out/'chrono/events.sqlite3',0,2000)
+assert source == 'chronogazer' and has_gaps and warnings
 assert [r[:3] for r in rows] == [(300,None,'collection_started'), (1100,'conn:2','plc_disconnected'),
     (1300,'conn:2','plc_reconnected')] + [r[:3] for r in TWO_GROUPS], rows
 with sqlite3.connect(out/'chrono/events.sqlite3') as db:

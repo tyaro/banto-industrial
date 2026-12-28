@@ -6,7 +6,7 @@ from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from .sources import events, samples, save_until_stop
+from .sources import events, gaps, samples, save_until_stop
 
 
 def make_tstore(path, rows, group="grp:1", period_ms=1000, table="samples_1"):
@@ -61,13 +61,21 @@ def dropped(ts, rows):
             (ts, None, "save_dropped_cleared", f"行を捨てる状態が終わりました（捨てた行 {rows}）")]
 
 
+def lost_events(first, last, count=1):
+    """Hub が残す、出来事の保存の欠け。"""
+    return (last, None, "events_dropped",
+            f"保存できなかった出来事があります（件数 {count}、最初 {first}ms、最後 {last}ms）")
+
+
 START, STOP = "collection_started", "collection_stopped"
 APPEND_FAILED, APPEND_OK = "append_failure_entered", "append_failure_cleared"
-# 回収の試験用の 3 つの運転: 期間の後で破棄して停止、破棄なしで停止、停止の記録なし。
+# 回収の試験用の 4 つの運転: 期間の後で破棄して停止、破棄なしで停止、停止の記録なし。最後は
+# Hub だけで、期間の後に出来事の欠けを残す。
 AFTER_WINDOW = [
     (3900, None, START), *dropped(5500, 7), (5600, None, STOP),
     (6900, None, START), (8500, None, STOP), (9900, None, START),
 ]
+HUB_LOST = [(19000, None, START), lost_events(21100, 21200, 3), (21500, None, STOP)]
 # (名前, 出来事, 状態, 収集停止の時刻, 捨てた行)。期間は [1000, 2000)。
 SAVE_CASES = [
     ("停止の記録だけ", [(500, None, START), (2500, None, STOP)], "confirmed", 2500, 0),
@@ -289,12 +297,41 @@ class SourcesTest(unittest.TestCase):
                 self.assertEqual(save_until_stop(self.db, 1000, 2000)["status"], status)
                 self.db.unlink()
 
+    def test_events_the_hub_could_not_save_count_as_a_gap(self):
+        unreadable = (2400, None, "events_dropped", "SECRET")
+        for row, inside, status in (
+            (lost_events(1500, 1600), True, "unconfirmed"),
+            (lost_events(500, 1000), True, "unconfirmed"),   # 期間の前から
+            (lost_events(2300, 2400), False, "unconfirmed"),  # 期間の後、停止の前
+            (lost_events(500, 999), False, "confirmed"),
+            (lost_events(2600, 2700), False, "confirmed"),
+            (unreadable, True, "unconfirmed"),
+        ):
+            with self.subTest(row=row):
+                make_hub(self.db, [(400, None, START), row, (2500, None, STOP)])
+                self.assertEqual(events(self.db, 1000, 2000)[3], inside)
+                self.assertEqual(bool(gaps(self.db, 2000)), row[0] < 2000 or row == unreadable)
+                saving = save_until_stop(self.db, 1000, 2000)
+                self.assertEqual(saving["status"], status)
+                self.assertNotIn("SECRET", repr(saving))
+                self.db.unlink()
+
     def test_an_old_export_without_drop_records_is_unconfirmed(self):
-        make_hub(self.db, [(500, None, START), (2500, None, STOP)])
-        with closing(sqlite3.connect(self.db)) as db, db:
-            for column in ("group_key", "late_ms", "over_count", "max_late_ms", "skipped"):
-                db.execute(f"ALTER TABLE collect_events ADD COLUMN {column}")
-        self.assertEqual(save_until_stop(self.db, 1000, 2000)["status"], "unconfirmed")
+        columns = ["group_key", "late_ms", "over_count", "max_late_ms", "skipped"]
+        for more, hub, chronogazer in (
+            ([], "unconfirmed", "unconfirmed"),
+            (["dropped_detail"], "unconfirmed", "confirmed"),
+            (["dropped_detail", "lost_detail"], "confirmed", "confirmed"),
+        ):
+            for make, table, status in ((make_hub, "collect_events", hub),
+                                        (make_historian, "events", chronogazer)):
+                with self.subTest(more=more, table=table):
+                    make(self.db, [(500, None, START), (2500, None, STOP)])
+                    with closing(sqlite3.connect(self.db)) as db, db:
+                        for column in columns + more:
+                            db.execute(f"ALTER TABLE {table} ADD COLUMN {column}")
+                    self.assertEqual(save_until_stop(self.db, 1000, 2000)["status"], status)
+                    self.db.unlink()
 
     def test_late_details_are_parsed_only_when_the_whole_text_matches(self):
         for make in (make_hub, make_historian):

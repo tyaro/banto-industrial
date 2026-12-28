@@ -1,8 +1,8 @@
-//! 値の保存が止まっても、採取が続くこと
+//! 値や出来事の保存が止まっても、採取が続くこと
 //! （docs/crates/banto-collect-save-queue-design.md §6）。
 //!
 //! 保存は、別の接続が日別ファイルに `BEGIN IMMEDIATE` を持つことで止める（SQLite の
-//! 書き込みの待ち）。採取は、読むたびに 1 ずつ増える値を返す模擬の接続で行う。保存した行が
+//! 書き込みの待ち）。出来事の保存は、設定 DB に同じことをして止める。採取は、読むたびに 1 ずつ増える値を返す模擬の接続で行う。保存した行が
 //! 「刻みがすべて連続し、値も返した順にすべてそろう」ことを確かめるので、1 刻みの欠測も
 //! 分かる。周期は 1 秒にして、試験機の一時的な遅れで刻みが欠けないようにしている。
 //!
@@ -17,8 +17,8 @@ use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use banto_collect::{
-    build_config, ClientFactory, CollectClient, Collector, CollectorConfig, CollectorOptions,
-    EventSink, ReadBatch,
+    build_config, build_config_lenient_with_thresholds, ClientFactory, CollectClient, Collector,
+    CollectorConfig, CollectorOptions, EventSink, ReadBatch, RegistrySnapshot, Thresholds,
 };
 use banto_driver_api::{FatalError, TagSpec, Value};
 use banto_tags::{
@@ -166,8 +166,12 @@ impl Env {
     }
 
     async fn start(&self) -> Collector {
+        self.start_with(self.config().await).await
+    }
+
+    async fn start_with(&self, config: CollectorConfig) -> Collector {
         Collector::start_with_client_factory(
-            self.config().await,
+            config,
             &self.data_dir(),
             Arc::new(SystemClock),
             EventSink::new(self.pool.clone()),
@@ -248,7 +252,10 @@ async fn assert_nothing_missing(env: &Env) {
 
 /// 日別ファイルの書き込みロックを握る（ほかの書き込みはすべて待たされる）。
 async fn hold_write_lock(data_dir: &Path) -> SqliteConnection {
-    let path = list_data_files(data_dir).expect("list")[0].path.clone();
+    lock_file(&list_data_files(data_dir).expect("list")[0].path).await
+}
+
+async fn lock_file(path: &Path) -> SqliteConnection {
     let options = sqlx::sqlite::SqliteConnectOptions::new()
         .filename(path)
         .busy_timeout(Duration::from_secs(5));
@@ -406,4 +413,88 @@ async fn a_long_prune_holding_the_writer_costs_no_tick() {
     collector.stop().await.expect("stop");
     assert_nothing_missing(&env).await;
     assert!(during >= 2, "削除の間も読む: {during}");
+}
+
+/// 設定 DB が別の書き手に 3 秒ロックされても、しきい値の出来事が出る刻みで採取は止まらず、
+/// 出来事はロックが外れた後に起きた順で保存される。`stop` は、その全部と停止の記録が
+/// 保存されてから返る。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_settings_db_locked_for_three_seconds_costs_no_tick_and_no_event() {
+    let _serial = TEST_SERIAL.lock().await;
+    let env = Env::new().await;
+    // 値は読むたびに 1 増えるので、値 2・3 の刻み（ロックを取った次とその次）で出来事が出る。
+    // 最初の 1 件から 2 秒ほど待たされるので、読取りが待つ作りなら次の刻みが欠ける。
+    let snapshot = RegistrySnapshot::load(&env.pool).await.expect("snapshot");
+    let limits = Thresholds {
+        h: Some(2.0),
+        hh: Some(3.0),
+        ..Thresholds::default()
+    };
+    let limits = snapshot.tags.iter().map(|tag| (tag.id, limits)).collect();
+    let (config, _) = build_config_lenient_with_thresholds(
+        &snapshot,
+        &limits,
+        &banto_drivers::builtin().registry,
+    );
+    let collector = env.start_with(config).await;
+    env.wait_reads(2).await;
+
+    let lock = lock_file(&env.dir.path().join("registry.sqlite3")).await;
+    let before = env.reads();
+    tokio::time::sleep(STALL).await;
+    let during = env.reads() - before;
+    release(lock).await;
+
+    env.wait_reads(before + during + 1).await;
+    collector.stop().await.expect("stop");
+    assert_nothing_missing(&env).await;
+    assert!(during >= 2, "ロックの間も読む: {during}");
+    let kinds: Vec<(String, Option<String>)> =
+        sqlx::query_as("SELECT kind, level FROM collect_events ORDER BY id")
+            .fetch_all(&env.pool)
+            .await
+            .expect("events");
+    let expected = [
+        ("collection_started", None),
+        ("plc_connected", None),
+        ("threshold_entered", Some("H")),
+        ("threshold_cleared", Some("H")),
+        ("threshold_entered", Some("HH")),
+        ("collection_stopped", None),
+    ]
+    .map(|(kind, level)| (kind.to_string(), level.map(str::to_string)));
+    assert_eq!(kinds, expected);
+}
+
+/// 設定 DB のロックが続くとき、`stop` は上限で返る。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopping_with_a_locked_settings_db_returns_at_the_limit() {
+    let _serial = TEST_SERIAL.lock().await;
+    let env = Env::new().await;
+    let collector = env.start().await;
+    env.wait_reads(1).await;
+    let lock = lock_file(&env.dir.path().join("registry.sqlite3")).await;
+    let started = Instant::now();
+    collector.stop().await.expect("stop");
+    let took = started.elapsed();
+    assert!(
+        took >= banto_collect::LIFECYCLE_SAVE_WAIT && took < Duration::from_millis(4_500),
+        "{took:?}"
+    );
+    release(lock).await;
+    // 保存は裏で続く。
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let last: Option<String> =
+            sqlx::query_scalar("SELECT kind FROM collect_events ORDER BY id DESC LIMIT 1")
+                .fetch_optional(&env.pool)
+                .await
+                .expect("events");
+        if last.as_deref() == Some("collection_stopped") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "停止が保存されない: {last:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_nothing_missing(&env).await;
 }

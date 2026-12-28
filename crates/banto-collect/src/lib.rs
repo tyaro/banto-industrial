@@ -33,6 +33,8 @@
 //!   latest-value cache with read-time Stale derivation.
 //! - [`event`]: [`CollectEvent`]/[`EventKind`]/[`EventSink`] - the two-output
 //!   (live broadcast + durable `collect_events` table) event delivery.
+//!   Saving is apart from reading here too (2026-12-29): a private queue per
+//!   sink and one task inserting its events in order.
 //! - [`error`]: [`CollectError`] - config/lifecycle failures (the hot loop
 //!   never surfaces errors this way; it uses quality flags and events).
 //! - `task` (private): the per-connection collection loop - the crate's core
@@ -93,6 +95,8 @@ pub mod config;
 pub mod current;
 pub mod error;
 pub mod event;
+// The queue between emitting an event and saving it.
+mod event_queue;
 // #383 段階3 P3: the external value source (banto-hub as a data source) -
 // the trait the app implements and the pure mapping the task uses.
 pub mod external;
@@ -120,7 +124,7 @@ pub use current::{
 pub use error::CollectError;
 pub use event::{
     CollectEvent, EventDestination, EventKind, EventSink, ThresholdLevel,
-    DEFAULT_EVENT_CHANNEL_CAPACITY,
+    DEFAULT_EVENT_CHANNEL_CAPACITY, LIFECYCLE_SAVE_WAIT,
 };
 pub use external::{
     ExternalLink, ExternalQuality, ExternalReading, ExternalSnapshot, ExternalSource,

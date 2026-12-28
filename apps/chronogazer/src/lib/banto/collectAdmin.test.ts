@@ -78,6 +78,7 @@ const EVENT_KINDS = [
 	'collection_late_cleared',
 	'save_dropped_entered',
 	'save_dropped_cleared',
+	'events_dropped',
 	'abnormal_end',
 	'archive_rewritten',
 	'archive_failed'
@@ -396,6 +397,7 @@ describe('eventKindLabel', () => {
 		expect(eventKindLabel('collection_late_cleared')).toBe('収集の遅れ復帰');
 		expect(eventKindLabel('save_dropped_entered')).toBe('記録の欠落');
 		expect(eventKindLabel('save_dropped_cleared')).toBe('記録の欠落の終わり');
+		expect(eventKindLabel('events_dropped')).toBe('出来事の保存の欠け');
 	});
 
 	it('#383 P5: 接続の 3 種は PLC 直結にも外部の取り込みにも通る語（「PLC」を付けない）', () => {

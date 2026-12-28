@@ -40,7 +40,7 @@
 //!
 //! 書き込みの失敗（`append_failure_*`）はグループごとに始まりと終わりを 1 件ずつ残す
 //! （[`AppendHealth`]）。行を捨てたこと（`save_dropped_*`）は書き手ごとに始まりと終わりを
-//! 残す。出来事の保存を待つ間も行の保存は進むよう、同じタスクの別の future が順に出す。
+//! 残す。出来事は同じタスクの別の future が順に出す。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::Future;
@@ -622,8 +622,8 @@ impl SaveWorker {
     }
 }
 
-/// 積まれた出来事を順に出す。保存の処理と並んで走るので、出来事の保存が待たされても値の
-/// 保存は進む。
+/// 積まれた出来事を順に出す。保存の処理と並んで走るので、出来事の行き先が手間取っても
+/// 値の保存は進む。
 async fn report_loop(mut reports: mpsc::UnboundedReceiver<Report>, events: EventSink) {
     while let Some(Report::Event(event, log)) = reports.recv().await {
         if log {
@@ -632,7 +632,7 @@ async fn report_loop(mut reports: mpsc::UnboundedReceiver<Report>, events: Event
                 event.detail.as_deref().unwrap_or(event.kind.as_str())
             );
         }
-        if let Err(panic) = catch_panic(events.emit(event)).await {
+        if let Err(panic) = catch_panic(async { events.emit(event) }).await {
             eprintln!("banto-collect: 出来事の記録が異常終了しました: {panic}");
         }
     }

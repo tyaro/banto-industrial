@@ -93,7 +93,30 @@ def samples(data_dir: Path, group: str, period_ms: int, start_ms: int,
         yield from heapq.merge(*streams, key=lambda row: row[0])
 
 
+# 出来事の保存の欠け（banto-collect の event_queue.rs。Hub の collect_events に残る）。
+# 回収（Export-Soak.ps1）は、読み取れたときだけ同じ文を lost_detail 列に入れる。
+_LOST_EVENTS = re.compile("保存できなかった出来事があります"
+                          "（件数 [0-9]{1,18}、最初 ([0-9]{1,18})ms、最後 ([0-9]{1,18})ms）")
+
+
+def _hub_gap_ranges(conn: sqlite3.Connection) -> Iterator[tuple[int, int]]:
+    columns = {r[1] for r in conn.execute("PRAGMA table_info(collect_events)")}
+    detail = next((c for c in ("lost_detail", "detail") if c in columns), "NULL")
+    for ts, text in conn.execute(
+        f"SELECT ts, {detail} FROM collect_events WHERE kind='events_dropped'"
+    ):
+        if not isinstance(ts, int):
+            raise ValueError("出来事の時刻が整数ではありません")
+        match = _LOST_EVENTS.fullmatch(text) if isinstance(text, str) else None
+        # 読み取れなければ、いつから欠けたか分からない。
+        yield (int(match[1]), int(match[2])) if match else (-(2**62), ts)
+
+
 def _gap_ranges(conn: sqlite3.Connection, end_ms: int) -> Iterator[tuple[int, int]]:
+    if not conn.execute("SELECT 1 FROM sqlite_schema WHERE name='event_gaps'").fetchone():
+        if conn.execute("SELECT 1 FROM sqlite_schema WHERE name='collect_events'").fetchone():
+            yield from ((lo, hi) for lo, hi in _hub_gap_ranges(conn) if lo < end_ms)
+        return
     # GapRange は両端を含む。日しかない場合は記録時の時差が不明なので ±14h を考慮。
     pad = 14 * 3_600_000
     for first, last, lo, hi in conn.execute(
@@ -109,10 +132,8 @@ def _gap_ranges(conn: sqlite3.Connection, end_ms: int) -> Iterator[tuple[int, in
 
 
 def gaps(db: Path, end_ms: int) -> list[tuple[int, int]]:
-    """end_ms より前に始まるローカルの出来事の欠け。欠けの表が無い Hub は常に空。"""
+    """end_ms より前に始まるローカルの出来事の欠け。"""
     with _open(db) as conn:
-        if not conn.execute("SELECT 1 FROM sqlite_schema WHERE name='event_gaps'").fetchone():
-            return []
         return list(_gap_ranges(conn, end_ms))
 
 
@@ -186,7 +207,7 @@ _WARN = {
 
 
 def _layout(conn: sqlite3.Connection) -> tuple[str, str, bool]:
-    """製品名、出来事を時刻順に読む SQL、行の破棄の記録を読めるか（旧い回収は持ち出していない）。"""
+    """製品名、出来事を時刻順に読む SQL、行の破棄と出来事の欠けの記録を読めるか（旧い回収は持ち出していない）。"""
     tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
     if "events" in tables and "collect_events" not in tables:
         source, query, table, detail = "chronogazer", _HISTORIAN, "events", "internal_detail"
@@ -201,6 +222,8 @@ def _layout(conn: sqlite3.Connection) -> tuple[str, str, bool]:
     if "group_key" in columns:
         has_drops = "dropped_detail" in columns
         extra = ", ".join(_EXPORTED) + (", dropped_detail" if has_drops else ", NULL")
+        # Hub の出来事の欠けを持ち出さない回収でも、確かめられない。
+        has_drops = has_drops and (source != "hub" or "lost_detail" in columns)
     else:
         extra = detail if detail in columns else "NULL"
     return source, query.format(extra=extra), has_drops
@@ -215,13 +238,11 @@ def events(db: Path, start_ms: int,
     """
     rows = []
     warnings = []
-    has_gaps = False
     with _open(db) as conn:
         source, query, _ = _layout(conn)
-        if source == "chronogazer":
-            has_gaps = any(hi >= start_ms for _, hi in _gap_ranges(conn, end_ms))
-            if has_gaps:
-                warnings.append("期間に重なる可能性のあるローカルの出来事の欠けがあります")
+        has_gaps = any(hi >= start_ms for _, hi in _gap_ranges(conn, end_ms))
+        if has_gaps:
+            warnings.append("期間に重なる可能性のあるローカルの出来事の欠けがあります")
         for timestamp, key, kind, *values in conn.execute(query, (start_ms, end_ms)):
             if not isinstance(timestamp, int):
                 raise ValueError("出来事の時刻が整数ではありません")
@@ -253,7 +274,7 @@ def save_until_stop(db: Path, start_ms: int, end_ms: int) -> dict:
     unclean = entered = cleared = rows = final = unreadable = failures = recoveries = 0
     carried = 0  # 期間の開始の時点で続いている書き込みの失敗
     with _open(db) as conn:
-        source, query, has_drops = _layout(conn)
+        _, query, has_drops = _layout(conn)
         for ts, _, kind, *values in conn.execute(query, (-(2**62), 2**62)):
             if not isinstance(ts, int):
                 raise ValueError("出来事の時刻が整数ではありません")
@@ -292,8 +313,7 @@ def save_until_stop(db: Path, start_ms: int, end_ms: int) -> dict:
             elif kind == "append_failure_cleared":
                 recoveries += 1
         until = 2**62 if stopped_ms is None else stopped_ms + 1
-        has_gaps = source == "chronogazer" and any(
-            hi >= start_ms for _, hi in _gap_ranges(conn, until))
+        has_gaps = any(hi >= start_ms for _, hi in _gap_ranges(conn, until))
 
     reasons = []
     if unclean:
@@ -305,7 +325,7 @@ def save_until_stop(db: Path, start_ms: int, end_ms: int) -> dict:
     if unreadable:
         reasons.append("捨てた行の数を読み取れない記録があります")
     if not has_drops:
-        reasons.append("行の破棄を持ち出さない旧い回収の記録です")
+        reasons.append("行の破棄か出来事の欠けを持ち出さない旧い回収の記録です")
     if has_gaps:
         reasons.append("出来事の欠けがあり、行の破棄や失敗の記録が失われている可能性があります")
     if rows or failures or recoveries or carried:

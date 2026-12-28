@@ -2,6 +2,13 @@
 //! delivery ([`EventSink`]): a live `tokio::sync::broadcast` channel for the
 //! UI and a durable `collect_events` row for the later Events screen.
 //!
+//! Emitting never waits for storage (2026-12-29,
+//! docs/crates/banto-collect-save-queue-design.md §9): the event goes into a
+//! queue and a background task inserts it, then broadcasts it (`event_queue.rs`
+//! has the promises on order, retries and losses). Only
+//! `collection_started`/`collection_stopped` wait until they are saved, at most
+//! [`LIFECYCLE_SAVE_WAIT`].
+//!
 //! ## Why threshold events are pure state-change edges, nothing more
 //!
 //! [`EventSink`] emits `threshold_entered`/`threshold_cleared` only when a
@@ -17,7 +24,10 @@
 use serde::Serialize;
 use sqlx::SqlitePool;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::broadcast;
+
+use crate::event_queue::EventQueue;
 
 /// Default live-channel capacity. `broadcast` drops the oldest buffered
 /// event for a slow receiver once this many are outstanding (the receiver
@@ -26,6 +36,12 @@ use tokio::sync::broadcast;
 /// `collect_events` table as the complete record. Generous enough that a
 /// normally-responsive UI never lags.
 pub const DEFAULT_EVENT_CHANNEL_CAPACITY: usize = 1024;
+
+/// How long starting and stopping a collector wait for their own event, and
+/// everything emitted before it, to be saved. Below SQLite's `busy_timeout`
+/// (5 s): banto-hub's shell has 5 s in all for its cleanup at OS shutdown, and
+/// waits at most 3 s for its database pool to close.
+pub const LIFECYCLE_SAVE_WAIT: Duration = Duration::from_secs(3);
 
 /// The kind of a [`CollectEvent`]. Serialized to the snake_case string form
 /// stored in `collect_events.kind` and sent over the wire to the UI.
@@ -110,6 +126,13 @@ pub enum EventKind {
     /// was waiting has been handed over again, or the data file was closed.
     /// `detail` carries how many rows were dropped.
     SaveDroppedCleared,
+    /// Events could not be saved and are missing from `collect_events`
+    /// (2026-12-29, docs/crates/banto-collect-save-queue-design.md §9). One row
+    /// for the whole gap, inserted once saving works again: `detail` carries
+    /// how many and from when to when, `ts_ms` is the last of them. Only in the
+    /// table, never on the live channel (which did carry the events), and never
+    /// submitted to an [`EventDestination`], which records its own gaps.
+    EventsDropped,
 }
 
 impl EventKind {
@@ -131,6 +154,7 @@ impl EventKind {
             EventKind::CollectionLateCleared => "collection_late_cleared",
             EventKind::SaveDroppedEntered => "save_dropped_entered",
             EventKind::SaveDroppedCleared => "save_dropped_cleared",
+            EventKind::EventsDropped => "events_dropped",
         }
     }
 }
@@ -205,7 +229,8 @@ impl CollectEvent {
         }
     }
 
-    /// A collector-wide event with a `detail` (`save_dropped_*`).
+    /// A collector-wide event with a `detail` (`save_dropped_*`,
+    /// `events_dropped`).
     pub(crate) fn collector(ts_ms: i64, kind: EventKind, detail: String) -> Self {
         Self {
             detail: Some(detail),
@@ -271,12 +296,13 @@ pub trait EventDestination: Send + Sync {
 
 #[derive(Clone)]
 enum Persistence {
-    Sqlite(SqlitePool),
+    Sqlite(Arc<EventQueue>),
     Destination(Arc<dyn EventDestination>),
 }
 
 /// The event delivery seam handed to [`crate::Collector::start`]. Cloneable
-/// so every per-connection task holds its own handle. Build
+/// so every per-connection task holds its own handle; once the last clone is
+/// gone, what is still queued is saved and the background task ends. Build
 /// one with [`EventSink::new`], subscribe live consumers with
 /// [`EventSink::subscribe`].
 #[derive(Clone)]
@@ -298,8 +324,8 @@ impl EventSink {
     pub fn with_capacity(pool: SqlitePool, capacity: usize) -> Self {
         let (tx, _rx) = broadcast::channel(capacity);
         Self {
+            persistence: Persistence::Sqlite(Arc::new(EventQueue::new(pool, tx.clone()))),
             tx,
-            persistence: Persistence::Sqlite(pool),
         }
     }
 
@@ -319,91 +345,50 @@ impl EventSink {
         self.tx.subscribe()
     }
 
-    /// Emit one event to the configured destination.
+    /// Emit one event to the configured destination, without waiting for it to
+    /// be saved.
     ///
     /// Neither output can stop collection (recorder-requirements.md §3.5's
-    /// "発行失敗（broadcast の受信者ゼロ等）は収集を止めない"): a DB insert
-    /// failure is swallowed (the live feed still gets the event), and
-    /// `broadcast::Sender::send` returning `Err` because there are currently
-    /// no subscribers is the normal case, not an error. Persistence is
-    /// attempted first by the default SQLite destination. A custom destination
-    /// is responsible for broadcasting after committing or terminal failure,
-    /// without holding up the collector.
-    pub(crate) async fn emit(&self, event: CollectEvent) {
-        let pool = match &self.persistence {
-            Persistence::Sqlite(pool) => pool,
-            Persistence::Destination(destination) => {
-                destination.submit(event, &self.tx);
-                return;
-            }
-        };
-        let _ = sqlx::query(
-            "INSERT INTO collect_events \
-             (ts, kind, connection_key, tag_key, level, value, limit_value, detail) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(event.ts_ms)
-        .bind(event.kind.as_str())
-        .bind(&event.connection_key)
-        .bind(&event.tag_key)
-        .bind(event.level.map(|l| l.as_str()))
-        .bind(event.value)
-        .bind(event.limit_value)
-        .bind(&event.detail)
-        .execute(pool)
-        .await;
+    /// "発行失敗（broadcast の受信者ゼロ等）は収集を止めない"), and not being
+    /// `async` this cannot hold up a read either. A custom destination is
+    /// responsible for broadcasting after committing or terminal failure.
+    pub(crate) fn emit(&self, event: CollectEvent) {
+        match &self.persistence {
+            Persistence::Sqlite(queue) => queue.push(event),
+            Persistence::Destination(destination) => destination.submit(event, &self.tx),
+        }
+    }
 
-        let _ = self.tx.send(event);
+    /// [`Self::emit`], then wait until the event is saved
+    /// ([`Self::wait_saved`], at most [`LIFECYCLE_SAVE_WAIT`]).
+    pub(crate) async fn emit_and_wait(&self, event: CollectEvent) {
+        let kind = event.kind;
+        self.emit(event);
+        if !self.wait_saved(LIFECYCLE_SAVE_WAIT).await {
+            eprintln!(
+                "banto-collect: 出来事 {} の保存が {} 秒で終わらないため、待たずに先へ進みます（保存は続けます）",
+                kind.as_str(),
+                LIFECYCLE_SAVE_WAIT.as_secs()
+            );
+        }
+    }
+
+    /// Wait until every event emitted so far is in `collect_events` (or was
+    /// given up, see `event_queue.rs`), at most `limit`. Returns `false` if the
+    /// limit came first; saving goes on. A custom destination has its own way
+    /// to wait: this returns `true` at once.
+    pub async fn wait_saved(&self, limit: Duration) -> bool {
+        match &self.persistence {
+            Persistence::Sqlite(queue) => queue.wait_settled(limit).await,
+            Persistence::Destination(_) => true,
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sqlx::sqlite::SqlitePoolOptions;
     use tokio::sync::mpsc;
-
-    #[tokio::test]
-    async fn default_sink_persists_before_publication_and_broadcasts_on_failure() {
-        let pool = SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        crate::migrate(&pool).await.unwrap();
-        let sink = EventSink::with_capacity(pool.clone(), 4);
-        let mut live = sink.subscribe();
-        let event = CollectEvent::lifecycle(123, EventKind::CollectionStarted);
-
-        // Force the insert to wait for the single connection. Poll submission
-        // once before releasing it, so an early broadcast cannot go unnoticed.
-        let held = pool.acquire().await.unwrap();
-        let clone = sink.clone();
-        let emitting = clone.emit(event.clone());
-        tokio::pin!(emitting);
-        tokio::select! {
-            biased;
-            _ = &mut emitting => panic!("insert unexpectedly finished"),
-            _ = std::future::ready(()) => {}
-        }
-        assert!(matches!(
-            live.try_recv(),
-            Err(broadcast::error::TryRecvError::Empty)
-        ));
-        drop(held);
-        emitting.await;
-        assert_eq!(live.try_recv().unwrap(), event);
-        let persisted: (i64, String) = sqlx::query_as("SELECT ts, kind FROM collect_events")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        assert_eq!(persisted, (123, "collection_started".to_owned()));
-
-        pool.close().await;
-        let event = CollectEvent::lifecycle(456, EventKind::CollectionStopped);
-        sink.emit(event.clone()).await;
-        assert_eq!(live.try_recv().unwrap(), event);
-    }
 
     struct QueuedDestination {
         queue: mpsc::UnboundedSender<(CollectEvent, broadcast::Sender<CollectEvent>)>,
@@ -424,7 +409,7 @@ mod tests {
 
         // The collector completes submission even if the destination has not
         // persisted anything. Only the background writer publishes the event.
-        sink.clone().emit(event.clone()).await;
+        sink.clone().emit(event.clone());
         assert!(matches!(
             live.try_recv(),
             Err(broadcast::error::TryRecvError::Empty)
