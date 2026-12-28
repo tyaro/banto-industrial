@@ -231,7 +231,7 @@ use crate::client::ClientFactory;
 use crate::config::{CollectorConfig, ConnectionPlan, ProtocolConfig};
 use crate::current::{CurrentValuesHandle, GoodHistory};
 use crate::error::CollectError;
-use crate::event::{CollectEvent, EventKind, EventSink};
+use crate::event::{CollectEvent, EventKind, EventSink, LIFECYCLE_SAVE_WAIT};
 use crate::external::ExternalSource;
 use crate::save::{
     SaveBoard, SaveInput, SaveStatus, SaveStatusHandle, SaveWorker, MAX_QUEUED_CELLS,
@@ -507,7 +507,7 @@ impl Collector {
         let timing = TimingMap::default();
 
         events
-            .emit(CollectEvent::lifecycle(
+            .emit_and_wait(CollectEvent::lifecycle(
                 clock.now_ms(),
                 EventKind::CollectionStarted,
             ))
@@ -874,6 +874,10 @@ impl Collector {
     /// (`scripts/soak_report`, "停止までの保存", relies on it). When it failed,
     /// `save_dropped_*` tells how many rows were lost, the error is returned
     /// and there is no `collection_stopped`.
+    ///
+    /// Returns once `collection_stopped` and every event before it are saved,
+    /// or after [`crate::LIFECYCLE_SAVE_WAIT`] if the database stays locked
+    /// that long (the events are still being saved in the background then).
     pub async fn stop(mut self) -> Result<(), CollectError> {
         // Signal every task, then drain them all (#588: all signals go out
         // before the first join - this module's doc comment, "Stopping
@@ -886,11 +890,15 @@ impl Collector {
         // `save.rs::retire_writer` - the saver holds the only one and can close
         // it after saving what is still queued.
         drop(self.writer_tx);
-        // `?` before the event: see this method's doc comment.
-        self.saver.close().await?;
+        // Return before the event: see this method's doc comment. What was lost
+        // is in the events the saver just emitted, so those are waited for too.
+        if let Err(err) = self.saver.close().await {
+            self.events.wait_saved(LIFECYCLE_SAVE_WAIT).await;
+            return Err(err.into());
+        }
 
         self.events
-            .emit(CollectEvent::lifecycle(
+            .emit_and_wait(CollectEvent::lifecycle(
                 self.clock.now_ms(),
                 EventKind::CollectionStopped,
             ))
@@ -1493,7 +1501,9 @@ mod tests {
     ) -> (Collector, ClientFactory, broadcast::Receiver<CollectEvent>) {
         let factory: ClientFactory =
             Arc::new(move |_key: &str| Box::new(SlowClient { delay }) as Box<dyn CollectClient>);
-        let events = EventSink::new(banto_storage::connect_sqlite_memory().await.unwrap());
+        let pool = banto_storage::connect_sqlite_memory().await.unwrap();
+        crate::migrate(&pool).await.unwrap();
+        let events = EventSink::new(pool);
         let live = events.subscribe();
         let collector = Collector::start_with_client_factory(
             config,
@@ -1543,6 +1553,7 @@ mod tests {
         assert!(collector.timing()["grp:1"].recorded <= 1);
         assert_eq!(handle.snapshot()["grp:1"].period_ms, 60_000);
 
+        assert!(collector.events.wait_saved(Duration::from_secs(30)).await);
         let kinds: Vec<(EventKind, Option<String>)> = std::iter::from_fn(|| live.try_recv().ok())
             .filter(|e| {
                 matches!(

@@ -90,7 +90,8 @@ impl Rig {
         SaveWorker::start(writer, &self.board, self.clock.clone(), self.events.clone())
     }
 
-    fn events(&mut self) -> Vec<(EventKind, String)> {
+    async fn events(&mut self) -> Vec<(EventKind, String)> {
+        assert!(self.events.wait_saved(Duration::from_secs(30)).await);
         let mut out = Vec::new();
         while let Ok(event) = self.live.try_recv() {
             out.push((event.kind, event.detail.unwrap_or_default()));
@@ -182,7 +183,7 @@ async fn a_stalled_write_grows_the_wait_and_the_cap_drops_the_oldest_rows() {
         .chain((6..=15).map(f64::from))
         .collect();
     assert_eq!(values, expected);
-    let events = rig.events();
+    let events = rig.events().await;
     assert_eq!(
         events.iter().map(|(kind, _)| *kind).collect::<Vec<_>>(),
         vec![EventKind::SaveDroppedEntered, EventKind::SaveDroppedCleared]
@@ -214,7 +215,7 @@ async fn rows_that_keep_failing_are_all_written_after_recovery() {
     assert_eq!(rig.board.status(), SaveStatus::default());
     let values: Vec<f64> = rig.stored().await.iter().map(|(_, _, v)| *v).collect();
     assert_eq!(values, vec![0.0, 1.0, 2.0, 3.0]);
-    let events = rig.events();
+    let events = rig.events().await;
     assert_eq!(events.len(), 2, "{events:?}");
     assert_eq!(events[0].0, EventKind::AppendFailureEntered);
     assert_eq!(events[1].0, EventKind::AppendFailureCleared);
@@ -240,7 +241,7 @@ async fn a_failed_final_write_counts_every_lost_row() {
         let status = rig.board.status();
         assert_eq!(status.dropped_rows, 3, "shared={shared}");
         assert_eq!(status.unsaved_rows, 0);
-        let events = rig.events();
+        let events = rig.events().await;
         let (kind, detail) = events.last().expect("events");
         assert_eq!(*kind, EventKind::SaveDroppedCleared);
         assert!(detail.contains("捨てた行 3"), "{detail}");

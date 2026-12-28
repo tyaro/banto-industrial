@@ -413,15 +413,15 @@ impl<'a> GroupTimer<'a> {
     }
 
     /// Read both clocks and let the grid and the regression tracker see them.
-    /// Reporting a regression may wait for storage, so the clocks are read
-    /// again after it: the returned pair is always fresh.
-    async fn read_clocks(&mut self) -> (i64, Instant) {
+    /// Reporting a regression takes a moment, so the clocks are read again after
+    /// it: the returned pair is always fresh.
+    fn read_clocks(&mut self) -> (i64, Instant) {
         loop {
             let (wall_ms, mono) = (self.ctx.clock.now_ms(), Instant::now());
             self.grid.observe(wall_ms, mono);
             match self.clock_tracker.observe(wall_ms) {
                 Some(transition) => {
-                    emit_clock_transition(self.ctx, self.conn_key, transition).await;
+                    emit_clock_transition(self.ctx, self.conn_key, transition);
                 }
                 None => return (wall_ms, mono),
             }
@@ -430,20 +430,20 @@ impl<'a> GroupTimer<'a> {
 
     /// The top of the loop: close quiet lateness episodes, look at the clock,
     /// and say how long to wait.
-    async fn next_wait(&mut self) -> Duration {
+    fn next_wait(&mut self) -> Duration {
         for i in 0..self.groups.len() {
             if let Some(summary) = self.late[i].poll(Instant::now()) {
-                self.emit_late_cleared(i, summary, false).await;
+                self.emit_late_cleared(i, summary, false);
             }
         }
-        let (wall_ms, _) = self.read_clocks().await;
+        let (wall_ms, _) = self.read_clocks();
         self.grid.next_wait(wall_ms)
     }
 
     /// The tick group `i` has to record now, if any. Call it right before
     /// reading the group: the time from here on is the read's own.
-    async fn take_due(&mut self, i: usize) -> Option<DueTick> {
-        let (wall_ms, mono) = self.read_clocks().await;
+    fn take_due(&mut self, i: usize) -> Option<DueTick> {
+        let (wall_ms, mono) = self.read_clocks();
         let due = self.grid.take_due(i, wall_ms, mono)?;
         self.ctx
             .timing
@@ -458,55 +458,49 @@ impl<'a> GroupTimer<'a> {
     /// Take `due`'s lateness into group `i`'s episode. Separate from
     /// [`Self::take_due`] and called after the group was recorded, so that
     /// reporting a late read does not delay that read further.
-    async fn note_lateness(&mut self, i: usize, due: &DueTick) {
+    fn note_lateness(&mut self, i: usize, due: &DueTick) {
         if !self.late[i].record(due, Instant::now()) {
             return;
         }
-        self.ctx
-            .events
-            .emit(CollectEvent::connection(
-                due.tick_ms,
-                EventKind::CollectionLateEntered,
-                self.conn_key,
-                Some(format!(
-                    "グループ {} の読み始めが予定より {}ms 遅れました（境界 {}ms）",
-                    self.groups[i].key,
-                    due.late_ms,
-                    self.late[i].limit_ms()
-                )),
-            ))
-            .await;
+        self.ctx.events.emit(CollectEvent::connection(
+            due.tick_ms,
+            EventKind::CollectionLateEntered,
+            self.conn_key,
+            Some(format!(
+                "グループ {} の読み始めが予定より {}ms 遅れました（境界 {}ms）",
+                self.groups[i].key,
+                due.late_ms,
+                self.late[i].limit_ms()
+            )),
+        ));
     }
 
     /// Close the lateness episodes still open when the task stops.
-    async fn finish(&mut self) {
+    fn finish(&mut self) {
         for i in 0..self.groups.len() {
             if let Some(summary) = self.late[i].finish() {
-                self.emit_late_cleared(i, summary, true).await;
+                self.emit_late_cleared(i, summary, true);
             }
         }
     }
 
-    async fn emit_late_cleared(&self, i: usize, summary: LatenessSummary, stopping: bool) {
+    fn emit_late_cleared(&self, i: usize, summary: LatenessSummary, stopping: bool) {
         let key = &self.groups[i].key;
         let how = if stopping {
             "が続いたまま収集を止めました"
         } else {
             "が収まりました"
         };
-        self.ctx
-            .events
-            .emit(CollectEvent::connection(
-                self.ctx.clock.now_ms(),
-                EventKind::CollectionLateCleared,
-                self.conn_key,
-                Some(format!(
-                    "グループ {key} の読み始めの遅れ{how}\
+        self.ctx.events.emit(CollectEvent::connection(
+            self.ctx.clock.now_ms(),
+            EventKind::CollectionLateCleared,
+            self.conn_key,
+            Some(format!(
+                "グループ {key} の読み始めの遅れ{how}\
                      （超えた回数 {}、最大 {}ms、飛ばした刻み {}）",
-                    summary.over_count, summary.max_late_ms, summary.skipped
-                )),
-            ))
-            .await;
+                summary.over_count, summary.max_late_ms, summary.skipped
+            )),
+        ));
     }
 }
 
@@ -541,7 +535,7 @@ pub(crate) async fn run_connection(
     );
 
     loop {
-        let wait = timer.next_wait().await;
+        let wait = timer.next_wait();
 
         tokio::select! {
             biased;
@@ -595,8 +589,7 @@ pub(crate) async fn run_connection(
                                     EventKind::PlcConnected,
                                     conn_key.clone(),
                                     None,
-                                ))
-                                .await;
+                                ));
                         }
                     }
                     ConnEvent::Finished((_, Err(_))) | ConnEvent::JoinError => {
@@ -619,7 +612,7 @@ pub(crate) async fn run_connection(
 
             _ = precise_sleep(wait) => {
                 for (i, thresholds) in threshold_state.iter_mut().enumerate() {
-                    let Some(due) = timer.take_due(i).await else {
+                    let Some(due) = timer.take_due(i) else {
                         continue;
                     };
                     let ptime_ms = due.tick_ms;
@@ -649,8 +642,7 @@ pub(crate) async fn run_connection(
                                         EventKind::PlcReconnected,
                                         conn_key.clone(),
                                         None,
-                                    ))
-                                    .await;
+                                    ));
                             }
                             record_group(
                                 &plan.groups[i],
@@ -659,8 +651,7 @@ pub(crate) async fn run_connection(
                                 &ctx,
                                 &conn_key,
                                 thresholds,
-                            )
-                            .await;
+                            );
                         }
                         Some(Err(err)) => {
                             // Connection-fatal read failure: record this tick
@@ -673,8 +664,7 @@ pub(crate) async fn run_connection(
                                 &ctx,
                                 &conn_key,
                                 thresholds,
-                            )
-                            .await;
+                            );
                             // #344: only a *transition out of a working
                             // connection* is a disconnect. If the reconnect
                             // edge is still armed, this connection has never
@@ -689,8 +679,7 @@ pub(crate) async fn run_connection(
                                         EventKind::PlcDisconnected,
                                         conn_key.clone(),
                                         Some(err.to_string()),
-                                    ))
-                                    .await;
+                                    ));
                             }
                             attempt = 0;
                             state = ConnState::Backoff { at: Instant::now() };
@@ -710,11 +699,10 @@ pub(crate) async fn run_connection(
                                 &ctx,
                                 &conn_key,
                                 thresholds,
-                            )
-                            .await;
+                            );
                         }
                     }
-                    timer.note_lateness(i, &due).await;
+                    timer.note_lateness(i, &due);
                 }
             }
         }
@@ -722,7 +710,7 @@ pub(crate) async fn run_connection(
 
     // Graceful task exit: close the socket if we still hold one, and mark the
     // connection Stopped.
-    timer.finish().await;
+    timer.finish();
     if let ConnState::Connected(mut client) = state {
         client.disconnect().await;
     }
@@ -805,7 +793,7 @@ fn classify_plc(
 /// (disconnected or fatal): every tag becomes `None`/Bad. Threshold state is
 /// only evaluated on a Good numeric reading - a Bad/absent reading leaves the
 /// active level untouched (a comms loss must not spuriously "clear" an alarm).
-async fn record_group(
+fn record_group(
     group: &GroupPlan,
     results: Option<&[Result<Reading, ItemError>]>,
     time: (i64, Option<Instant>),
@@ -819,13 +807,13 @@ async fn record_group(
         .enumerate()
         .map(|(idx, tag)| classify_plc(results.map(|r| &r[idx]), tag.scaling.as_ref()))
         .collect();
-    record_ticks(group, &ticks, time, ctx, conn_key, threshold_state).await;
+    record_ticks(group, &ticks, time, ctx, conn_key, threshold_state);
 }
 
 /// #383 段階3 P3: an external group's tick - each tag's reading from the
 /// tick's `snapshot`, mapped by [`classify_external`] (the
 /// `crate::external` table), then the same [`record_ticks`] a PLC group uses.
-async fn record_external_group(
+fn record_external_group(
     group: &GroupPlan,
     snapshot: &ExternalSnapshot,
     ptime_ms: i64,
@@ -853,14 +841,13 @@ async fn record_external_group(
         ctx,
         conn_key,
         threshold_state,
-    )
-    .await;
+    );
 }
 
 /// The step every tick of every group ends in (PLC or external): cache each
 /// tag, raise threshold edges on Good values, and queue one row of the
 /// `recorded` values for saving. `ticks` is aligned with `group.tags`.
-async fn record_ticks(
+fn record_ticks(
     group: &GroupPlan,
     ticks: &[TagTick],
     (ptime_ms, next_fire): (i64, Option<Instant>),
@@ -868,8 +855,8 @@ async fn record_ticks(
     conn_key: &str,
     threshold_state: &mut [Option<ThresholdLevel>],
 ) {
-    // Threshold delivery may await I/O. Make the whole tick visible first and
-    // release the cache lock before it can run.
+    // Make the whole tick visible, and release the cache lock, before any
+    // threshold event is delivered.
     ctx.current.publish_group(
         ptime_ms,
         group.period_ms,
@@ -898,30 +885,26 @@ async fn record_ticks(
                 let prev = threshold_state[idx];
                 if prev != new_level {
                     if let Some(old) = prev {
-                        ctx.events
-                            .emit(CollectEvent::threshold(
-                                ptime_ms,
-                                EventKind::ThresholdCleared,
-                                conn_key,
-                                &tag.key,
-                                old,
-                                v,
-                                tag.thresholds.limit_for(old),
-                            ))
-                            .await;
+                        ctx.events.emit(CollectEvent::threshold(
+                            ptime_ms,
+                            EventKind::ThresholdCleared,
+                            conn_key,
+                            &tag.key,
+                            old,
+                            v,
+                            tag.thresholds.limit_for(old),
+                        ));
                     }
                     if let Some(level) = new_level {
-                        ctx.events
-                            .emit(CollectEvent::threshold(
-                                ptime_ms,
-                                EventKind::ThresholdEntered,
-                                conn_key,
-                                &tag.key,
-                                level,
-                                v,
-                                tag.thresholds.limit_for(level),
-                            ))
-                            .await;
+                        ctx.events.emit(CollectEvent::threshold(
+                            ptime_ms,
+                            EventKind::ThresholdEntered,
+                            conn_key,
+                            &tag.key,
+                            level,
+                            v,
+                            tag.thresholds.limit_for(level),
+                        ));
                     }
                     threshold_state[idx] = new_level;
                 }
@@ -983,7 +966,7 @@ pub(crate) async fn run_external_connection(
     );
 
     loop {
-        let wait = timer.next_wait().await;
+        let wait = timer.next_wait();
 
         tokio::select! {
             biased;
@@ -1007,7 +990,7 @@ pub(crate) async fn run_external_connection(
                 // not compare. After a step back, event times go back too.
                 let mut taken: Option<(u64, i64, ExternalSnapshot)> = None;
                 for (i, thresholds) in threshold_state.iter_mut().enumerate() {
-                    let Some(due) = timer.take_due(i).await else {
+                    let Some(due) = timer.take_due(i) else {
                         continue;
                     };
                     // Read after `take_due`, which looks at the clock again.
@@ -1020,7 +1003,7 @@ pub(crate) async fn run_external_connection(
                         }
                         _ => {
                             let snapshot = source.snapshot(&conn_key);
-                            observe_link(&ctx, &conn_key, &snapshot, &mut link, due.tick_ms).await;
+                            observe_link(&ctx, &conn_key, &snapshot, &mut link, due.tick_ms);
                             &mut taken.insert((generation, due.tick_ms, snapshot)).2
                         }
                     };
@@ -1031,21 +1014,20 @@ pub(crate) async fn run_external_connection(
                         &ctx,
                         &conn_key,
                         thresholds,
-                    )
-                    .await;
-                    timer.note_lateness(i, &due).await;
+                    );
+                    timer.note_lateness(i, &due);
                 }
             }
         }
     }
 
-    timer.finish().await;
+    timer.finish();
     set_status(&ctx, &conn_key, ConnectionStatus::Stopped);
 }
 
 /// Turn a snapshot's link state into the connection's status and, on an edge,
 /// its connect / disconnect event at `tick_ms`.
-async fn observe_link(
+fn observe_link(
     ctx: &TaskContext,
     conn_key: &str,
     snapshot: &ExternalSnapshot,
@@ -1082,13 +1064,12 @@ async fn observe_link(
         ),
     };
     ctx.events
-        .emit(CollectEvent::connection(tick_ms, kind, conn_key, detail))
-        .await;
+        .emit(CollectEvent::connection(tick_ms, kind, conn_key, detail));
 }
 
 /// Emit the clock-regression edge [`ClockRegressionTracker::observe`]
 /// reported. The event carries the clock value itself, not a tick.
-async fn emit_clock_transition(ctx: &TaskContext, conn_key: &str, transition: ClockTransition) {
+fn emit_clock_transition(ctx: &TaskContext, conn_key: &str, transition: ClockTransition) {
     let (now_ms, kind, detail) = match transition {
         ClockTransition::Entered {
             high_water_ms,
@@ -1108,14 +1089,12 @@ async fn emit_clock_transition(ctx: &TaskContext, conn_key: &str, transition: Cl
             format!("収集PCの時計逆行から復旧しました: {now_ms}ms"),
         ),
     };
-    ctx.events
-        .emit(CollectEvent::connection(
-            now_ms,
-            kind,
-            conn_key.to_string(),
-            Some(detail),
-        ))
-        .await;
+    ctx.events.emit(CollectEvent::connection(
+        now_ms,
+        kind,
+        conn_key.to_string(),
+        Some(detail),
+    ));
 }
 
 /// Classify a scaled value against a tag's H/HH/L/LL limits. High bands take
@@ -1321,10 +1300,10 @@ mod tests {
                 &ctx,
                 "conn:1",
                 &mut threshold_state,
-            )
-            .await;
+            );
         }
 
+        assert!(ctx.events.wait_saved(Duration::from_secs(30)).await);
         let mut seen = Vec::new();
         while let Ok(evt) = live.try_recv() {
             seen.push((evt.kind, evt.level, evt.value, evt.limit_value));
@@ -1465,8 +1444,7 @@ mod tests {
             &ctx,
             "conn:1",
             &mut threshold_state,
-        )
-        .await;
+        );
         assert_eq!(board.status().unsaved_rows, 0);
 
         // Tick 1: physical collection genuinely fails (UnknownGroup) - the
@@ -1479,8 +1457,7 @@ mod tests {
             &ctx,
             "conn:1",
             &mut threshold_state,
-        )
-        .await;
+        );
         let evt = next_event(&mut live).await;
         assert_eq!(evt.kind, EventKind::AppendFailureEntered);
         assert_eq!(evt.connection_key.as_deref(), Some("conn:1"));
@@ -1496,8 +1473,7 @@ mod tests {
             &ctx,
             "conn:1",
             &mut threshold_state,
-        )
-        .await;
+        );
 
         // "Rotate" the writer (T7-1-style, over the same watch channel
         // `apply_config` uses) to one that knows "target-group".
@@ -1535,8 +1511,7 @@ mod tests {
             &ctx,
             "conn:1",
             &mut threshold_state,
-        )
-        .await;
+        );
         let evt = next_event(&mut live).await;
         assert_eq!(evt.kind, EventKind::AppendFailureCleared);
         assert!(
@@ -1553,8 +1528,7 @@ mod tests {
             &ctx,
             "conn:1",
             &mut threshold_state,
-        )
-        .await;
+        );
         saver2.close().await.expect("close");
         assert!(live.try_recv().is_err());
         assert_eq!(board.status().rejected_rows, 2);
@@ -1637,8 +1611,7 @@ mod tests {
             &ctx,
             "conn:1",
             &mut threshold_state,
-        )
-        .await;
+        );
 
         // Tick 2: `ptime` read, then the clock jumps 3 days forward before
         // the row is queued (so it is dated with the new day).
@@ -1651,8 +1624,7 @@ mod tests {
             &ctx,
             "conn:1",
             &mut threshold_state,
-        )
-        .await;
+        );
         let evt = next_event(&mut live).await;
         assert_eq!(evt.kind, EventKind::AppendFailureEntered);
         let detail = evt.detail.expect("detail");
@@ -1679,8 +1651,7 @@ mod tests {
             &ctx,
             "conn:1",
             &mut threshold_state,
-        )
-        .await;
+        );
         let evt = next_event(&mut live).await;
         assert_eq!(evt.kind, EventKind::AppendFailureCleared);
         assert!(evt.detail.expect("detail").contains("1回の失敗から復旧"));
@@ -1693,8 +1664,7 @@ mod tests {
             &ctx,
             "conn:1",
             &mut threshold_state,
-        )
-        .await;
+        );
 
         // On disk: ticks 1, 3, 4 - the dropped sample is nowhere, and counted.
         drop(ctx);
@@ -2080,8 +2050,7 @@ mod tests {
                 &ctx,
                 "conn:1",
                 &mut threshold_state,
-            )
-            .await;
+            );
         }
         let r = ctx.current.snapshot_readings();
         assert_eq!(r["u"].sample.quality, Quality::Stale);
@@ -2115,8 +2084,7 @@ mod tests {
             &ctx,
             "conn:1",
             &mut threshold_state,
-        )
-        .await;
+        );
         let r = ctx.current.snapshot_readings();
         assert_eq!(r["u"].sample.quality, Quality::Good);
         assert_eq!(r["u"].last_good_ms, Some(T0_MS + 300));
@@ -2266,8 +2234,7 @@ mod tests {
                 &ctx,
                 "conn:1",
                 &mut threshold_state,
-            )
-            .await;
+            );
             let r = ctx.current.snapshot_readings();
             assert_eq!(r["u"].sample.value, shown, "value at {off}");
             assert_eq!(r["u"].sample.quality, quality, "quality at {off}");
