@@ -1175,10 +1175,22 @@ impl HubRuntime {
         // 設定の保存とは重ならない。失敗しても読んだ値で続ける（次の起動でまた試す）。上の
         // 読み取りに失敗したときは、既定値で決めてしまわないよう保存しない。
         if opcua_settings_loaded {
-            if let Err(err) = settings.fix_opcua_endpoints(&opcua_settings).await {
-                log_err_line(&format!(
+            match settings.fix_opcua_endpoints(&opcua_settings).await {
+                // 全部無いのは更新の後の最初の起動。一部だけ欠けていたときは知らせる。
+                Ok(filled) if (1..3).contains(&filled.len()) => {
+                    let filled: Vec<String> = filled
+                        .iter()
+                        .map(|(key, value)| format!("{key}={value}"))
+                        .collect();
+                    log_err_line(&format!(
+                        "banto-hub: [WARN] OPC UA のエンドポイントの選択の一部が無かったため、既定値で補って保存しました: {}",
+                        filled.join(", ")
+                    ));
+                }
+                Ok(_) => {}
+                Err(err) => log_err_line(&format!(
                     "banto-hub: [WARN] OPC UA のエンドポイントの選択を保存できませんでした（読んだ値で続けます）: {err}"
-                ));
+                )),
             }
         }
 
