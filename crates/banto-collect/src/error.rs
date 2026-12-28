@@ -39,7 +39,7 @@ pub enum CollectError {
     /// transient append failure into this error type (an append failure
     /// there still never stops collection - see `task.rs`'s module doc,
     /// "H4" - though since 2026-08-08 (owner decision, docs/improvement-plan.md
-    /// H4) it is no longer silently discarded either: `task.rs` now logs and
+    /// H4) it is no longer silently discarded either: `save.rs` now logs and
     /// records it as a `collect_events` row instead).
     #[error("時系列ストレージエラー: {0}")]
     Tstore(#[from] TstoreError),

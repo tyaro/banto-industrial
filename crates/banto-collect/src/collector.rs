@@ -26,14 +26,15 @@
 //!    channel. [`Collector::stop`] simply signals and joins every entry -
 //!    **every entry is signalled before the first join** (#588, see
 //!    "Stopping several tasks at once" below).
-//! 2. **The writer is a `watch` channel, not a bare `Arc`.** Every task holds
-//!    a `watch::Receiver<Arc<TsWriter>>` (via `TaskContext::writer_rx`) and
-//!    re-borrows it fresh on every append (`task.rs::record_group`) instead
+//! 2. **The writer's save queue is a `watch` channel, not a bare `Arc`.**
+//!    Every task holds a `watch::Receiver` of the current writer's queue (via
+//!    `TaskContext::queue_rx`, see "Reading and saving are separate" below) and
+//!    re-borrows it fresh for every row (`task.rs::record_ticks`) instead
 //!    of caching the `Arc` for its lifetime. This is what lets `apply_config`
 //!    rotate the writer - which it must do whenever the *aggregate* collected
 //!    tag/group set changes, because `banto-tstore`'s frozen-schema design
 //!    means any such change needs a new file - **without stopping a single
-//!    task**: every live task (changed or not) simply starts writing to the
+//!    task**: every live task (changed or not) simply starts queueing for the
 //!    new file on its very next tick.
 //! 3. **`Collector` retains the [`CollectorConfig`] it is currently running**,
 //!    so a later `apply_config` call has something to diff the caller's new
@@ -41,6 +42,35 @@
 //!    collector no longer bakes timeout overrides or a simulator's address
 //!    into the plan a task runs with; the broker owns both, see the "T9-1
 //!    addendum" below).
+//!
+//! ## Reading and saving are separate (2026-12-28)
+//!
+//! docs/crates/banto-collect-save-queue-design.md. A connection task never
+//! waits for storage: it puts each row in the current writer's queue and goes
+//! back to its next tick. One saver per writer (`crate::save`) takes the rows
+//! out in order and appends them, so a stalled disk, a date rotation or a
+//! retention prune holding the writer delays the records but costs no tick.
+//! The orderings this module keeps:
+//!
+//! - **Stopping**: every connection task has ended -> the queue is closed and
+//!   emptied -> the writer is closed (final flush) -> `collection_stopped`.
+//! - **Rotating the writer**: distribute the new writer's queue -> close the
+//!   old queue -> empty it -> close the old writer. A task pushes inside the
+//!   `watch` borrow, so once `send_replace` has returned no row can enter the
+//!   old queue. The new writer has its own queue and saver: however long the
+//!   old one is stuck, reading and the new writer's saving go on. Only
+//!   `apply_config` itself waits for the old writer, as it always did.
+//! - **Pruning, archiving, closing days**: a date is held by the queue until
+//!   its rows are in the writer's buffer, and the writer asks for the dates
+//!   held by *every* queue of this collector
+//!   ([`TsWriter::with_held_dates`]), so whoever prunes through
+//!   [`Collector::writer_handle`] cannot miss them.
+//! - **Dropping the collector without `stop`**: the connection tasks notice
+//!   their stop channel closing and end, the saver saves what is queued, closes
+//!   the writer and ends too (nothing waits for it).
+//!
+//! What is on disk is answered by [`Collector::save_status`], never by the
+//! outcome of an append.
 //!
 //! ### Why the steps inside `apply_config` run in this exact order
 //!
@@ -65,7 +95,7 @@
 //! 4. **Distribute the new writer** (the old one is retired later, in step
 //!    5b). Must happen *before* step 5 (spawning new tasks): `TsWriter::append`'s
 //!    unknown-group error never stops the hot loop
-//!    (`task.rs::record_group`; H4, 2026-08-08 owner decision,
+//!    (`save.rs`; H4, 2026-08-08 owner decision,
 //!    docs/improvement-plan.md - the failure itself is now recorded, an
 //!    `eprintln!` plus an `append_failure_entered`/`append_failure_cleared`
 //!    `collect_events` pair, but is still never fatal, by design), so a
@@ -79,19 +109,18 @@
 //! 5. **Spawn tasks for added/replaced connections** - now guaranteed to
 //!    subscribe to a writer that already knows about every group they read.
 //!    **Step 5b - retire the old writer, non-fatally** (#341 レビュー対応,
-//!    2026-09-14). Reuses `stop`'s own `Arc::try_unwrap`-or-flush fallback
-//!    (`close_or_flush_writer`): an unchanged connection may be mid-append on
-//!    the old writer at the exact moment of rotation, so failing to get sole
-//!    ownership here is an expected occasional outcome, not a bug - either
-//!    branch guarantees no buffered row is silently dropped, which is the
-//!    invariant that matters. **It runs after the spawn (not before) and its
+//!    2026-09-14). The same `SaveWorker::close` that `stop` uses: the rows
+//!    still queued for the old file are saved, then the writer is closed
+//!    (`save.rs::retire_writer` has the `Arc::try_unwrap`-or-flush fallback).
+//!    **It runs after the spawn (not before) and its
 //!    failure is logged rather than returned**: when it sat before step 5 and
 //!    propagated with `?`, a failing final flush of the *old* file left the
 //!    collector with the new writer distributed, `self.config` still the old
 //!    one, and **no task at all** for every added/replaced connection - the
 //!    caller (`banto-hub`'s `CollectorManager`) would report failure while
 //!    the run silently collected nothing. The rows at risk are the old
-//!    file's last unflushed buffer, which no longer affects whether the new
+//!    file's last unflushed buffer (counted as dropped, with a
+//!    `save_dropped_*` pair), which no longer affects whether the new
 //!    configuration is running.
 //! 6. **`retain` the current-value cache, status and timing maps** down to the
 //!    new config's live tag/connection/group keys, so a removed one does
@@ -153,8 +182,7 @@
 //!
 //! - **The ordering promises.** The final flush (the single writer) and
 //!   `collection_stopped` still happen once, after *every* task has been
-//!   joined - i.e. after every task has released its `writer_rx`, which is
-//!   what lets `close_or_flush_writer` take sole ownership.
+//!   joined - i.e. after the last row has entered the queue.
 //! - **A failed task does not block the rest.** A task that panicked yields
 //!   a `JoinError` that is ignored exactly as before; every other task has
 //!   already been signalled and is still joined, and the flush still runs.
@@ -183,7 +211,7 @@
 //! Every existing task is classified `removed` and stopped/joined normally;
 //! no new writer is opened (there is nothing to open one *for* - a
 //! `StoreConfig` with zero groups fails `TsWriter`'s own validation, and
-//! rightly so), and the still-open writer is flushed (not closed - the
+//! rightly so), and the still-open writer is flushed once its queue is empty (not closed - the
 //! collector may still be `apply_config`'d back to a non-empty state later)
 //! once no task remains to trigger a flush on its own.
 
@@ -202,6 +230,9 @@ use crate::current::{CurrentValuesHandle, GoodHistory};
 use crate::error::CollectError;
 use crate::event::{CollectEvent, EventKind, EventSink};
 use crate::external::ExternalSource;
+use crate::save::{
+    SaveBoard, SaveQueue, SaveStatus, SaveStatusHandle, SaveWorker, MAX_QUEUED_CELLS,
+};
 use crate::schedule::GroupTiming;
 use crate::task::{
     reset_timing, retain_status, retain_timing, run_connection, run_external_connection,
@@ -312,10 +343,18 @@ impl TimingHandle {
 /// (recorder-requirements.md §4: runs independently of the UI); hold it for
 /// the process lifetime and call [`Collector::stop`] to shut down cleanly.
 pub struct Collector {
-    /// The live writer, broadcast to every connection task (T7-1: see this
-    /// module's doc comment for why a `watch` channel rather than a bare
-    /// `Arc<TsWriter>` field).
+    /// The live writer, for the host app ([`Collector::writer_handle`]). The
+    /// connection tasks never see it. Dropped before `saver` closes, so that
+    /// the saver ends up with the only reference.
     writer_tx: watch::Sender<Arc<TsWriter>>,
+    /// The live writer's save queue, broadcast to every connection task (T7-1:
+    /// see this module's doc comment for why a `watch` channel rather than a
+    /// bare `Arc` field).
+    queue_tx: watch::Sender<Arc<SaveQueue>>,
+    /// The live writer's saver.
+    saver: SaveWorker,
+    /// Every queue of this collector, for the status and the held dates.
+    board: Arc<SaveBoard>,
     current: CurrentValuesHandle,
     status: StatusMap,
     timing: TimingMap,
@@ -443,6 +482,7 @@ impl Collector {
             return Err(CollectError::Config(MISSING_EXTERNAL_SOURCE.to_string()));
         }
 
+        let board = SaveBoard::new(MAX_QUEUED_CELLS);
         let writer = Arc::new(
             TsWriter::open_in(
                 place.clone(),
@@ -450,8 +490,11 @@ impl Collector {
                 clock.clone(),
                 options.writer_options,
             )
-            .await?,
+            .await?
+            .with_held_dates(board.held_dates()),
         );
+        let saver = SaveWorker::start(writer.clone(), &board, clock.clone(), events.clone());
+        let (queue_tx, _queue_rx) = watch::channel(saver.queue());
         let (writer_tx, _writer_rx) = watch::channel(writer);
 
         let current = CurrentValuesHandle::with_good_history(clock.clone(), good_history);
@@ -468,7 +511,7 @@ impl Collector {
         let mut tasks = HashMap::with_capacity(config.connections.len());
         for plan in &config.connections {
             let ctx = TaskContext {
-                writer_rx: writer_tx.subscribe(),
+                queue_rx: queue_tx.subscribe(),
                 clock: clock.clone(),
                 current: current.clone(),
                 events: events.clone(),
@@ -484,6 +527,9 @@ impl Collector {
 
         Ok(Self {
             writer_tx,
+            queue_tx,
+            saver,
+            board,
             current,
             status,
             timing,
@@ -602,7 +648,8 @@ impl Collector {
                     self.clock.clone(),
                     self.options.writer_options,
                 )
-                .await?,
+                .await?
+                .with_held_dates(self.board.held_dates()),
             ))
         } else {
             None
@@ -622,19 +669,22 @@ impl Collector {
         //
         // **`send_replace`, NOT `send`** (#341 で発覚、2026-09-14): step 3 が
         // 直前に「置き換え対象の接続タスク」を全部 join しており、それが
-        // *唯一の*接続だった場合、この時点で `writer_tx` の受信者は 0 人に
+        // *唯一の*接続だった場合、この時点で `queue_tx` の受信者は 0 人に
         // なっている（`Collector` 自身は `watch::Receiver` を保持しない -
-        // `start_with_client_factory` の `_writer_rx` はその関数を抜けた
+        // `start_in_with_history` の `_queue_rx` はその関数を抜けた
         // 時点で drop される）。`watch::Sender::send` は受信者が 0 だと
         // **値を更新せずに** `Err` を返す仕様なので、`let _ =` で握り潰すと
-        // step 5 で spawn した新タスクが `subscribe()` から**古い writer**を
+        // step 5 で spawn した新タスクが `subscribe()` から**古い writer の列**を
         // 受け取ってしまう。既存タグ1本のグループにタグを1本足した場合で
         // 言えば、新タスクは毎周期2値を append するのに writer のスキーマは
         // 1列のままなので、`TstoreError::ValueCountMismatch` で
         // **履歴が一切書けなくなる**（現在値キャッシュと live event は
         // 流れ続けるので、症状は「値は見えるのに履歴が残らない」）。
         // `send_replace` は受信者の有無に関わらず必ず値を差し替えるため、
-        // この経路でも新タスクは確実に新しい writer を見る。
+        // この経路でも新タスクは確実に新しい writer の列を見る。
+        //
+        // 続ける接続のタスクは `watch` を借りている間に列へ入れるので、`queue_tx` の
+        // `send_replace` が返った後に旧い列へ入る行は無い（だから 5b で閉じてよい）。
         //
         // 発覚が #341 まで遅れた理由: 既存の回帰テスト
         // （`tests/integration.rs` の
@@ -643,10 +693,17 @@ impl Collector {
         // 0 にならない。「唯一の接続が replaced になる」= 既存グループへの
         // タグ追加という、#341 で初めて本番から到達可能になった形でしか
         // 踏めなかった。
-        let retired_writer = new_writer.map(|new_writer| {
-            let old_writer = self.writer_tx.borrow().clone();
+        let retired_saver = new_writer.map(|new_writer| {
+            let new_saver = SaveWorker::start(
+                new_writer.clone(),
+                &self.board,
+                self.clock.clone(),
+                self.events.clone(),
+            );
+            self.queue_tx.send_replace(new_saver.queue());
+            // 返る旧い writer の参照はここで手放す（閉じるのは保存の処理）。
             self.writer_tx.send_replace(new_writer);
-            old_writer
+            std::mem::replace(&mut self.saver, new_saver)
         });
 
         // --- 5. Spawn tasks for added/replaced connections ------------------
@@ -660,7 +717,7 @@ impl Collector {
                     .map(|t| t.key.as_str()),
             );
             let ctx = TaskContext {
-                writer_rx: self.writer_tx.subscribe(),
+                queue_rx: self.queue_tx.subscribe(),
                 clock: self.clock.clone(),
                 current: self.current.clone(),
                 events: self.events.clone(),
@@ -680,8 +737,10 @@ impl Collector {
         // doc の step 5b 参照。旧ファイルの最後の未フラッシュ分が失われうる
         // ことと、「新構成のタスクが1本も立っていないのに config は旧のまま」
         // という中途半端な状態を残すことを天秤にかけ、後者を避ける。
-        if let Some(old_writer) = retired_writer {
-            if let Err(err) = close_or_flush_writer(old_writer).await {
+        // 旧い列に残った行を保存し終えて、旧 writer を閉じるまで待つ。その間も、続ける接続と
+        // 新しいタスクの読取りと、新しい writer への保存は進む。
+        if let Some(old_saver) = retired_saver {
+            if let Err(err) = old_saver.close().await {
                 eprintln!(
                     "banto-collect: 旧 writer の最終 flush に失敗しました（新しい構成の収集は継続します）: {err}"
                 );
@@ -715,6 +774,7 @@ impl Collector {
         // whatever is buffered to disk now rather than leaving it stranded
         // (the empty-config case from this module's doc comment).
         if self.tasks.is_empty() {
+            self.saver.wait_empty().await;
             let writer = self.writer_tx.borrow().clone();
             writer.flush().await?;
         }
@@ -737,12 +797,13 @@ impl Collector {
         self.current.clone()
     }
 
-    /// A receiver for the live writer (the same `watch` channel the
-    /// connection tasks use, so it always yields the writer currently in
+    /// A receiver for the live writer (it always yields the writer currently in
     /// use even after [`Collector::apply_config`] rotates it). Lets the
     /// host app coordinate with the writer - e.g. retention pruning that
     /// must not delete the file the writer still holds
-    /// ([`banto_tstore::TsWriter::prune_files`], #538).
+    /// ([`banto_tstore::TsWriter::prune_files`], #538). The dates of rows
+    /// still waiting in a save queue count as held by the writer
+    /// ([`TsWriter::with_held_dates`]), so the caller needs nothing extra.
     pub fn writer_handle(&self) -> watch::Receiver<Arc<TsWriter>> {
         self.writer_tx.subscribe()
     }
@@ -775,6 +836,20 @@ impl Collector {
         }
     }
 
+    /// How much of what was read is not on disk yet, and how many rows were
+    /// lost (docs/crates/banto-collect-save-queue-design.md §3.4). Never waits
+    /// for storage: while a write is stuck, [`SaveStatus::oldest_wait`] grows.
+    pub fn save_status(&self) -> SaveStatus {
+        self.board.status()
+    }
+
+    /// A handle onto [`Self::save_status`] that does not borrow the collector
+    /// (cf. [`Self::timing_handle`]). It stays the same across `apply_config`;
+    /// after [`Collector::stop`] it keeps the last totals.
+    pub fn save_status_handle(&self) -> SaveStatusHandle {
+        self.board.status_handle()
+    }
+
     /// Subscribe a live event consumer (UI feed). Each subscriber sees events
     /// emitted after it subscribes; the durable `collect_events` table holds
     /// the full history.
@@ -790,18 +865,15 @@ impl Collector {
         // Signal every task, then drain them all (#588: all signals go out
         // before the first join - this module's doc comment, "Stopping
         // several tasks at once"). Each task closes its own socket and marks
-        // itself Stopped on the way out, releasing its writer_rx (and any
-        // transient per-append writer clone) with it.
+        // itself Stopped on the way out.
         stop_tasks(self.tasks.drain().map(|(_key, task)| task)).await;
 
-        // Every task has now dropped its writer handle. Grab our own clone of
-        // the current writer, then drop the `Sender` itself (the last
-        // remaining holder of the channel's internal copy) so `writer` below
-        // is - barring an unexpected straggler, see `close_or_flush_writer`'s
-        // doc comment - the sole reference.
-        let writer = self.writer_tx.borrow().clone();
+        // No task is left to queue a row. Let go of our writer reference first,
+        // so that - barring an unexpected straggler, see
+        // `save.rs::retire_writer` - the saver holds the only one and can close
+        // it after saving what is still queued.
         drop(self.writer_tx);
-        close_or_flush_writer(writer).await?;
+        self.saver.close().await?;
 
         self.events
             .emit(CollectEvent::lifecycle(
@@ -820,7 +892,7 @@ impl Collector {
 /// down concurrently - the total wait is about the slowest task's, not the
 /// sum. A task that panicked (`JoinError`) is ignored, as it always was, and
 /// never keeps the rest from being joined. Returns only once every task has
-/// finished, so a caller may rely on every `writer_rx` having been released.
+/// finished, so a caller may rely on no further row entering the save queue.
 async fn stop_tasks(tasks: impl IntoIterator<Item = ConnectionTask>) {
     let tasks: Vec<ConnectionTask> = tasks.into_iter().collect();
     for task in &tasks {
@@ -876,24 +948,6 @@ struct MissingSource;
 impl ExternalSource for MissingSource {
     fn snapshot(&self, _connection_key: &str) -> crate::external::ExternalSnapshot {
         crate::external::ExternalSnapshot::down(None)
-    }
-}
-
-/// Retire one writer `Arc`: close (final flush + pool shutdown) if we hold
-/// the sole reference, otherwise fall back to a bare flush - the same
-/// `Arc::try_unwrap`-or-flush fallback [`Collector::stop`] has always used
-/// ("Should be unreachable... every task joined above"), reused here for
-/// writer rotation inside [`Collector::apply_config`]: an unchanged
-/// connection's task may be mid-`append` on the *old* writer at the exact
-/// moment of rotation (it re-borrows fresh every tick, but a borrow already
-/// in flight holds its clone until that one `append` call returns), so
-/// failing to unwrap here is an expected occasional outcome, not a bug.
-/// Either branch guarantees no buffered row is silently lost, which is the
-/// invariant that matters - which branch runs is secondary.
-async fn close_or_flush_writer(writer: Arc<TsWriter>) -> Result<(), CollectError> {
-    match Arc::try_unwrap(writer) {
-        Ok(writer) => writer.close().await.map_err(CollectError::from),
-        Err(still_shared) => still_shared.flush().await.map_err(CollectError::from),
     }
 }
 
@@ -1038,6 +1092,79 @@ mod tests {
                 }],
             },
         }
+    }
+
+    /// The status handle answers without the writer: while another connection
+    /// holds the day file's write lock, `oldest_wait` keeps growing and the
+    /// current values keep moving. After `stop` nothing is left unsaved.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn save_status_is_readable_and_grows_while_a_write_is_stuck() {
+        use sqlx::Connection;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pool = banto_storage::connect_sqlite_memory()
+            .await
+            .expect("sqlite memory pool");
+        crate::migrate(&pool).await.expect("collect_events");
+        let factory: crate::ClientFactory = Arc::new(|_: &str| {
+            Box::new(FakeClient {
+                reads: Arc::default(),
+            }) as Box<dyn crate::CollectClient>
+        });
+        let collector = Collector::start_with_client_factory(
+            one_tag_config(),
+            dir.path(),
+            Arc::new(SystemClock),
+            EventSink::new(pool),
+            CollectorOptions {
+                writer_options: WriterOptions {
+                    max_buffered_rows: 1,
+                    flush_interval_ms: 0,
+                },
+                ..CollectorOptions::default()
+            },
+            factory,
+        )
+        .await
+        .expect("start");
+        let status = collector.save_status_handle();
+
+        let file = banto_tstore::list_data_files(dir.path()).expect("list")[0]
+            .path
+            .clone();
+        let options = sqlx::sqlite::SqliteConnectOptions::new().filename(file);
+        let mut other = sqlx::SqliteConnection::connect_with(&options)
+            .await
+            .expect("connect");
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut other)
+            .await
+            .expect("lock");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let first = status.snapshot();
+        let read_at = collector
+            .current_values()
+            .get("tag:1")
+            .expect("read")
+            .ptime_ms;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let second = status.snapshot();
+        assert_eq!(first.oldest_queued_at, second.oldest_queued_at);
+        assert!(second.oldest_wait().expect("unsaved") >= Duration::from_millis(500));
+        assert!(second.unsaved_rows > first.unsaved_rows);
+        let moved = collector
+            .current_values()
+            .get("tag:1")
+            .expect("read")
+            .ptime_ms;
+        assert!(moved > read_at, "reading goes on: {read_at} -> {moved}");
+
+        sqlx::query("COMMIT")
+            .execute(&mut other)
+            .await
+            .expect("unlock");
+        other.close().await.expect("close");
+        collector.stop().await.expect("stop");
+        assert_eq!(status.snapshot(), crate::SaveStatus::default());
     }
 
     /// T2-2 (docs/hub/tag-server-design.md §6-5): a caller-supplied

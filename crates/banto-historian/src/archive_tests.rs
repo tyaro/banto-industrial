@@ -357,6 +357,115 @@ async fn a_date_the_writer_holds_is_not_closed() {
     writer.close().await.unwrap();
 }
 
+/// 書き手の外（`banto-collect` の保存待ちの列）だけが持っている日付も締めない・消さない。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_date_held_only_outside_the_writer_is_neither_closed_nor_pruned() {
+    let data = tempfile::tempdir().unwrap();
+    write_day(data.path(), DAY1_MS, 3).await;
+    let d1 = LocalDate::new(2026, 7, 12);
+    let held = Arc::new(Mutex::new(vec![d1]));
+    let now = NEXT_MIDNIGHT_MS + 2 * HOUR_MS;
+    let writer = TsWriter::open(
+        data.path(),
+        config(),
+        Arc::new(ManualClock::new(now, OFFSET_MS)),
+    )
+    .await
+    .unwrap()
+    .with_held_dates({
+        let held = held.clone();
+        Arc::new(move || held.lock().unwrap().clone())
+    });
+    let place = place(data.path());
+    let clock = ManualClock::new(now, OFFSET_MS);
+    let (_tx, stop) = stop_rx();
+    let report = close_pass(&place, &clock, &writer.pinned_dates().await, &stop).await;
+    assert_eq!(report.deferred, vec![d1]);
+    assert!(manifest_names(data.path()).is_empty());
+
+    held.lock().unwrap().clear();
+    let report = close_pass(&place, &clock, &writer.pinned_dates().await, &stop).await;
+    assert_eq!(report.exported, vec![(D1_FILE.to_string(), 1)]);
+    // 締めた後に時計が戻り、また列がその日付を持っても、消さない。
+    held.lock().unwrap().push(d1);
+    let today = LocalDate::from_epoch_ms(now, OFFSET_MS);
+    let report = writer
+        .prune_files_checked(0, today, |_| async { true })
+        .await
+        .unwrap();
+    assert!(report.deleted.is_empty());
+    assert!(data.path().join(D1_FILE).exists());
+    writer.close().await.unwrap();
+}
+
+/// 日締めの後に時計を戻し、保存待ちの行で過去日のファイルを開き直す場面。旧い記録と新しい行の
+/// 両方が tstore から読め、次の巡回で世代 2 が作られて Parquet にも両方が載る。同じ刻みは後の
+/// 値が勝つ。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queued_row_for_a_closed_day_reaches_the_file_and_the_next_generation() {
+    let data = tempfile::tempdir().unwrap();
+    write_day(data.path(), DAY1_MS, 3).await;
+    let now = NEXT_MIDNIGHT_MS + 2 * HOUR_MS;
+    let clock = Arc::new(ManualClock::new(now, OFFSET_MS));
+    let writer = TsWriter::open(data.path(), config(), clock.clone())
+        .await
+        .unwrap();
+    let place = place(data.path());
+    let (_tx, stop) = stop_rx();
+    let report = close_pass(&place, &*clock, &writer.pinned_dates().await, &stop).await;
+    assert_eq!(report.exported, vec![(D1_FILE.to_string(), 1)]);
+    let first = valid_for(data.path(), D1_FILE).await.expect("世代 1");
+
+    // 時計が前の日へ戻った間に列へ入った 2 行（1 つは旧い記録と同じ刻み）を、時計が今日へ
+    // 進んだ後に保存する。続けて今日の行。
+    let d1 = LocalDate::new(2026, 7, 12);
+    let today = LocalDate::from_epoch_ms(now, OFFSET_MS);
+    for (ptime_ms, value, file_date) in [
+        (DAY1_MS + 2_000, 20.0, d1),
+        (DAY1_MS + 3_000, 30.0, d1),
+        (now, 40.0, today),
+    ] {
+        writer
+            .append_queued(
+                banto_tstore::QueuedRow {
+                    group_key: "g1",
+                    ptime_ms,
+                    values: &[Some(value), Some(0.0)],
+                    file_date,
+                    queued_at: std::time::Instant::now(),
+                },
+                || {},
+            )
+            .await
+            .expect("append_queued");
+    }
+    writer.flush().await.unwrap();
+    assert_eq!(writer.pinned_dates().await, vec![today]);
+
+    let expected = vec![Some(0.0), Some(1.0), Some(20.0), Some(30.0)];
+    let reader = TsReader::open(&data.path().join(D1_FILE)).await.unwrap();
+    let stored: Vec<Option<f64>> = reader
+        .read_range("g1", i64::MIN, i64::MAX)
+        .await
+        .unwrap()
+        .iter()
+        .map(|sample| sample.values[0])
+        .collect();
+    reader.close().await;
+    assert_eq!(stored, expected);
+
+    clock.advance_ms(HOUR_MS);
+    let report = close_pass(&place, &*clock, &writer.pinned_dates().await, &stop).await;
+    assert_eq!(report.exported, vec![(D1_FILE.to_string(), 2)]);
+    let second = valid_for(data.path(), D1_FILE).await.expect("世代 2");
+    assert_eq!(
+        read_raw_column(&raw_path(data.path(), &second, "g1"), "temp"),
+        expected
+    );
+    assert_ne!(first.source_version, second.source_version);
+    writer.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn a_file_without_rows_gets_a_manifest_with_an_empty_list() {
     let data = tempfile::tempdir().unwrap();
