@@ -18,7 +18,9 @@ use super::{
     WriteSequenceResponse, WriteTogetherRequest, WriteTogetherResponse, WriteValueRequest,
     WriteValueResponse,
 };
-use super::{config_bundle, datasets, db_commands, db_resources, word_block_admin};
+use super::{
+    config_bundle, datasets, db_commands, db_resources, opcua_certificates, word_block_admin,
+};
 // #1253: 下のログのパネルの取得の口（GET /api/log-feed、画面のセッションだけ）。
 use super::{
     __path_log_feed, ConnectionLogEntry, LogFeedEntry, LogFeedResponse, OperationLogEntry,
@@ -84,6 +86,13 @@ use crate::clock_sync::{
         word_block_admin::list,
         word_block_admin::create,
         word_block_admin::remove,
+        opcua_certificates::list,
+        opcua_certificates::own,
+        opcua_certificates::import,
+        opcua_certificates::trust,
+        opcua_certificates::reject,
+        opcua_certificates::remove,
+        opcua_certificates::regenerate_own,
         v1_tags,
         v1_values,
         v1_value_single,

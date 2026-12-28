@@ -181,6 +181,7 @@ pub use banto_server::routes::{audited_credential_verifier, user_auth_state, use
 // MQTT・store・gRPC・OPC UA の設定 API は `rest/settings.rs` へ移した
 // （docs/hub/driver/banto-hub-driver-refactor-plan.md §8.1）。`crate::rest::X` のパスは
 // ここで re-export して保つ（`crate::mcp`・`crate::runtime`・`crate::opcua` が使う）。
+mod opcua_certificates;
 mod settings;
 use settings::{grpc_settings_router, mqtt_settings_router, store_settings_router};
 pub(crate) use settings::{

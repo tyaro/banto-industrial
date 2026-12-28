@@ -2375,6 +2375,229 @@
         ],
         "type": "object"
       },
+      "OpcUaCertificateChange": {
+        "description": "相手の証明書を変えた結果。",
+        "properties": {
+          "certificate": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/OpcUaPeerCertificate",
+                "description": "変えた後の証明書。一覧から消したときは `null`。"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "previousState": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/OpcUaPeerState",
+                "description": "変える前の状態。一覧にも記録にも無かったなら `null`。"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "restart": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/OpcUaRestart",
+                "description": "信頼を外して、接続を切るためにサーバーを起動し直した結果。外していなければ `null`。"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "OpcUaCertificateRegenerated": {
+        "description": "自分の証明書を作り直した結果。",
+        "properties": {
+          "own": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/OpcUaCertificateSummary",
+                "description": "新しい証明書。相手はすべて信頼し直しが要る。"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "previousThumbprint": {
+            "description": "前の証明書の拇印（無かった・読めなかったなら `null`）。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "restart": {
+            "$ref": "#/components/schemas/OpcUaRestart"
+          }
+        },
+        "required": [
+          "restart"
+        ],
+        "type": "object"
+      },
+      "OpcUaCertificateSummary": {
+        "description": "証明書の要約。",
+        "properties": {
+          "notAfter": {
+            "description": "有効期間の終わり（ミリ秒）。",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "notBefore": {
+            "description": "有効期間の始まり（ミリ秒）。",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "sha256": {
+            "description": "SHA-256（大文字の 16 進 64 桁）。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "subject": {
+            "description": "Subject。**相手が決めた文字**で、本物の名前とは限らない。200 文字までに切る。",
+            "type": "string"
+          },
+          "thumbprint": {
+            "description": "拇印（SHA-1、大文字の 16 進 40 桁）。相手の画面に出るものと見比べる。",
+            "type": "string"
+          },
+          "validity": {
+            "$ref": "#/components/schemas/OpcUaCertificateValidity"
+          }
+        },
+        "required": [
+          "thumbprint",
+          "subject",
+          "validity"
+        ],
+        "type": "object"
+      },
+      "OpcUaCertificateValidity": {
+        "description": "証明書の期間と、Hub の時計との関係。",
+        "enum": [
+          "valid",
+          "expires_soon",
+          "expired",
+          "not_yet_valid",
+          "unknown"
+        ],
+        "type": "string"
+      },
+      "OpcUaCertificatesResponse": {
+        "description": "`GET /api/opcua-certificates` の応答。",
+        "properties": {
+          "own": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/OpcUaCertificateSummary",
+                "description": "Hub 自身の証明書。まだ作っていないか、読めなければ `null`（作るのは最初の起動のとき）。"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "peers": {
+            "description": "相手の証明書。確認待ち・信頼・拒否の順。",
+            "items": {
+              "$ref": "#/components/schemas/OpcUaPeerCertificate"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "peers"
+        ],
+        "type": "object"
+      },
+      "OpcUaPeerCertificate": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/OpcUaCertificateSummary"
+          },
+          {
+            "properties": {
+              "deniedAt": {
+                "description": "管理者が断った時刻（ミリ秒）。",
+                "format": "int64",
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "state": {
+                "$ref": "#/components/schemas/OpcUaPeerState"
+              },
+              "stored": {
+                "description": "証明書のファイルが一覧に残っているか。`false` は断った記録だけがあるもので、信頼するには\n相手にもう一度つないでもらうか、証明書のファイルを取り込む。",
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "state",
+              "stored"
+            ],
+            "type": "object"
+          }
+        ],
+        "description": "相手の証明書 1 枚。"
+      },
+      "OpcUaPeerState": {
+        "description": "相手の証明書の状態。",
+        "enum": [
+          "pending",
+          "trusted",
+          "rejected"
+        ],
+        "type": "string"
+      },
+      "OpcUaRestart": {
+        "description": "サーバーの起動し直しの結果。",
+        "properties": {
+          "error": {
+            "description": "`failed` のときの理由。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "result": {
+            "$ref": "#/components/schemas/OpcUaRestartResult"
+          }
+        },
+        "required": [
+          "result"
+        ],
+        "type": "object"
+      },
+      "OpcUaRestartResult": {
+        "description": "起動し直しの結果（[`OpcUaPublisher::wait_restart`]）。",
+        "enum": [
+          "not_running",
+          "running",
+          "failed",
+          "starting",
+          "superseded"
+        ],
+        "type": "string"
+      },
       "OperationLogEntry": {
         "description": "操作・認証の監査の行（管理者だけ）。",
         "properties": {
@@ -4637,6 +4860,253 @@
         "summary": "`GET /api/log-feed` - 下のログのパネルの取得の口（モジュール doc）。",
         "tags": [
           "log-feed"
+        ]
+      }
+    },
+    "/api/opcua-certificates": {
+      "get": {
+        "operationId": "list",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpcUaCertificatesResponse"
+                }
+              }
+            },
+            "description": "自分の証明書と相手の証明書。管理者セッション・X-Banto-Client 必須"
+          },
+          "500": {
+            "description": "証明書のファイルか記録を読めない"
+          }
+        },
+        "summary": "OPC UA サーバー自身の証明書と、相手の証明書の一覧。",
+        "tags": [
+          "opcua-certificates"
+        ]
+      },
+      "post": {
+        "operationId": "import",
+        "requestBody": {
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "items": {
+                  "format": "int32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": "array"
+              }
+            }
+          },
+          "description": "証明書 1 枚（DER）。16 KiB まで",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpcUaCertificateChange"
+                }
+              }
+            },
+            "description": "信頼した"
+          },
+          "413": {
+            "description": "大きすぎる"
+          },
+          "422": {
+            "description": "DER の証明書として読めない"
+          }
+        },
+        "summary": "証明書のファイルを取り込んで信頼する。",
+        "tags": [
+          "opcua-certificates"
+        ]
+      }
+    },
+    "/api/opcua-certificates/own": {
+      "get": {
+        "operationId": "own",
+        "responses": {
+          "200": {
+            "content": {
+              "application/pkix-cert": {
+                "schema": {
+                  "items": {
+                    "format": "int32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "証明書（DER）。秘密鍵は含まない"
+          },
+          "404": {
+            "description": "まだ証明書を作っていない"
+          }
+        },
+        "summary": "OPC UA サーバー自身の証明書のファイル（DER）。相手に前もって信頼してもらうために渡す。",
+        "tags": [
+          "opcua-certificates"
+        ]
+      }
+    },
+    "/api/opcua-certificates/own/regenerate": {
+      "post": {
+        "operationId": "regenerate_own",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpcUaCertificateRegenerated"
+                }
+              }
+            },
+            "description": "作り直した"
+          },
+          "409": {
+            "description": "OPC UA の設定が不正"
+          },
+          "500": {
+            "description": "失敗。`regenerate_unchanged` なら前の証明書のまま。`regenerate_inconsistent` なら鍵と証明書の組の状態が分からず、OPC UA は止まったまま"
+          },
+          "503": {
+            "description": "Hub の起動・終了の途中"
+          }
+        },
+        "summary": "自分の鍵と証明書を作り直し、サーバーを起動し直す。拇印が変わるので、相手はすべて信頼し直す。",
+        "tags": [
+          "opcua-certificates"
+        ]
+      }
+    },
+    "/api/opcua-certificates/{thumbprint}": {
+      "delete": {
+        "operationId": "remove",
+        "parameters": [
+          {
+            "description": "拇印（16 進 40 桁）",
+            "in": "path",
+            "name": "thumbprint",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpcUaCertificateChange"
+                }
+              }
+            },
+            "description": "消した"
+          },
+          "404": {
+            "description": "一覧に無い"
+          },
+          "422": {
+            "description": "拇印の形が違う"
+          },
+          "500": {
+            "description": "失敗。`certificate_change_incomplete` なら信頼はしていない"
+          }
+        },
+        "summary": "証明書を一覧と断った記録から消す。次に来たら確認待ちになる。信頼していたなら、サーバーを\n起動し直して**全部の接続を切る**。",
+        "tags": [
+          "opcua-certificates"
+        ]
+      }
+    },
+    "/api/opcua-certificates/{thumbprint}/reject": {
+      "post": {
+        "operationId": "reject",
+        "parameters": [
+          {
+            "description": "拇印（16 進 40 桁）",
+            "in": "path",
+            "name": "thumbprint",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpcUaCertificateChange"
+                }
+              }
+            },
+            "description": "断った。`restart.result` が `failed` なら、信頼は外したが OPC UA は止まったまま"
+          },
+          "404": {
+            "description": "一覧に無い"
+          },
+          "422": {
+            "description": "拇印の形が違う"
+          },
+          "500": {
+            "description": "失敗。`certificate_change_incomplete` なら信頼はしていない"
+          }
+        },
+        "summary": "証明書を断る（信頼をやめる）。信頼していたなら、サーバーを起動し直して**全部の接続を切る**。",
+        "tags": [
+          "opcua-certificates"
+        ]
+      }
+    },
+    "/api/opcua-certificates/{thumbprint}/trust": {
+      "post": {
+        "operationId": "trust",
+        "parameters": [
+          {
+            "description": "拇印（16 進 40 桁）",
+            "in": "path",
+            "name": "thumbprint",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpcUaCertificateChange"
+                }
+              }
+            },
+            "description": "信頼した"
+          },
+          "404": {
+            "description": "一覧に無い"
+          },
+          "409": {
+            "description": "断った記録だけがあり、証明書のファイルが無い"
+          },
+          "422": {
+            "description": "拇印の形が違う"
+          }
+        },
+        "summary": "一覧にある証明書を信頼する。次の接続から通る。",
+        "tags": [
+          "opcua-certificates"
         ]
       }
     },
