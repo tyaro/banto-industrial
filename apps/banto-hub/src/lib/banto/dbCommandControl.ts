@@ -125,9 +125,21 @@ export function acceptanceView(s: CommandStatus | null, loadFailed: boolean): Ac
 	else if (s.stopUnsaved) stop = '停止を保存し直す';
 
 	let note: AcceptanceView['note'];
+	// 処理中の登録が無いのに監査保留が残るのは、待っても片付かない。
+	const stuck = s.inFlight === 0 && s.pending > 0 && !s.auditFailed;
 	if (s.stopUnsaved)
 		note = warn(
 			'停止を保存できていません。保存できるまで Hub を再起動すると、受付が戻ることがあります。Hub が自動で保存し直します。確実に止めるには専用キーを失効してください。'
+		);
+	else if (stuck)
+		note = warn(
+			'処理中の登録が無いのに監査保留が残っています。待っても片付きません。Hub を再起動すると片付きますが、その前に外部 DB の該当取引が終わったことを確かめてください。無人の送り直しを認めない定義の登録は、再起動の後に調査が必要になります。' +
+				(s.autoResume
+					? '「自動で戻す」が有効なので、再起動すると受付が戻ることがあります。' +
+						(s.enabled
+							? ''
+							: '戻したくない場合は「停止を維持し、自動で戻さない」を選んでください。')
+					: '')
 		);
 	else if (s.enabled)
 		note = info(
@@ -156,15 +168,58 @@ export function acceptanceView(s: CommandStatus | null, loadFailed: boolean): Ac
 
 /**
  * 応答喪失の報告が失敗したときの知らせ。`status` は HTTP の番号で、通信できなければ
- * undefined。4xx は何も変えずに断り、500 は受付を止めたうえで保存の成否が分からない。
+ * undefined。4xx は何も変えずに断る。それ以外（500 を含む）は、停止と調査の登録が
+ * 保存されたかどうか分からない（保存の後の状態の読み直しだけが失敗しても 500 になる）。
  */
 export function reportFailureText(status: number | undefined, detail: string): string {
-	const merged = '同じ送信元 ID と相関 ID は 1 件にまとまります。';
 	if (status !== undefined && status >= 400 && status < 500)
-		return `調査は登録できていません。受付の状態は変わっていません。内容を確認して登録し直してください。（${detail}）`;
-	if (status === 500)
-		return `調査は登録できていません。登録し直してください。受付は停止しています。停止の保存は Hub がやり直しますが、調査の登録はやり直しません。${merged}`;
-	return `調査が登録できたか分かりません（Hub の応答を確認できませんでした）。受付の状態を確認し、登録し直してください。${merged}`;
+		return `この要求では何も変えていません。内容を確認して登録し直してください。（${detail}）`;
+	return '停止と調査の登録を確認できませんでした。受付の状態と調査の一覧を確かめ、無ければ同じ送信元 ID と相関 ID で登録し直してください。同じ案件は 1 件にまとまります。';
+}
+
+export interface ReportedCase {
+	sourceId: string;
+	correlationId: string;
+	requestId: number | null;
+}
+export interface ReportFailure extends ReportedCase {
+	text: string;
+}
+
+/** `other` が失敗した報告と同じ案件か。失敗した方に要求 ID があれば、それも同じこと。 */
+function covers(
+	failure: ReportedCase,
+	other: { sourceId: string | null; correlationId: string; requestId: number | null }
+): boolean {
+	return (
+		failure.sourceId === other.sourceId &&
+		failure.correlationId === other.correlationId &&
+		(failure.requestId === null || failure.requestId === other.requestId)
+	);
+}
+
+/** 失敗を足す。同じ送信元 ID・相関 ID の失敗は、新しい 1 件に置き換える。 */
+export function addFailure(list: ReportFailure[], failure: ReportFailure): ReportFailure[] {
+	return [
+		...list.filter(
+			(f) => f.sourceId !== failure.sourceId || f.correlationId !== failure.correlationId
+		),
+		failure
+	];
+}
+
+/** 報告が成功した案件の失敗を外す。 */
+export function clearReported(list: ReportFailure[], reported: ReportedCase): ReportFailure[] {
+	return list.filter((f) => !covers(f, reported));
+}
+
+/** 失敗した報告を、状態の調査の一覧に載ったもの（`registered`）と残りに分ける。 */
+export function splitRegistered(
+	list: ReportFailure[],
+	investigations: Investigation[]
+): { remaining: ReportFailure[]; registered: ReportFailure[] } {
+	const found = (f: ReportFailure) => investigations.some((i) => covers(f, i));
+	return { remaining: list.filter((f) => !found(f)), registered: list.filter(found) };
 }
 
 export const contentNames: Record<Content, string> = {

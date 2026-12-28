@@ -147,7 +147,9 @@ test('DB 登録受付の状態と停止・再開・応答喪失の報告の知�
 	await page.getByLabel('相関 ID', { exact: true }).fill('run-1');
 	page.once('dialog', (dialog) => dialog.accept());
 	await button('調査を登録').click();
-	const failure = page.getByRole('alert').filter({ hasText: '調査は登録できていません' });
+	const failure = page
+		.getByRole('alert')
+		.filter({ hasText: '停止と調査の登録を確認できませんでした' });
 	await expect(failure).toBeVisible();
 	await expectNoOverflow(page);
 	// 停止だけが後で保存されて警告が消えても、報告の失敗は残る。
@@ -157,6 +159,152 @@ test('DB 登録受付の状態と停止・再開・応答喪失の報告の知�
 	await expect(page.getByLabel('送信元 ID')).toHaveValue('line_A');
 	await button('報告の失敗の知らせを閉じる').click();
 	await expect(failure).toHaveCount(0);
+});
+
+/** 受付の管理 API を差し替える。`status` と応答は試験の途中で変える。 */
+async function mockControl(page: Page) {
+	const control = {
+		status: { ...idle, enabled: true } as typeof idle,
+		/** 報告（POST）の応答。失敗なら番号を返す。 */
+		report: (() => null) as (body: { sourceId: string }) => number | null,
+		/** 状態の取得と操作の応答を止めておく。 */
+		hold: null as Promise<void> | null,
+		reads: 0
+	};
+	await page.route('**/api/db-resources**', (route) => route.fulfill({ json: [] }));
+	await page.route('**/api/db-keys**', (route) => route.fulfill({ json: [] }));
+	await page.route('**/api/db-command-*', async (route) => {
+		const req = route.request();
+		if (req.method() === 'GET') control.reads++;
+		if (control.hold) await control.hold;
+		if (req.method() === 'POST') {
+			const code = control.report(req.postDataJSON());
+			if (code !== null)
+				return route.fulfill({ status: code, json: { error: 'x', message: '理由の文' } });
+		}
+		if (req.method() === 'PUT') control.status = { ...idle };
+		return route.fulfill({ json: control.status });
+	});
+	return control;
+}
+
+async function openControl(page: Page) {
+	await page.goto('/login');
+	await ensureLoggedIn(page);
+	const control = await mockControl(page);
+	await page.goto('/db-resources');
+	await expect(page.getByText('DB 登録受付 ・ 受付中')).toBeVisible();
+	return control;
+}
+
+async function reportCase(page: Page, source: string, correlation: string) {
+	const summary = page.locator('summary', { hasText: '送信元での応答喪失を報告' });
+	const field = page.getByLabel('送信元 ID');
+	await expect(summary).toBeVisible();
+	if (!(await field.isVisible())) await summary.click();
+	await field.fill(source);
+	await page.getByLabel('相関 ID', { exact: true }).fill(correlation);
+	page.once('dialog', (dialog) => dialog.accept());
+	await page.getByRole('button', { name: '調査を登録', exact: true }).click();
+}
+
+test('報告が 500 のときは停止を言い切らず、調査の一覧に載れば知らせを消す', async ({ page }) => {
+	const control = await openControl(page);
+	const failure = page
+		.getByRole('alert')
+		.filter({ hasText: '停止と調査の登録を確認できませんでした' });
+	control.report = () => 500;
+	await reportCase(page, 'line_A', 'run-1');
+	await expect(failure).toBeVisible();
+	await expect(failure).toContainText('送信元 line_A / 相関 ID run-1');
+	await expect(page.getByText('DB 登録受付 ・ 受付中')).toBeVisible();
+	await expect(page.getByText(/受付は停止しています/)).toHaveCount(0);
+
+	// 保存はできていて、状態の読み直しだけが失敗した場合。
+	control.report = () => {
+		control.status = {
+			...idle,
+			unresolved: 1,
+			investigations: [
+				{
+					id: 1,
+					sourceId: 'line_A',
+					requestId: null,
+					correlationId: 'run-2',
+					openedAt: at,
+					result: 'unknown'
+				}
+			] as never[]
+		};
+		return 500;
+	};
+	await reportCase(page, 'line_A', 'run-2');
+	await expect(
+		page.getByText('調査の登録を確認しました（送信元 line_A・相関 ID run-2）。')
+	).toBeVisible();
+	await expect(failure).toHaveCount(1);
+	await expect(failure).toContainText('相関 ID run-1');
+});
+
+test('失敗した報告は案件ごとに残り、その案件の再登録で消える', async ({ page }) => {
+	const control = await openControl(page);
+	const failures = page.locator('.failure');
+	control.report = ({ sourceId }) => (sourceId === 'line_A' ? 409 : null);
+	await reportCase(page, 'line_A', 'run-1');
+	await expect(failures).toContainText('この要求では何も変えていません');
+	await expect(failures).toContainText('理由の文');
+	await reportCase(page, 'line_B', 'run-1');
+	await expect(page.getByText(/調査を登録し、DB 登録受付を停止しました/)).toBeVisible();
+	await expect(failures).toHaveCount(1);
+	await expect(failures).toContainText('送信元 line_A / 相関 ID run-1');
+	await expectNoOverflow(page);
+	control.report = () => null;
+	await reportCase(page, 'line_A', 'run-1');
+	await expect(failures).toHaveCount(0);
+});
+
+test('処理中が無いのに監査保留が残る状態を知らせる', async ({ page }) => {
+	const control = await openControl(page);
+	control.status = { ...idle, pending: 2, autoResume: true };
+	await page.getByRole('button', { name: '受付状態を更新' }).click();
+	const note = page.getByRole('alert').filter({ hasText: '待っても片付きません' });
+	await expect(note).toBeVisible();
+	await expect(note).toContainText('再起動すると受付が戻ることがあります');
+	await expectNoOverflow(page);
+});
+
+test('状態の取得や操作の応答が遅い間は、古い状態を言い切らない', async ({ page }) => {
+	await page.clock.install();
+	const control = await openControl(page);
+	let release = () => {};
+	const hold = () => (control.hold = new Promise<void>((resolve) => (release = resolve)));
+	const resume = () => {
+		control.hold = null;
+		release();
+	};
+
+	hold();
+	const before = control.reads;
+	await page.clock.runFor(3_000);
+	await expect.poll(() => control.reads).toBe(before + 1);
+	await page.clock.runFor(4_000);
+	await expect(page.getByText('DB 登録受付 ・ 受付中')).toBeVisible();
+	await page.clock.runFor(1_500);
+	await expect(page.getByText('DB 登録受付 ・ 確認できません')).toBeVisible();
+	await page.clock.runFor(10_000);
+	expect(control.reads).toBe(before + 1);
+	await expectNoOverflow(page);
+	resume();
+	await expect(page.getByText('DB 登録受付 ・ 受付中')).toBeVisible();
+
+	hold();
+	await page.getByRole('button', { name: 'DB 登録受付を停止', exact: true }).click();
+	await expect(page.getByText('DB 登録受付 ・ 受付中（操作の応答待ち）')).toBeVisible();
+	await expect(page.getByText(/Hub の応答を待っています/)).toBeVisible();
+	await expectNoOverflow(page);
+	resume();
+	await expect(page.getByText('DB 登録受付 ・ 停止中')).toBeVisible();
+	await expect(page.getByText(/Hub の応答を待っています/)).toHaveCount(0);
 });
 
 test('無人の送り直しを認めるバッチ登録を保存し、一覧で分かる', async ({ page }) => {

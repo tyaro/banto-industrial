@@ -11,12 +11,16 @@
 	} from '#lib/banto/dbResourcesAdmin.js';
 	import {
 		type CommandStatus,
+		type ReportFailure,
 		type Resolution,
 		acceptanceView,
+		addFailure,
 		canResume,
+		clearReported,
 		reportFailureText,
 		resourceLabel,
 		resultText,
+		splitRegistered,
 		auditCategories
 	} from '#lib/banto/dbCommandControl.js';
 	import CloseInvestigation from './CloseInvestigation.svelte';
@@ -34,8 +38,12 @@
 	let replayPrevented = $state(false);
 	let autoResume = $state(false);
 	let reportOpen = $state(false);
-	// 報告の失敗は、成功するか利用者が閉じるまで残す。状態の更新では消さない。
-	let reportFailure = $state('');
+	// 定期の状態の取得が 5 秒を超えて返らない。返るまでは取得の失敗と同じに扱う。
+	let slow = $state(false);
+	// 報告の失敗は案件ごとに残す。消すのは、その案件の報告の成功、調査の一覧への掲載、
+	// 利用者が閉じる操作だけ。
+	let reportFailures = $state<ReportFailure[]>([]);
+	let registeredNotice = $state('');
 	let sourceId = $state('');
 	let correlationId = $state('');
 	let requestId = $state<number>();
@@ -43,7 +51,10 @@
 	let generation = 0;
 	const plc = $derived(runControl.statusFailed ? undefined : runControl.status?.write_enabled);
 	const validId = (s: string) => /^[A-Za-z0-9_-]{1,128}$/.test(s);
-	const view = $derived(acceptanceView(snapshot, loadFailed));
+	const unavailable = $derived(loadFailed || slow);
+	const view = $derived(acceptanceView(snapshot, unavailable));
+	// 操作の応答を待つ間は、最後に取れた状態を言い切らない。
+	const waiting = $derived(busy && (view.label === '受付中' || view.label === '停止中'));
 	const unknownReplies = $derived(snapshot?.unknownReplies.filter((u) => u.count > 0) ?? []);
 	const canReport = $derived(
 		validId(sourceId) &&
@@ -61,11 +72,25 @@
 		if (!next.investigations.some((i) => i.id === selected)) selected = null;
 		snapshot = next;
 		loadFailed = false;
+		const { remaining, registered } = splitRegistered(reportFailures, next.investigations);
+		if (registered.length) {
+			reportFailures = remaining;
+			registeredNotice = registered
+				.map(
+					(f) => `調査の登録を確認しました（送信元 ${f.sourceId}・相関 ID ${f.correlationId}）。`
+				)
+				.join('');
+		}
 	}
 	async function refresh() {
 		if (busy || loading) return;
 		const current = generation;
 		loading = true;
+		// 要求は打ち切らない。`loading` の間は次を送らない。
+		const timer = setTimeout(() => {
+			slow = true;
+			resetChecks();
+		}, 5000);
 		try {
 			const latest = await readCommandStatus();
 			if (current === generation) apply(latest);
@@ -75,6 +100,8 @@
 				loadFailed = true;
 			}
 		} finally {
+			clearTimeout(timer);
+			slow = false;
 			loading = false;
 		}
 	}
@@ -93,6 +120,7 @@
 		busy = true;
 		error = '';
 		message = '';
+		registeredNotice = '';
 		try {
 			apply(await operation());
 			message = notice;
@@ -116,7 +144,7 @@
 		);
 	}
 	function resume() {
-		if (!snapshot || loadFailed || !canResume(snapshot) || !transactionsEnded || !replayPrevented)
+		if (!snapshot || unavailable || !canResume(snapshot) || !transactionsEnded || !replayPrevented)
 			return;
 		const chosen = autoResume;
 		const choice = chosen
@@ -141,19 +169,26 @@
 			!confirm('DB 登録受付を停止して調査を登録しますか？「自動で戻す」も外れます。')
 		)
 			return;
+		const input = { sourceId, correlationId, requestId: requestId ?? null };
 		if (
 			await change(
-				() => reportInvestigation({ sourceId, correlationId, requestId: requestId ?? null }),
+				async () => {
+					const next = await reportInvestigation(input);
+					reportFailures = clearReported(reportFailures, input);
+					return next;
+				},
 				'調査を登録し、DB 登録受付を停止しました。同じ案件は既存の記録にまとめられます。',
 				(e) => {
-					reportFailure = reportFailureText(
-						e instanceof DbRequestError ? e.status : undefined,
-						e instanceof Error ? e.message : ''
-					);
+					reportFailures = addFailure(reportFailures, {
+						...input,
+						text: reportFailureText(
+							e instanceof DbRequestError ? e.status : undefined,
+							e instanceof Error ? e.message : ''
+						)
+					});
 				}
 			)
 		) {
-			reportFailure = '';
 			sourceId = '';
 			correlationId = '';
 			requestId = undefined;
@@ -172,7 +207,7 @@
 	<strong>
 		PLC 書き込み受付 ・ {plc === undefined ? '確認できません' : plc ? '受付中' : '停止中'}
 	</strong>
-	<strong>DB 登録受付 ・ {view.label}</strong>
+	<strong>DB 登録受付 ・ {view.label}{waiting ? '（操作の応答待ち）' : ''}</strong>
 	<button disabled={busy || loading} onclick={() => void refresh()}>受付状態を更新</button>
 	{#if view.stop}
 		<button class="warning" disabled={busy} onclick={stop}>{view.stop}</button>
@@ -181,7 +216,7 @@
 <!-- 文が変わらない間は要素を作り直さないので、定期の更新では読み上げを繰り返さない。 -->
 {#if view.note?.alert}
 	<p role="alert" class="warning">{view.note.text}</p>
-{:else if view.note}
+{:else if view.note && !busy}
 	<p role="status">{view.note.text}</p>
 {/if}
 <p>
@@ -189,16 +224,27 @@
 	の再起動と監査の障害の後は、再開のときに「自動で戻す」を選んでいなければ停止したままです。PLC
 	書き込み受付や収集状態とは独立しています。停止しても開始済みの取引は取り消されません。
 </p>
-{#if reportFailure}
-	<div class="fields">
-		<p role="alert" class="warning">{reportFailure}</p>
-		<button type="button" onclick={() => (reportFailure = '')}>報告の失敗の知らせを閉じる</button>
+{#each reportFailures as failure (failure.sourceId + ' ' + failure.correlationId)}
+	<div class="fields failure">
+		<p role="alert" class="warning">
+			送信元 {failure.sourceId} / 相関 ID {failure.correlationId}
+			{failure.requestId === null ? '' : ` / 要求 ID ${failure.requestId}`} の報告: {failure.text}
+		</p>
+		<button
+			type="button"
+			onclick={() => (reportFailures = reportFailures.filter((f) => f !== failure))}
+		>
+			報告の失敗の知らせを閉じる
+		</button>
 	</div>
-{/if}
-{#if error}<p role="alert" class="warning">{error}</p>{:else if message}<p role="status">
+{/each}
+{#if registeredNotice}<p role="status">{registeredNotice}</p>{/if}
+{#if busy}
+	<p role="status">Hub の応答を待っています。監査の障害中は 20 秒ほどかかることがあります。</p>
+{:else if error}<p role="alert" class="warning">{error}</p>{:else if message}<p role="status">
 		{message}
 	</p>{/if}
-{#if snapshot && !loadFailed}
+{#if snapshot && !unavailable}
 	<div class="fields">
 		<span>処理中 {snapshot.inFlight} 件</span>
 		<span>監査保留 {snapshot.pending} 件</span>

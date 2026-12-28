@@ -1,12 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import {
 	acceptanceView,
+	addFailure,
 	canResume,
+	clearReported,
 	reportFailureText,
 	resolutionProblem,
 	resourceLabel,
 	resultText,
+	splitRegistered,
 	type CommandStatus,
+	type ReportFailure,
 	type Resolution
 } from './dbCommandControl';
 
@@ -128,14 +132,80 @@ describe('DB 登録受付', () => {
 			'起動し直すと受付が戻ることがあります'
 		);
 	});
-	it('応答喪失の報告の失敗は、拒否と保存の失敗と通信の失敗を分ける', () => {
+	it('応答喪失の報告の失敗は、4xx だけを何も変えていないと言い切る', () => {
 		for (const status of [401, 403, 409, 422]) {
-			expect(reportFailureText(status, '理由')).toContain('受付の状態は変わっていません');
+			expect(reportFailureText(status, '理由')).toContain('この要求では何も変えていません');
 			expect(reportFailureText(status, '理由')).toContain('（理由）');
 		}
-		expect(reportFailureText(500, '理由')).toContain('受付は停止しています');
-		for (const status of [undefined, 503])
-			expect(reportFailureText(status, '理由')).toContain('登録できたか分かりません');
+		for (const status of [undefined, 500, 503]) {
+			const text = reportFailureText(status, '理由');
+			expect(text).toContain('停止と調査の登録を確認できませんでした');
+			expect(text).not.toContain('受付は停止しています');
+		}
+	});
+	const failure = (
+		sourceId: string,
+		correlationId: string,
+		requestId: number | null = null
+	): ReportFailure => ({ sourceId, correlationId, requestId, text: '失敗' });
+	it('同じ案件の失敗は置き換え、その案件の成功でだけ消す', () => {
+		let list = addFailure([], failure('line_A', 'run-1'));
+		list = addFailure(list, failure('line_B', 'run-1'));
+		list = addFailure(list, failure('line_A', 'run-1', 5));
+		expect(list).toEqual([failure('line_B', 'run-1'), failure('line_A', 'run-1', 5)]);
+		const success = { sourceId: 'line_A', correlationId: 'run-1', requestId: 5 };
+		expect(clearReported(list, success)).toEqual([failure('line_B', 'run-1')]);
+		for (const other of [
+			{ ...success, requestId: null },
+			{ ...success, requestId: 6 },
+			{ ...success, correlationId: 'run-2' },
+			{ ...success, sourceId: 'line_C' }
+		])
+			expect(clearReported(list, other)).toEqual(list);
+		// 失敗に要求 ID が無ければ、成功の要求 ID は問わない。
+		expect(clearReported([failure('line_A', 'run-1')], success)).toEqual([]);
+	});
+	it('調査の一覧に同じ案件が載った失敗だけを、確認できたものにする', () => {
+		const item = (sourceId: string | null, requestId: number | null) => ({
+			id: 1,
+			sourceId,
+			requestId,
+			correlationId: 'run-1',
+			openedAt: '2026-12-28 00:00:00',
+			result: 'unknown'
+		});
+		const list = [failure('line_A', 'run-1', 5)];
+		expect(splitRegistered(list, [item('line_A', 5)])).toEqual({
+			remaining: [],
+			registered: list
+		});
+		for (const other of [item('line_A', null), item('line_A', 6), item(null, 5), item('x', 5)])
+			expect(splitRegistered(list, [other])).toEqual({ remaining: list, registered: [] });
+		expect(splitRegistered([failure('line_A', 'run-1')], [item('line_A', 9)]).remaining).toEqual(
+			[]
+		);
+	});
+	it('処理中が無いのに監査保留が残るときは、待っても片付かないと知らせる', () => {
+		const stuck = { ...stopped, pending: 1 };
+		for (const s of [
+			stuck,
+			{ ...stuck, enabled: true },
+			{ ...stuck, resumesAfterRecovery: true }
+		]) {
+			const note = acceptanceView(s, false).note;
+			expect(note?.alert).toBe(true);
+			expect(note?.text).toContain('待っても片付きません');
+			expect(note?.text).not.toContain('受付が戻ることがあります');
+		}
+		expect(acceptanceView({ ...stuck, autoResume: true }, false).note?.text).toContain(
+			'再起動すると受付が戻ることがあります'
+		);
+		for (const s of [
+			{ ...stuck, inFlight: 1 },
+			{ ...stuck, auditFailed: true },
+			{ ...stuck, stopUnsaved: true }
+		])
+			expect(acceptanceView(s, false).note?.text).not.toContain('待っても片付きません');
 	});
 	it('重複の中身と結果不明の応答を結果に添える', () => {
 		expect(resultText({ result: 'unknown', reason: 'timeout' })).toBe('結果不明 ・ timeout');
