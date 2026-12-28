@@ -30,7 +30,8 @@
 //! （`crate::ingest::audit::record`）・取り込みの WS の接続ごとの監査の記録のタスク
 //! （`crate::ingest::audit::IngestAuditWriter`。WS が開いている間ずっと数える。終了は冒頭で
 //! WS を閉じさせる）と書込みの
-//! 停止・再開（REST・MCP の `WriteControl::set_enabled_detached`）（`spawn_always`）。
+//! 停止・再開（REST・MCP の `WriteControl::set_enabled_detached`）、DB 登録の受付の停止と応答喪失の
+//! 報告（`crate::rest` の db_resources、#1710）（`spawn_always`）。
 
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};

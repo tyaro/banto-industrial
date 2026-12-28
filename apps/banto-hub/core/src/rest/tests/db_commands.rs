@@ -1,5 +1,6 @@
 use super::common::{
     admin_get, admin_post, admin_put, issue_api_key, test_env, test_env_unlocked, v1_get, TestEnv,
+    CLIENT_HEADER,
 };
 use super::db_resources_live::transition;
 use crate::rest::{with_local_admin_boundary, DatasetTls};
@@ -11,6 +12,7 @@ use axum::{
 };
 use serde_json::{json, Value};
 use std::net::SocketAddr;
+use tokio::time::{sleep, timeout, Duration};
 use tower::ServiceExt;
 
 pub(super) const CONTROL: &str = "/api/db-command-acceptance";
@@ -164,6 +166,64 @@ async fn command_admin_is_session_only_and_unresolved_cases_block_restart() {
     assert_eq!(state["enabled"], true);
     let (_, stopped) = admin_put(&env.router, CONTROL, token, json!({"enabled":false})).await;
     assert_eq!(stopped["enabled"], false);
+}
+
+/// #1710: 停止と応答喪失の報告は、順番を待つ間に接続が切れても効き、終了の途中でも断らない。
+#[tokio::test]
+async fn a_disconnected_stop_or_report_still_takes_effect() {
+    let env = test_env().await;
+    let token = &env.admin_token;
+    let mut keep = enable();
+    keep["autoResume"] = json!(true);
+    for (path, method, body, unresolved) in [
+        (CONTROL, "PUT", json!({"enabled":false}), 0),
+        (
+            CASES,
+            "POST",
+            json!({"sourceId":"scada-1","correlationId":"run-1"}),
+            1,
+        ),
+    ] {
+        let (status, state) = admin_put(&env.router, CONTROL, token, keep.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{state}");
+        let detached = env.manager.detached();
+        assert!(detached.wait(Duration::from_secs(30)).await);
+        let entrance = env.manager.command_state.lock().await;
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("content-type", "application/json")
+            .header("Authorization", format!("Bearer {token}"))
+            .header(CLIENT_HEADER.0, CLIENT_HEADER.1)
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let handler = tokio::spawn(env.router.clone().oneshot(request));
+        // 切り離したタスクができた（ロックは試験が持つので、必ずそこで待つ）。
+        timeout(Duration::from_secs(30), async {
+            while detached.pending() == 0 {
+                sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("要求が届かない");
+        handler.abort();
+        assert!(handler.await.unwrap_err().is_cancelled());
+        drop(entrance);
+        assert!(detached.wait(Duration::from_secs(30)).await);
+        let (_, state) = admin_get(&env.router, CONTROL, token).await;
+        assert_eq!(state["enabled"], false, "{path}");
+        assert_eq!(state["autoResume"], false);
+        assert_eq!(state["stopUnsaved"], false);
+        assert_eq!(state["unresolved"], unresolved);
+    }
+    env.manager.detached().close();
+    let stop = json!({"enabled":false});
+    let (status, state) = admin_put(&env.router, CONTROL, token, stop).await;
+    assert_eq!(status, StatusCode::OK, "{state}");
+    assert_eq!(
+        admin_put(&env.router, CONTROL, token, keep).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
 }
 
 #[tokio::test]

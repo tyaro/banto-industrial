@@ -127,6 +127,9 @@
 //! オーナー決定）。閉じる手順と `ingest_disconnected`（`reason: server_shutdown`）の記録は
 //! 残りの停止と並んで進み、この待ちが終わりを待つ。
 //!
+//! **DB 登録の監査の障害からの復帰**（#1710、`crate::db_resources::spawn_recovery`）: 下の剪定・
+//! 流し込みと同じく、冒頭で止める合図だけを出し、並べて終わりを待つ（同じ上限）。
+//!
 //! **24 時間の剪定と監査の保留の流し込み**（`spawn_prune_task`・`crate::audit_spool::spawn_flusher`、
 //! いずれも `crate::background_task::SignalledTask`）: 冒頭で止める合図だけを出し、書込み監査の
 //! 剪定と並べて（`join!`）pool を閉じる前に終わりを待つ（上限 [`BACKGROUND_TASK_STOP_TIMEOUT`]）。
@@ -1439,6 +1442,10 @@ impl HubRuntime {
         // 止めるのは合図（`RunningHub::shutdown_and_report`。DB を触るので abort しない）。
         let clock_sync_scheduler =
             crate::clock_sync::spawn_scheduler(manager.clone(), audit_for_clock_sync);
+        // #1710: DB 登録の監査の障害からの復帰。起動時の判定（`resume_commands_at_startup`）は
+        // 済んでいて、そこでの障害・停止の合図も残っている。失敗しうる起動手順がすべて済んで
+        // から起こす。止めるのは合図（DB を触るので abort しない。`shutdown_and_report`）。
+        let db_command_recovery_task = crate::db_resources::spawn_recovery(manager.clone());
 
         log_line(&format!("banto-hub: DB at {db_path}"));
         log_line(&format!("banto-hub: data dir at {}", data_dir.display()));
@@ -1498,6 +1505,7 @@ impl HubRuntime {
             prune_task,
             write_audit_prune_task,
             audit_spool_task,
+            db_command_recovery_task,
             pool,
             write_audit,
             rejection_writer,
@@ -1627,6 +1635,9 @@ pub struct RunningHub {
     /// 監査サービス（延いては DB の pool）の複製を持つので、pool を閉じる前に終わりを待つ。
     /// 止めるのは合図（abort しない）。保留が無い構成でも回る（何もしない）。
     audit_spool_task: SignalledTask,
+    /// #1710: DB 登録の監査の障害からの復帰（`crate::db_resources::spawn_recovery`）。
+    /// 止めるのは合図（abort しない）。
+    db_command_recovery_task: SignalledTask,
     /// 外部 DB 連携 S2: DB Source のポーリングエンジン
     /// （`crate::hub::CollectorManager` が所有する `Arc` の複製 -
     /// [`RunningHub::shutdown`] が接続タスクを止めるために持つ）。
@@ -1829,6 +1840,8 @@ impl RunningHub {
         // 24 時間の剪定と監査の流し込みにも合図だけを出す（終わりは pool を閉じる前に待つ）。
         self.prune_task.signal_stop();
         self.audit_spool_task.signal_stop();
+        // #1710: DB 登録の受付を、終了の途中で自動で戻さない（終わりは pool を閉じる前に待つ）。
+        self.db_command_recovery_task.signal_stop();
         // handler が切り離す保存・監査のタスク（時計合わせの PUT・POST も）の受付を閉じる
         // （以後は 503 で何もしない）。走っているものは `server.stop()` の後・pool を閉じる
         // 前に待つ（このモジュール doc の「シャットダウン順序」節「切り離したタスク」）。
@@ -1960,15 +1973,19 @@ impl RunningHub {
         //   書き切りを失う）。合図が先なので、新しい回は始まらない。
         // - 監査の流し込み: 監査を書く切り離したタスクの待ちの後。流し込みは行が入ってから
         //   ファイルを消すので、途中で上限を過ぎても失われない（次の起動で流し直す）。
-        let (write_audit_prune_done, prune_done, spool_done) = tokio::join!(
+        // - DB 登録の監査の復帰: 走っている 1 回（1 つの取引）だけを待つ。
+        let (write_audit_prune_done, prune_done, spool_done, recovery_done) = tokio::join!(
             self.write_audit_prune_task
                 .stop_and_join(WRITE_AUDIT_PRUNE_STOP_TIMEOUT),
             self.prune_task
                 .stop_and_join(background_task_stop_timeout()),
             self.audit_spool_task
                 .stop_and_join(background_task_stop_timeout()),
+            self.db_command_recovery_task
+                .stop_and_join(background_task_stop_timeout()),
         );
-        let tasks_finished = detached_done && write_audit_prune_done && prune_done && spool_done;
+        let tasks_finished =
+            detached_done && write_audit_prune_done && prune_done && spool_done && recovery_done;
         if !write_audit_prune_done {
             log_err_line(&format!(
                 "banto-hub: [WARN] 書込み監査の剪定のタスクが {} 秒のうちに止まりませんでした",
@@ -1984,6 +2001,12 @@ impl RunningHub {
         if !spool_done {
             log_err_line(&format!(
                 "banto-hub: [WARN] 監査の保留の流し込みのタスクが {} 秒のうちに止まりませんでした",
+                BACKGROUND_TASK_STOP_TIMEOUT.as_secs()
+            ));
+        }
+        if !recovery_done {
+            log_err_line(&format!(
+                "banto-hub: [WARN] DB 登録の監査の復帰のタスクが {} 秒のうちに止まりませんでした",
                 BACKGROUND_TASK_STOP_TIMEOUT.as_secs()
             ));
         }
@@ -2563,6 +2586,60 @@ mod tests {
                 .unwrap();
             hub.shutdown().await;
         }
+    }
+
+    /// #1710: 製品の起動が復帰の処理を始めていて、保存できなかった停止を保存し直す。
+    /// 最初の間隔（5 秒）をそのまま待つ。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn db_command_recovery_runs_with_the_hub() {
+        use crate::db_resources::{command_status, set_command_acceptance, AcceptanceInput};
+        let dir = crate::test_support::TempDir::new("hub-runtime-db-recovery");
+        let db_path = dir.path().join("registry.sqlite3");
+        let hub = HubRuntime::start(HubConfig {
+            drivers: crate::test_support::test_drivers(),
+            db_path: db_path.to_string_lossy().into_owned(),
+            port_override: Some(0),
+            bind_override: Some("127.0.0.1".to_string()),
+            data_dir_override: Some(dir.path().join("data")),
+            profile_id: "test".to_string(),
+            host_kind: HubHostKind::Console,
+            skip_profile_lock: true,
+            default_tls: None,
+        })
+        .await
+        .unwrap();
+        let pool = hub.manager.pool();
+        sqlx::raw_sql(
+            "CREATE TRIGGER full BEFORE INSERT ON hub_db_audit
+            BEGIN SELECT RAISE(ABORT,'test: full'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let stop = AcceptanceInput {
+            enabled: false,
+            transactions_ended: false,
+            replay_prevented: false,
+            auto_resume: false,
+        };
+        assert!(set_command_acceptance(&hub.manager, "admin", stop)
+            .await
+            .is_err());
+        let state = command_status(&hub.manager).await.unwrap();
+        assert_eq!(state["stopUnsaved"], true);
+        sqlx::raw_sql("DROP TRIGGER full")
+            .execute(&pool)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(120), async {
+            while command_status(&hub.manager).await.unwrap()["stopUnsaved"] == true {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("停止が保存されない");
+        let report = hub.shutdown_and_report().await;
+        assert!(report.db_closed && report.tasks_finished, "{report:?}");
     }
 
     fn plain_profile_dirs(dir: &crate::test_support::TempDir) -> ProfileDirs {

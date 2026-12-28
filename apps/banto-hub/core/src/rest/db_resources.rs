@@ -229,6 +229,19 @@ async fn change(
     Ok(task.await.map_err(|_| db::Error::Storage)??)
 }
 
+/// 登録受付の停止と応答喪失の報告（#1710）。ロックを待つ間に接続が切れて handler が捨てられても、
+/// 切り離したタスクが最後まで行う（捨てると停止が効かず、後で受付が自動で戻りうる）。終了の途中で
+/// 断ると再起動で戻りうるので、受付を閉じた後も断らない。タスクの panic は保存の失敗と同じ応答に
+/// する。停止は最初の DB の await の前にメモリで効いているので、受付は止まったままで、復帰の
+/// 常駐の処理が保存し直す。
+async fn stop_change(
+    manager: &CollectorManager,
+    work: impl std::future::Future<Output = Result<Response, db::Error>> + Send + 'static,
+) -> Reply {
+    let task = manager.detached().spawn_always(work);
+    Ok(task.await.map_err(|_| db::Error::Storage)??)
+}
+
 #[utoipa::path(get,path="/api/db-resources",tag="db-admin",responses((status=200,body=[db::Resource],description="管理者セッション・X-Banto-Client 必須。更新には各行の generation を使用")))]
 async fn list(State(manager): State<Arc<CollectorManager>>) -> Reply {
     let rows = db::list(&manager.pool()).await?;
@@ -415,9 +428,11 @@ async fn revoke(
 #[serde(rename_all = "camelCase")]
 struct DbCommandStatus {
     enabled: bool,
-    /// Hub の再起動の後も受付を続ける（#1710）。人の確認が要る停止で外れる。
+    /// Hub の再起動の後と、監査の障害が直った後に、受付を自動で戻す（#1710）。
+    /// 人の確認が要る停止で外れる。
     auto_resume: bool,
-    /// 停止を設定 DB に保存できていない。このまま Hub を再起動すると受付が戻ることがある。
+    /// 停止を設定 DB に保存できていない（Hub が保存し直す）。このまま Hub を再起動すると
+    /// 受付が戻ることがある。
     stop_unsaved: bool,
     in_flight: i64,
     pending: i64,
@@ -496,14 +511,19 @@ async fn set_command_acceptance(
     body: Body<db::AcceptanceInput>,
 ) -> Reply {
     let input = input(body)?;
+    let resume = input.enabled;
     let service = manager.clone();
-    change(&manager, async move {
+    let work = async move {
         Ok(
             Json(db::set_command_acceptance(&service, &actor.username, input).await?)
                 .into_response(),
         )
-    })
-    .await
+    };
+    if resume {
+        change(&manager, work).await
+    } else {
+        stop_change(&manager, work).await
+    }
 }
 
 /// SCADA 側だけで結果不明となった案件の調査を開始する。再送はしない。
@@ -516,7 +536,7 @@ async fn open_investigation(
 ) -> Reply {
     let input = input(body)?;
     let service = manager.clone();
-    change(&manager, async move {
+    stop_change(&manager, async move {
         Ok(Json(db::open_investigation(&service, &actor.username, input).await?).into_response())
     })
     .await

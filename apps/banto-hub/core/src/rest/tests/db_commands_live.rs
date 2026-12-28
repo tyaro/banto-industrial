@@ -163,7 +163,92 @@ async fn exercise_batch(
     .await
     .unwrap();
     let automatic = (automatic.0.as_str(), automatic.1.as_str());
+    audit_failure_recovers_unattended(pg, env, &app, schema, automatic).await;
     unattended_acceptance(pg, env, &app, schema, (&secret, version), automatic).await;
+}
+
+/// #1710 §8 の 4: 登録は成功し監査だけが書けないと止まり、直ると人の操作なしに戻る。
+/// 登録はやり直さない。
+async fn audit_failure_recovers_unattended(
+    pg: &mut PgConnection,
+    env: &TestEnv,
+    app: &Router,
+    schema: &str,
+    automatic: (&str, &str),
+) {
+    let execute = EXECUTE.replace("save_batch", "save_auto");
+    let send = |correlation: &str, id: &str| {
+        call(
+            app,
+            Some(automatic.0),
+            &execute,
+            payload(automatic.1, correlation, id, 40),
+        )
+    };
+    let find = |state: &Value| {
+        state["recent"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["correlationId"] == "auto-audit")
+            .cloned()
+            .unwrap()
+    };
+    let stop = json!({"enabled":false});
+    let (status, _) = admin_put(&env.router, CONTROL, &env.admin_token, stop).await;
+    assert_eq!(status, StatusCode::OK);
+    let mut keep = enable();
+    keep["autoResume"] = json!(true);
+    let (status, state) = admin_put(&env.router, CONTROL, &env.admin_token, keep).await;
+    assert_eq!(status, StatusCode::OK, "{state}");
+    sqlx::query(
+        "CREATE TRIGGER full BEFORE UPDATE OF result ON hub_db_audit
+        WHEN NEW.correlation_id='auto-audit' BEGIN SELECT RAISE(ABORT,'test: full'); END",
+    )
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let (status, reply) = send("auto-audit", "audit-1").await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["outcome"], "success");
+    let mut task = crate::db_resources::spawn_recovery(env.manager.clone());
+    let (_, refused) = send("auto-audit-refused", "audit-2").await;
+    assert_eq!(refused["code"], "registration_stopped");
+    let (_, failed) = admin_get(&env.router, CONTROL, &env.admin_token).await;
+    assert_eq!(failed["enabled"], false);
+    assert_eq!(failed["auditFailed"], true);
+    assert_eq!(find(&failed)["result"], "pending");
+    sqlx::query("DROP TRIGGER full")
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let state = timeout(Duration::from_secs(120), async {
+        loop {
+            let (_, state) = admin_get(&env.router, CONTROL, &env.admin_token).await;
+            if state["enabled"] == true {
+                return state;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("受付が戻らない");
+    assert_eq!(state["auditFailed"], false);
+    assert_eq!(state["autoResume"], true);
+    assert_eq!(find(&state)["result"], "success");
+    assert_eq!(find(&state)["id"], find(&failed)["id"]);
+    let (status, next) = send("auto-audit-next", "audit-2").await;
+    assert_eq!(status, StatusCode::OK, "{next}");
+    assert!(task.stop_and_join(Duration::from_secs(30)).await);
+    // 次の試験は行の一覧を確かめるので、ここの行は消しておく。
+    let mut stored: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+        "DELETE FROM {schema}.auto_batches WHERE batch_id LIKE 'audit-%' RETURNING batch_id::text"
+    )))
+    .fetch_all(&mut *pg)
+    .await
+    .unwrap();
+    stored.sort();
+    assert_eq!(stored, ["audit-1", "audit-2"]);
 }
 
 /// #1710: `resend: automatic` の定義だけが、重複のときに中身の区分を返して監査に残す。

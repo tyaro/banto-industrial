@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    recovery::{recover_acceptance, spawn_recovery_every, Backoff, Recovery},
+    *,
+};
 use crate::db_resources::{
     create, issue,
     tests::{command, grant, pool, publish},
@@ -1053,6 +1056,461 @@ async fn a_marked_request_can_be_investigated_later() {
     assert_eq!(state["recent"][0]["result"], "unknown");
     assert_eq!(state["unknownReplies"][0]["count"], 1);
     resume(&m).await.unwrap();
+}
+
+/// `hub` が書いた受付まわりの監査。`setup_automatic` の再開は管理者なので入らない。
+async fn hub_actions(m: &CollectorManager) -> Vec<String> {
+    sqlx::query_scalar("SELECT action FROM hub_db_audit WHERE actor='hub' ORDER BY id")
+        .fetch_all(&m.pool())
+        .await
+        .unwrap()
+}
+
+/// 受付中に監査を書けなくする（登録の受付の INSERT が失敗する）。
+async fn fail_acceptance(m: &CollectorManager, c: &Command) {
+    break_audit(&m.pool()).await;
+    assert!(matches!(begin(m, c, "refused").await, Err(Storage)));
+}
+
+fn as_manual(c: &Command) -> Command {
+    Command {
+        definition: command().definition,
+        ..resolved_again(c)
+    }
+}
+
+#[tokio::test]
+async fn a_recovered_audit_resumes_only_with_the_mark() {
+    for mark in [true, false] {
+        let (m, c) = setup_automatic().await;
+        let db = m.pool();
+        if !mark {
+            set_command_acceptance(&m, "admin", acceptance(false))
+                .await
+                .unwrap();
+            resume(&m).await.unwrap();
+        }
+        assert_eq!(recover_acceptance(&m).await, Recovery::Idle);
+        let receipt = begin(&m, &c, "batch-1").await.unwrap();
+        break_audit(&db).await;
+        finish(&m, receipt, Ok(()), Duration::ZERO, false).await;
+        let failed = command_status(&m).await.unwrap();
+        assert_eq!(failed["recent"][0]["result"], "pending");
+        let epoch = m.command_state.lock().await.epoch;
+        // 直るまでは、何度試しても止まったまま。
+        for _ in 0..2 {
+            assert_eq!(recover_acceptance(&m).await, Recovery::Failed);
+            assert!(matches!(begin(&m, &c, "refused").await, Err(Stopped)));
+        }
+        assert_eq!(m.command_state.lock().await.epoch, epoch);
+        assert_eq!(command_status(&m).await.unwrap()["auditFailed"], true);
+        fix_audit(&db).await;
+
+        let expected = if mark {
+            // 書き直しも再開の監査も書けて、COMMIT だけが失敗しても、止まったまま。
+            sqlx::raw_sql(
+                "CREATE TABLE commit_parent(id INTEGER PRIMARY KEY);
+                 CREATE TABLE commit_child(id INTEGER REFERENCES commit_parent(id)
+                    DEFERRABLE INITIALLY DEFERRED);
+                 CREATE TRIGGER fail_commit AFTER INSERT ON hub_db_audit
+                    WHEN NEW.action='command_resume'
+                    BEGIN INSERT INTO commit_child VALUES(1); END",
+            )
+            .execute(&db)
+            .await
+            .unwrap();
+            assert_eq!(recover_acceptance(&m).await, Recovery::Failed);
+            let state = command_status(&m).await.unwrap();
+            assert_eq!(state["enabled"], false);
+            assert_eq!(state["auditFailed"], true);
+            assert_eq!(state["recent"][0]["result"], "pending");
+            sqlx::raw_sql("DROP TRIGGER fail_commit")
+                .execute(&db)
+                .await
+                .unwrap();
+            (Recovery::Resumed, "command_resume")
+        } else {
+            (Recovery::Saved, "audit_recovered")
+        };
+        assert_eq!(recover_acceptance(&m).await, expected.0);
+        assert_eq!(recover_acceptance(&m).await, Recovery::Idle);
+        assert_eq!(hub_actions(&m).await, [expected.1]);
+        let state = command_status(&m).await.unwrap();
+        assert_eq!(state["enabled"], mark);
+        assert_eq!(state["autoResume"], mark);
+        assert_eq!(state["auditFailed"], false);
+        assert_eq!(state["stopUnsaved"], false);
+        assert!(state["lastAuditFailureAt"].is_string());
+        assert_eq!(state["recent"].as_array().unwrap().len(), 1);
+        assert_eq!(state["recent"][0]["id"], failed["recent"][0]["id"]);
+        assert_eq!(state["recent"][0]["result"], "success");
+        assert_eq!(saved_mark(&m).await, mark);
+        if !mark {
+            assert!(matches!(begin(&m, &c, "refused").await, Err(Stopped)));
+            resume(&m).await.unwrap();
+        }
+        // 溜めた更新が無い障害（受付の INSERT の失敗）でも同じ。
+        fail_acceptance(&m, &c).await;
+        assert_eq!(recover_acceptance(&m).await, Recovery::Failed);
+        fix_audit(&db).await;
+        assert_eq!(recover_acceptance(&m).await, expected.0);
+        assert_eq!(command_status(&m).await.unwrap()["enabled"], mark);
+    }
+}
+
+#[tokio::test]
+async fn a_stop_during_an_audit_failure_is_saved_and_never_undone() {
+    for cause in ["stop", "report", "manual_unknown"] {
+        let (m, c) = setup_automatic().await;
+        let db = m.pool();
+        let waiting = begin(&m, &as_manual(&c), "batch-1").await.unwrap();
+        fail_acceptance(&m, &c).await;
+        let unknown = cause == "manual_unknown";
+        match cause {
+            "stop" => assert_eq!(
+                set_command_acceptance(&m, "admin", acceptance(false)).await,
+                Err(Error::Storage)
+            ),
+            "report" => assert_eq!(
+                open_investigation(&m, "admin", report("line1", None)).await,
+                Err(Error::Storage)
+            ),
+            _ => {}
+        }
+        let result = if unknown { Err(Unknown) } else { Ok(()) };
+        finish(&m, waiting, result, Duration::ZERO, unknown).await;
+        let state = command_status(&m).await.unwrap();
+        assert_eq!(state["stopUnsaved"], true, "{cause}");
+        assert!(saved_mark(&m).await);
+        assert_eq!(recover_acceptance(&m).await, Recovery::Failed);
+        assert_eq!(command_status(&m).await.unwrap()["stopUnsaved"], true);
+        fix_audit(&db).await;
+
+        assert_eq!(recover_acceptance(&m).await, Recovery::Saved);
+        assert_eq!(recover_acceptance(&m).await, Recovery::Idle);
+        assert_eq!(hub_actions(&m).await, ["command_stop"]);
+        expect_stopped_without_mark(&m, &c).await;
+        assert!(!saved_mark(&m).await);
+        let state = command_status(&m).await.unwrap();
+        assert_eq!(state["stopUnsaved"], false);
+        assert_eq!(state["auditFailed"], false);
+        assert_eq!(state["pending"], 0);
+        assert_eq!(state["unresolved"], i64::from(unknown));
+        let (m, resumed) = restart(&m).await;
+        assert_eq!(resumed, Ok(false));
+        expect_stopped_without_mark(&m, &c).await;
+    }
+}
+
+#[tokio::test]
+async fn recovery_waits_for_requests_in_progress() {
+    let (m, c) = setup_automatic().await;
+    let db = m.pool();
+    let first = begin(&m, &c, "batch-1").await.unwrap();
+    let second = begin(&m, &c, "batch-2").await.unwrap();
+    break_audit(&db).await;
+    finish(&m, first, Ok(()), Duration::ZERO, false).await;
+    fix_audit(&db).await;
+    // 監査の書き直しは確定し、待つ間は監査を増やさない。
+    for _ in 0..3 {
+        assert_eq!(
+            recover_acceptance(&m).await,
+            Recovery::Waiting { in_flight: true }
+        );
+    }
+    assert_eq!(hub_actions(&m).await, ["audit_recovered"]);
+    let state = command_status(&m).await.unwrap();
+    assert_eq!(state["enabled"], false);
+    assert_eq!(state["auditFailed"], false);
+    assert_eq!(state["pending"], 1);
+    assert_eq!(state["recent"][1]["result"], "success");
+    assert!(matches!(begin(&m, &c, "refused").await, Err(Stopped)));
+    finish(&m, second, Ok(()), Duration::ZERO, false).await;
+    assert_eq!(recover_acceptance(&m).await, Recovery::Resumed);
+    assert_eq!(command_status(&m).await.unwrap()["enabled"], true);
+
+    // 受付の INSERT が、書けたのに失敗と見えた行。人か再起動が片付けるまで待つ。
+    sqlx::query(
+        "INSERT INTO hub_db_audit(category,actor,action,correlation_id,result,resend)
+        VALUES('command','db_key','execute','lost','pending','automatic')",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    fail_acceptance(&m, &c).await;
+    fix_audit(&db).await;
+    for _ in 0..2 {
+        assert_eq!(
+            recover_acceptance(&m).await,
+            Recovery::Waiting { in_flight: false }
+        );
+    }
+    assert_eq!(command_status(&m).await.unwrap()["enabled"], false);
+    let (m, resumed) = restart(&m).await;
+    assert_eq!(resumed, Ok(true));
+    begin(&m, &c, "batch-3").await.unwrap();
+}
+
+#[tokio::test]
+async fn recovery_leaves_what_needs_a_person() {
+    for halted in [true, false] {
+        let (m, c) = setup_automatic().await;
+        let db = m.pool();
+        fail_acceptance(&m, &c).await;
+        fix_audit(&db).await;
+        if halted {
+            m.command_halted.store(true, Ordering::SeqCst);
+        } else {
+            sqlx::raw_sql(
+                "INSERT INTO hub_db_audit(category,actor,action,correlation_id,result,held)
+                    VALUES('command','admin','external_report','batch-1','unknown',1);
+                 INSERT INTO hub_db_investigations(audit_id,correlation_id,opened_by)
+                    SELECT max(id),'batch-1','admin' FROM hub_db_audit",
+            )
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+        assert_eq!(recover_acceptance(&m).await, Recovery::Saved);
+        assert_eq!(m.command_halted.load(Ordering::SeqCst), halted);
+        expect_stopped_without_mark(&m, &c).await;
+        assert!(!saved_mark(&m).await);
+        assert_eq!(command_status(&m).await.unwrap()["stopUnsaved"], false);
+        let (m, resumed) = restart(&m).await;
+        assert_eq!(resumed, Ok(false));
+        expect_stopped_without_mark(&m, &c).await;
+    }
+}
+
+#[tokio::test]
+async fn a_startup_failure_clears_but_does_not_resume() {
+    for unreadable in [false, true] {
+        let (m, c) = setup_automatic().await;
+        let db = m.pool();
+        recover_commands(&db).await.unwrap();
+        let m = manager(db.clone());
+        let rename = |from: &str, to: &str| {
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                "ALTER TABLE {from} RENAME TO {to}"
+            )))
+            .execute(&db)
+        };
+        if unreadable {
+            rename("hub_db_command_control", "hidden").await.unwrap();
+        } else {
+            break_audit(&db).await;
+        }
+        assert_eq!(resume_commands_at_startup(&m).await, Err(Error::Storage));
+        // 読めない・書けない間は復旧できず、表示の印も変わらない。
+        let before = command_status(&m).await.unwrap()["autoResume"].clone();
+        assert_eq!(before, !unreadable);
+        assert_eq!(recover_acceptance(&m).await, Recovery::Failed);
+        assert_eq!(command_status(&m).await.unwrap()["autoResume"], before);
+        if unreadable {
+            rename("hidden", "hub_db_command_control").await.unwrap();
+        } else {
+            fix_audit(&db).await;
+        }
+        assert_eq!(recover_acceptance(&m).await, Recovery::Saved);
+        assert!(matches!(begin(&m, &c, "refused").await, Err(Stopped)));
+        let state = command_status(&m).await.unwrap();
+        assert_eq!(state["auditFailed"], false);
+        assert_eq!(state["enabled"], false);
+        // 読めなかった印を消さず、読み直して表示する。
+        assert_eq!(state["autoResume"], true);
+        assert!(saved_mark(&m).await);
+        let (_, resumed) = restart(&m).await;
+        assert_eq!(resumed, Ok(true));
+    }
+}
+
+/// 調査中の案件があり、DB の印が残ったまま、起動時の印の読取りだけが失敗した状態。
+async fn marked_with_open_case() -> (Arc<CollectorManager>, Command, i64) {
+    let (m, c) = setup_automatic().await;
+    let db = m.pool();
+    sqlx::raw_sql(
+        "INSERT INTO hub_db_audit(category,actor,action,correlation_id,result,held)
+            VALUES('command','admin','external_report','batch-1','unknown',1);
+         INSERT INTO hub_db_investigations(audit_id,correlation_id,opened_by)
+            SELECT max(id),'batch-1','admin' FROM hub_db_audit",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let case = sqlx::query_scalar("SELECT max(id) FROM hub_db_investigations")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    recover_commands(&db).await.unwrap();
+    let m = manager(db.clone());
+    sqlx::raw_sql("ALTER TABLE hub_db_command_control RENAME TO hidden")
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(resume_commands_at_startup(&m).await, Err(Error::Storage));
+    sqlx::raw_sql("ALTER TABLE hidden RENAME TO hub_db_command_control")
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(saved_mark(&m).await);
+    (m, c, case)
+}
+
+#[tokio::test]
+async fn an_open_case_never_leaves_the_mark_to_resume() {
+    for close_first in [false, true] {
+        let (m, c, case) = marked_with_open_case().await;
+        let close = || close_investigation(&m, "admin", case, resolution(false));
+        if close_first {
+            close().await.unwrap();
+            assert!(!saved_mark(&m).await);
+        }
+        assert_eq!(recover_acceptance(&m).await, Recovery::Saved);
+        expect_stopped_without_mark(&m, &c).await;
+        assert!(!saved_mark(&m).await);
+        assert_eq!(command_status(&m).await.unwrap()["stopUnsaved"], false);
+        if !close_first {
+            assert_eq!(hub_actions(&m).await, ["command_stop"]);
+            close().await.unwrap();
+        }
+        let (m, resumed) = restart(&m).await;
+        assert_eq!(resumed, Ok(false));
+        expect_stopped_without_mark(&m, &c).await;
+        resume(&m).await.unwrap();
+        begin(&m, &c, "batch-2").await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_refused_close_changes_nothing_and_a_failed_one_still_clears_the_mark() {
+    let (m, c, case) = marked_with_open_case().await;
+    let db = m.pool();
+    let mut invalid = resolution(false);
+    invalid.comparison = "other".into();
+    assert!(matches!(
+        close_investigation(&m, "admin", case, invalid).await,
+        Err(Error::Invalid(_))
+    ));
+    assert_eq!(
+        close_investigation(&m, "admin", case + 1, resolution(false)).await,
+        Err(Error::NotFound)
+    );
+    assert!(saved_mark(&m).await);
+    assert_eq!(command_status(&m).await.unwrap()["stopUnsaved"], false);
+    break_audit(&db).await;
+    assert_eq!(
+        close_investigation(&m, "admin", case, resolution(false)).await,
+        Err(Error::Storage)
+    );
+    assert_eq!(command_status(&m).await.unwrap()["stopUnsaved"], true);
+    fix_audit(&db).await;
+    assert_eq!(recover_acceptance(&m).await, Recovery::Saved);
+    expect_stopped_without_mark(&m, &c).await;
+    assert!(!saved_mark(&m).await);
+    assert_eq!(command_status(&m).await.unwrap()["stopUnsaved"], false);
+}
+
+#[tokio::test]
+async fn a_failed_resume_does_not_leave_the_mark() {
+    for auto_resume in [false, true] {
+        let (m, c) = setup_automatic().await;
+        let db = m.pool();
+        // 起動時の失敗で、前の印が DB に残ったまま停止している状態。
+        break_audit(&db).await;
+        let (m, resumed) = restart(&m).await;
+        assert_eq!(resumed, Err(Error::Storage));
+        fix_audit(&db).await;
+        assert_eq!(recover_acceptance(&m).await, Recovery::Saved);
+        assert!(saved_mark(&m).await);
+        break_audit(&db).await;
+        let mut input = acceptance(true);
+        input.auto_resume = auto_resume;
+        assert_eq!(
+            set_command_acceptance(&m, "admin", input).await,
+            Err(Error::Storage)
+        );
+        fix_audit(&db).await;
+        if auto_resume {
+            // COMMIT は成功していて、その応答だけが失われた場合の DB。
+            sqlx::query("UPDATE hub_db_command_control SET enabled=1,auto_resume=1")
+                .execute(&db)
+                .await
+                .unwrap();
+        }
+        assert!(saved_mark(&m).await);
+        assert_eq!(command_status(&m).await.unwrap()["stopUnsaved"], true);
+        assert_eq!(recover_acceptance(&m).await, Recovery::Saved);
+        expect_stopped_without_mark(&m, &c).await;
+        assert!(!saved_mark(&m).await);
+        assert_eq!(command_status(&m).await.unwrap()["stopUnsaved"], false);
+        let (m, resumed) = restart(&m).await;
+        assert_eq!(resumed, Ok(false));
+        expect_stopped_without_mark(&m, &c).await;
+        resume_with_mark(&m).await;
+    }
+}
+
+#[test]
+fn recovery_backs_off_and_does_not_restart_the_interval_on_a_relapse() {
+    let seconds = Duration::from_secs;
+    let mut backoff = Backoff::new(seconds(5), seconds(60));
+    let start = Instant::now();
+    assert_eq!(backoff.woken(start), seconds(5));
+    for next in [10, 20] {
+        assert_eq!(backoff.after(Recovery::Failed, start), Some(seconds(next)));
+    }
+    // 登録の終わりを待つだけなら 5 秒ごと。残った行を待つなら延ばす。
+    let waiting = |in_flight| Recovery::Waiting { in_flight };
+    assert_eq!(backoff.after(waiting(true), start), Some(seconds(5)));
+    for next in [40, 60, 60] {
+        assert_eq!(backoff.after(waiting(false), start), Some(seconds(next)));
+    }
+    assert_eq!(backoff.after(Recovery::Resumed, start), None);
+    assert_eq!(backoff.woken(start + seconds(59)), seconds(60));
+    assert_eq!(backoff.after(Recovery::Idle, start + seconds(59)), None);
+    assert_eq!(backoff.woken(start + seconds(60)), seconds(5));
+    // 直ってはすぐ壊れるのを繰り返すと、復帰のたびに延びる。
+    let mut now = start + seconds(60);
+    for next in [10, 20, 40, 60, 60] {
+        assert_eq!(backoff.after(Recovery::Saved, now), None);
+        now += seconds(1);
+        assert_eq!(backoff.woken(now), seconds(next));
+    }
+}
+
+async fn until_enabled(m: &CollectorManager) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while command_status(m).await.unwrap()["enabled"] != true {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("復帰しない");
+}
+
+#[tokio::test]
+async fn the_recovery_task_wakes_retries_and_stops() {
+    let (m, c) = setup_automatic().await;
+    let db = m.pool();
+    // 始める前の障害の合図も失われない。
+    fail_acceptance(&m, &c).await;
+    let short = Duration::from_millis(5);
+    let mut task = spawn_recovery_every(m.clone(), Backoff::new(short, short * 4));
+    fix_audit(&db).await;
+    until_enabled(&m).await;
+    // 動いている間の障害でも起きる。
+    fail_acceptance(&m, &c).await;
+    fix_audit(&db).await;
+    until_enabled(&m).await;
+    assert!(task.stop_and_join(Duration::from_secs(30)).await);
+
+    // 待ちの途中でも合図で止まり、止めた後は戻さない。
+    fail_acceptance(&m, &c).await;
+    fix_audit(&db).await;
+    let long = Duration::from_secs(3600);
+    let mut task = spawn_recovery_every(m.clone(), Backoff::new(long, long));
+    assert!(task.stop_and_join(Duration::from_secs(30)).await);
+    assert_eq!(command_status(&m).await.unwrap()["enabled"], false);
 }
 
 /// 0129 までの設定 DB を更新しても、受付は止まったまま、残った登録は人が調べる。

@@ -6,22 +6,30 @@ use crate::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::{Row, SqliteConnection, SqlitePool};
-use std::{sync::atomic::Ordering, time::Duration};
+use std::{
+    sync::{atomic::Ordering, Arc},
+    time::Duration,
+};
+use tokio::sync::Notify;
 use utoipa::ToSchema;
 
 #[derive(Default)]
 pub(crate) struct CommandState {
     pub(super) enabled: bool,
     pub(super) epoch: u64,
-    in_flight: usize,
+    pub(super) in_flight: usize,
     /// 自動で戻してよいかの印（#1710）。受付と同じくメモリの値を正とする。
-    auto_resume: bool,
+    pub(super) auto_resume: bool,
     /// 人の確認が要る停止を、まだ DB に保存できていない。
-    stop_unsaved: bool,
-    audit_failed: bool,
+    pub(super) stop_unsaved: bool,
+    pub(super) audit_failed: bool,
+    /// 監査の障害の直前は受付中だったので、直ったら戻す（`auto_resume` があるときだけ）。
+    pub(super) resume_after_failure: bool,
+    /// 復帰の常駐の処理を起こす。1 回分の合図が残るので、待っていない間の分も失われない。
+    pub(super) wake: Arc<Notify>,
     last_audit_failure_at: Option<String>,
     // DB 障害後に再試行するのは監査の UPDATE のみ。要求の業務値は保持しない。
-    retry: Vec<Completion>,
+    pub(super) retry: Vec<Completion>,
 }
 
 impl CommandState {
@@ -31,21 +39,30 @@ impl CommandState {
     }
     /// 人の確認が要る停止。要求が途中で捨てられても止まったままになるよう、
     /// 最初の DB の await の前に呼び、保存できたら [`Self::stop_saved`] を呼ぶ。
-    fn stop_for_review(&mut self) {
+    pub(super) fn stop_for_review(&mut self) {
         self.stop();
         self.auto_resume = false;
+        self.resume_after_failure = false;
         self.stop_unsaved = true;
+        self.wake.notify_one();
     }
-    fn stop_saved(&mut self) {
+    pub(super) fn stop_saved(&mut self) {
         self.stop_unsaved = false;
     }
     /// 監査の障害による停止。人の確認が要る停止ではないので、自動で戻す印は変えない。
     fn failure(&mut self) {
+        self.resume_after_failure |= self.enabled;
         self.stop();
         self.audit_failed = true;
+        self.note_failure_time();
+        self.wake.notify_one();
+        crate::hub_log::log_err_line(
+            "banto-hub: DB 登録の監査に失敗しました。登録受付を停止します",
+        );
+    }
+    pub(super) fn note_failure_time(&mut self) {
         self.last_audit_failure_at =
             Some(chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string());
-        eprintln!("banto-hub: DB 登録の監査に失敗しました。登録受付を停止します");
     }
 }
 
@@ -57,8 +74,8 @@ pub(crate) struct AcceptanceInput {
     pub transactions_ended: bool,
     #[serde(default)]
     pub replay_prevented: bool,
-    /// Hub の再起動の後も受付を続ける（#1710）。`enabled: true` のときだけ指定でき、
-    /// 省略は false（起動のたびに停止）。
+    /// Hub の再起動の後と、監査の障害が直った後に、受付を自動で戻す（#1710）。
+    /// `enabled: true` のときだけ指定でき、省略は false（どちらも停止のまま）。
     #[serde(default)]
     pub auto_resume: bool,
 }
@@ -113,7 +130,8 @@ pub(crate) async fn recover_commands(pool: &SqlitePool) -> Result<(), sqlx::Erro
 
 /// 起動時の判定（#1710）。製品の起動の手順が、待受を開く前に 1 回だけ呼ぶ。
 /// 印「自動で戻す」が無ければ `Ok(false)`、受付を戻したら `Ok(true)`。
-/// 失敗したら停止のままで、起動は続ける。
+/// 失敗したら停止のままで、起動は続ける。障害の直前が受付中だったわけではないので、監査が
+/// 直っても自動では戻さない（[`super::recovery`] は `auditFailed` を晴らすだけ）。
 /// 調査中などがあれば、調査を閉じて再起動しただけで戻らないように、停止のまま印も
 /// 外して保存する（`Err(Conflict)`）。保存できなければ `stopUnsaved` が立ったままになる。
 pub(crate) async fn resume_commands_at_startup(manager: &CollectorManager) -> Result<bool, Error> {
@@ -178,7 +196,7 @@ pub(super) async fn begin(
     })
 }
 
-struct Completion {
+pub(super) struct Completion {
     id: i64,
     result: Outcome,
     elapsed: i64,
@@ -188,7 +206,7 @@ struct Completion {
 }
 
 impl Completion {
-    async fn save(&self, db: &mut SqliteConnection) -> Result<(), sqlx::Error> {
+    pub(super) async fn save(&self, db: &mut SqliteConnection) -> Result<(), sqlx::Error> {
         let changed = sqlx::query(
             "UPDATE hub_db_audit SET result=?,reason=?,held=?,elapsed_ms=?,row_count=?,content=?,unknown_reply=?
             WHERE id=? AND category='command' AND result='pending'",
@@ -268,7 +286,7 @@ pub(super) async fn finish(
     state.in_flight -= 1;
 }
 
-async fn unfinished(db: &mut SqliteConnection) -> Result<(i64, i64), sqlx::Error> {
+pub(super) async fn unfinished(db: &mut SqliteConnection) -> Result<(i64, i64), sqlx::Error> {
     sqlx::query_as(
         "SELECT (SELECT count(*) FROM hub_db_audit WHERE category='command' AND result='pending'),
         (SELECT count(*) FROM hub_db_investigations WHERE closed_at IS NULL)",
@@ -333,6 +351,12 @@ pub(crate) async fn set_command_acceptance(
     .await;
     if let Err(e) = result {
         if e == Error::Storage {
+            // 再開の失敗では、DB に「自動で戻す」の印が残りうる（古い印が残っている、または
+            // COMMIT だけが成功している）。人には失敗と見せるので、今回の指定に関わらず、
+            // 再起動で戻らないように 0 を書き直させる。停止は先に `stop_for_review` 済み。
+            if input.enabled {
+                state.stop_for_review()
+            }
             state.failure()
         }
         return Err(e);
@@ -341,6 +365,7 @@ pub(crate) async fn set_command_acceptance(
     state.audit_failed = false;
     state.enabled = input.enabled;
     state.auto_resume = input.auto_resume;
+    state.resume_after_failure = false;
     state.stop_saved();
     if input.enabled {
         manager.command_halted.store(false, Ordering::SeqCst)
@@ -425,6 +450,7 @@ pub(crate) async fn open_investigation(
         state.enabled,
         state.epoch,
         state.auto_resume,
+        state.resume_after_failure,
         state.stop_unsaved,
     );
     state.stop_for_review();
@@ -439,6 +465,7 @@ pub(crate) async fn open_investigation(
                 state.enabled,
                 state.epoch,
                 state.auto_resume,
+                state.resume_after_failure,
                 state.stop_unsaved,
             ) = before;
             return Err(e);
@@ -560,7 +587,7 @@ pub(crate) async fn close_investigation(
     id: i64,
     input: ResolutionInput,
 ) -> Result<Value, Error> {
-    let state = manager.command_state.lock().await;
+    let mut state = manager.command_state.lock().await;
     if state.enabled || state.in_flight != 0 || !input.transactions_ended {
         return Err(Error::Conflict);
     }
@@ -594,6 +621,12 @@ pub(crate) async fn close_investigation(
             "保存判定と照合区分、根拠を確認してください".into(),
         ));
     }
+    // 復旧や起動時の判定が調査を見る前に閉じると、印が残って再起動で受付が戻るので、
+    // ここでも外す。
+    state.stop_for_review();
+    sqlx::query("UPDATE hub_db_command_control SET enabled=0,auto_resume=0")
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("UPDATE hub_db_investigations SET closed_at=datetime('now'),closed_by=?,resolution=?,comparison=?,evidence=? WHERE id=?")
         .bind(actor).bind(input.resolution).bind(input.comparison).bind(input.evidence).bind(id).execute(&mut *tx).await?;
     sqlx::query("UPDATE hub_db_audit SET held=0,closed_at=datetime('now') WHERE id=?")
@@ -611,6 +644,7 @@ pub(crate) async fn close_investigation(
     )
     .await?;
     tx.commit().await?;
+    state.stop_saved();
     drop(state);
     command_status(manager).await
 }
