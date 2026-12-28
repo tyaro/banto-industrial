@@ -292,7 +292,10 @@ export function createHubRoutes(registry: HubRegistry = new HubRegistry()): Demo
 					port: 4840,
 					endpointPath: '/',
 					namespaceUri: 'urn:banto:opcua:tags',
-					advertisedHost: null
+					advertisedHost: null,
+					secureEndpoint: true,
+					signOnlyEndpoint: false,
+					plainEndpoint: false
 				} satisfies OpcUaSettings)
 		},
 
