@@ -911,7 +911,8 @@ async fn opcua_settings_put(
     Ok(Json(applied).into_response())
 }
 
-/// HubRuntime から共通 publisher を渡す管理系の追加ルーター。
+/// HubRuntime から共通 publisher を渡す管理系の追加ルーター（設定・状態と、証明書の
+/// `/api/opcua-certificates`）。設定の保存と証明書の変更は、同じ書込みの鍵で 1 つずつにする。
 pub(crate) fn opcua_settings_router(
     manager: Arc<CollectorManager>,
     publisher: Arc<crate::opcua::OpcUaPublisher>,
@@ -919,28 +920,43 @@ pub(crate) fn opcua_settings_router(
     auth: AuthState,
     events: broadcast::Sender<ServerEvent>,
 ) -> Router {
+    let write_lock = Arc::new(AsyncMutex::new(()));
+    let certificates = super::opcua_certificates::routes(
+        manager.clone(),
+        publisher.clone(),
+        audit.clone(),
+        events.clone(),
+        write_lock.clone(),
+    );
     let state = OpcUaSettingsAdminState {
         manager,
         publisher,
         audit: audit.clone(),
         events,
-        write_lock: Arc::new(AsyncMutex::new(())),
+        write_lock,
     };
-    Router::new()
+    let settings = Router::new()
         .route(
             "/api/opcua-settings",
             get(opcua_settings_get).put(opcua_settings_put),
         )
         .route("/api/opcua-status", get(opcua_status_get))
-        .with_state(state)
-        .layer(middleware::from_fn_with_state(
+        .with_state(state);
+    let admin_only = |routes: Router, resource: &'static str| {
+        routes.layer(middleware::from_fn_with_state(
             SessionRoleGuard {
                 auth: auth.clone(),
                 min: Role::Admin,
-                resource: "opcua_settings",
-                audit,
+                resource,
+                audit: audit.clone(),
             },
             require_session_role,
+        ))
+    };
+    admin_only(settings, "opcua_settings")
+        .merge(admin_only(
+            certificates,
+            super::opcua_certificates::RESOURCE,
         ))
         .layer(middleware::from_fn_with_state(
             AuthGate {

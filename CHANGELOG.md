@@ -17,7 +17,8 @@ banto-industrial のリリースノート。日付は JST。バージョンは [
 - DB Command の定義に `resend: "automatic"`（無人の送り直しを認める。省略は `manual`）を指定できます。この定義では全列に `SELECT` 権限が要り、重複のときに中身が同じか（`content`: `match` / `mismatch` / `unverified`）を返して監査に残します。`schema` の応答に `resend` が加わります（[契約](docs/hub/db-resources-design.md)、#1710）。
 - `resend: "automatic"` の定義の登録が結果不明になっても、登録受付を止めず、調査も起こしません。監査には後で分かった結果と「応答は結果不明」の印を残し、`GET /api/db-command-acceptance` に定義ごとの件数（`unknownReplies`）と、最近の登録ごとの印（`unknownReply`）を返します。`manual` の定義の結果不明は、今までどおり Hub 全体の登録受付を止めます。管理画面のバッチ登録の定義で「無人の送り直し」を選べ、受付の画面に定義ごとの結果不明の件数が出ます。**選ぶ前に、利用側のアプリが守る条件と切り替えの手順を確かめてください**（[運用ガイド](docs/hub/banto-hub-operations.md#無人の送り直しを認める)、[設計](docs/hub/db-command-unattended-design.md)、#1710）。
 - 登録受付を再開するとき、管理画面の「自動で戻す」（API は `autoResume: true`）で、Hub の再起動の後と、監査の書込みの障害が直った後に、受付を自動で戻すように選べます。省くと今までどおり、どちらの後も止まったままです。障害の間は、Hub が 5〜60 秒の間隔で同じ要求の監査だけを書き直します（登録はやり直しません）。更新した環境も止まったままです。管理者の停止、応答喪失の報告、`manual` の結果不明でこの選択は外れ、管理者が改めて再開するまで戻りません。停止を設定 DB に保存できていない間は `stopUnsaved` が立ち、Hub が保存し直します。その前に Hub が再起動すると受付が戻ることがあります。確実に止める手順と、設定 DB を控えから戻すときの手順は[運用ガイド](docs/hub/banto-hub-operations.md#確実に止める)にあります（#1710）。
-- OPC UA サーバーで、署名と暗号化をしたエンドポイントを開けます。`GET`/`PUT /api/opcua-settings` に `secureEndpoint`・`signOnlyEndpoint`・`plainEndpoint` が加わりました。更新の前から OPC UA を有効にしていた Hub は、平文・匿名の接続だけのまま変わりません。**相手の証明書を信頼する API と画面はまだ無いので、暗号化した接続は、相手の証明書を信頼するまでつながりません**（[設計](docs/hub/opcua-security-design.md)、#1017）。
+- OPC UA サーバーで、署名と暗号化をしたエンドポイントを開けます。`GET`/`PUT /api/opcua-settings` に `secureEndpoint`・`signOnlyEndpoint`・`plainEndpoint` が加わりました。更新の前から OPC UA を有効にしていた Hub は、平文・匿名の接続だけのまま変わりません。**暗号化した接続は、相手の証明書を信頼するまでつながりません**（[設計](docs/hub/opcua-security-design.md)、#1017）。
+- OPC UA サーバーの証明書を管理する API（`/api/opcua-certificates`、管理者のセッションだけ）を足しました。つないできた相手の証明書の一覧・取り込み・信頼・拒否・削除と、Hub の証明書のダウンロード・作り直しができます。**信頼をやめるとサーバーを起動し直し、全部の接続をいったん切ります**。断った相手は、一覧から押し出されても、Hub を再起動しても断ったままです。管理画面はまだありません（[手順](docs/hub/banto-hub-operations.md#22-opc-ua-の鍵と証明書)、#1017）。
 
 変更
 

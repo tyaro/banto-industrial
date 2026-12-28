@@ -2,6 +2,7 @@ DELETE /api/api-keys/{id}
 DELETE /api/collection-groups/{id}
 DELETE /api/db-keys/{id}
 DELETE /api/db-resources/{id}
+DELETE /api/opcua-certificates/{thumbprint}
 DELETE /api/plc-connections/{id}
 DELETE /api/sink/groups/{id}
 DELETE /api/tags/{id}
@@ -31,6 +32,8 @@ GET /api/local-admin/status
 GET /api/log-feed
 GET /api/mqtt-retain-deletions
 GET /api/mqtt-settings
+GET /api/opcua-certificates
+GET /api/opcua-certificates/own
 GET /api/opcua-settings
 GET /api/opcua-status
 GET /api/pending-changes
@@ -99,6 +102,10 @@ POST /api/db-resources/{id}/disable
 POST /api/db-resources/{id}/validate
 POST /api/local-admin/lock-down
 POST /api/mqtt-retain-deletions/{id}/discard
+POST /api/opcua-certificates
+POST /api/opcua-certificates/own/regenerate
+POST /api/opcua-certificates/{thumbprint}/reject
+POST /api/opcua-certificates/{thumbprint}/trust
 POST /api/pending-changes/{id}/apply
 POST /api/pending-changes/{id}/cancel
 POST /api/pending-changes/{id}/requeue

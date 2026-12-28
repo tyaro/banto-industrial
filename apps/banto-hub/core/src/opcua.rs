@@ -29,9 +29,9 @@
 //!   `OpcUaServer::start` は中で同期の `builder.build`・RSA 鍵の生成
 //!   （`create_sample_keypair`）を行う。そのまま worker の上で走らせると、
 //!   worker が 1 本の runtime では鍵の生成の間、PUT の応答も状態の GET も
-//!   進まない。本番の starter は `spawn_blocking` の中で
-//!   `Handle::block_on` して blocking 用のスレッドで実行する。listener の
-//!   タスクは `Handle` の runtime（Hub の runtime）に spawn される。
+//!   進まない。本番の starter は `spawn_blocking` の中で `block_on` して
+//!   blocking 用のスレッドで実行する。listener のタスクは OPC UA 専用の
+//!   runtime（下の「接続を必ず切る」）に spawn される。
 //! - **panic しても `starting` に残さない**: 起動タスクが panic したら、
 //!   世代が最新のときは `failed`（理由つき）にする。`initialize` の起動の
 //!   待ちには、ハングを検出するための有限の上限（[`SETTLE_LIMIT`]）がある。
@@ -58,6 +58,23 @@
 //!   banto-opcua には握ったハンドルの本当のパスを渡す。握った木は listener が動いている間
 //!   持ち、止めたら（無効化・再設定・終了・古い起動の後始末）listener を止めてから離す。
 //!   無効の間は握らない。デスクトップ・コンソールは今まで通りパスのまま。
+//!
+//! ## 信頼をやめたときの切断と、証明書の作り直し（#1017、opcua-security-design §3.2・§3.4）
+//!
+//! 証明書の API（[`crate::opcua_certificates`]）が使う口。
+//! - [`OpcUaPublisher::restart`] は、同じ設定でもサーバーを止めて起動し直す。信頼の一覧は
+//!   接続のときにしか見られないので、信頼を外したことを保存した**後に**呼び、今の接続を全部切る。
+//!   世代を進めるので、起動の途中だった古い回が開いた接続も捨てられる。起動し直しに失敗したら
+//!   止まったまま（`failed`）で、古い listener には戻さない。
+//! - [`OpcUaPublisher::regenerate`] は、listener を止めて前の起動の後始末が終わってから鍵と
+//!   証明書を作り直し、続けて起動する。起動タスクの鎖の中で行うので、作り直しの途中の組を
+//!   別の起動が読まない。組の状態が分からない失敗のときは起動しない。
+//! - 起動のたびに、サーバーを開く前に、管理者が断った証明書（DB）を信頼の一覧から外す
+//!   （[`crate::opcua_certificates::CertificateGate::enforce`]）。外せなければ起動しない。
+//! - **接続を必ず切る**: サーバーは専用の tokio runtime（[`ServerRuntime`]）で動かし、止める
+//!   ときは [`STOP_LIMIT`] まで普通に閉じるのを待ってから runtime ごと終わらせる。
+//!   async-opcua の停止は、接続ごとに残りの応答を送り終えるのを待つので、受け取らない相手が
+//!   1 つあると終わらず、その接続も残るため。
 
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
@@ -79,6 +96,8 @@ use tokio::task::JoinHandle;
 
 use crate::hub::{read_current_view, CollectorManager, CurrentView, Route, TagEntry};
 use crate::hub_log::log_err_line;
+use crate::opcua_certificates::CertificateGate;
+use crate::opcua_pki::PkiPlace;
 use crate::settings::OpcUaSettings;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -86,6 +105,9 @@ const POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// `initialize` が listener の起動の結果を待つ上限（ハング検出用）。超えたら
 /// 警告の行を出して Hub の起動を続ける（状態は `starting` のまま見える）。
 const SETTLE_LIMIT: Duration = Duration::from_secs(120);
+
+/// listener と接続が普通に閉じるのを待つ上限。超えたら接続を強制的に切る。
+const STOP_LIMIT: Duration = Duration::from_secs(3);
 
 /// listener の状態（#634）。`snake_case` で状態の API に出す。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -153,11 +175,106 @@ impl OpcUaStatus {
 type Starter =
     Arc<dyn Fn(ServerConfig) -> BoxFuture<'static, Result<Started, String>> + Send + Sync>;
 
-/// 起動できた listener と、サービスで握った鍵と証明書の置き場の木（#623 PR6。
-/// [`crate::opcua_pki::pin`]）。置き場の木は listener と一緒に持ち、止めたら離す。
+/// 起動できた listener と、それが動く runtime、サービスで握った鍵と証明書の置き場の木
+/// （#623 PR6。[`crate::opcua_pki::pin`]）。置き場の木は listener と一緒に持ち、止めたら離す。
 struct Started {
     server: RunningServer,
+    runtime: ServerRuntime,
     pki_pin: Option<crate::opcua_pki::PkiPin>,
+}
+
+/// OPC UA サーバー（listener と接続のタスク）だけの runtime。止めるときに接続を必ず切るために
+/// Hub の runtime と分ける（モジュール doc「接続を必ず切る」）。
+struct ServerRuntime(Option<tokio::runtime::Runtime>);
+
+impl ServerRuntime {
+    fn new() -> Result<Self, String> {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("hub-opcua")
+            .enable_all()
+            .build()
+            .map(|runtime| Self(Some(runtime)))
+            .map_err(|err| format!("OPC UA のスレッドを作れません: {err}"))
+    }
+
+    fn block_on<F: std::future::Future>(&self, future: F) -> F::Output {
+        self.0
+            .as_ref()
+            .expect("runtime は stop で消費するまである")
+            .block_on(future)
+    }
+
+    /// 残っているタスク（接続）を捨てて、スレッドが終わるまで待つ。
+    async fn stop(mut self) {
+        if let Some(runtime) = self.0.take() {
+            let _ = tokio::task::spawn_blocking(move || runtime.shutdown_timeout(STOP_LIMIT)).await;
+        }
+    }
+}
+
+impl Drop for ServerRuntime {
+    fn drop(&mut self) {
+        // async の中で runtime をそのまま落とすと panic するので、待たずに終わらせる。
+        if let Some(runtime) = self.0.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+
+/// listener を止め、全部の接続を切る。
+async fn stop_server(server: RunningServer, runtime: ServerRuntime) {
+    match tokio::time::timeout(STOP_LIMIT, server.shutdown()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => log_err_line(&format!("banto-hub: OPC UA の停止に失敗しました: {err}")),
+        Err(_) => log_err_line("banto-hub: OPC UA の接続の一部が閉じないので、強制的に切ります"),
+    }
+    runtime.stop().await;
+}
+
+/// 鍵と証明書を作り直す関数。本番は [`crate::opcua_certificates::regenerate`]。
+pub(crate) type Regenerator =
+    Arc<dyn Fn(ServerConfig) -> BoxFuture<'static, RegenerateOutcome> + Send + Sync>;
+
+/// 作り直しの結果。理由には絶対パスを入れない。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RegenerateOutcome {
+    /// 新しい組に置き換えた。
+    Regenerated,
+    /// 失敗したが、元の組はそのまま。
+    Unchanged(String),
+    /// 失敗し、鍵と証明書の組の状態が分からない。サーバーは起動しない。
+    Inconsistent(String),
+}
+
+/// [`OpcUaPublisher::regenerate`] を受け付けたか。
+pub(crate) enum Regeneration {
+    /// 設定をまだ読んでいない（Hub の起動の途中）か、終了中。
+    NotReady,
+    /// 保存した設定が不正で、証明書に載せる名前を決められない。
+    InvalidSettings(String),
+    Started {
+        /// 作り直しの結果。タスクが異常終了したら `Err`。
+        outcome: tokio::sync::oneshot::Receiver<RegenerateOutcome>,
+        /// OPC UA が有効なら、続く起動の世代。
+        generation: Option<u64>,
+    },
+}
+
+/// 起動し直しの結果（[`OpcUaPublisher::wait_restart`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OpcUaRestartResult {
+    /// 動いていなかったので、起動し直していない。
+    NotRunning,
+    /// 起動し直した。
+    Running,
+    /// 起動に失敗し、止まったまま。
+    Failed,
+    /// まだ起動している。結果は `GET /api/opcua-status` に出る。
+    Starting,
+    /// 待つ間に、別の操作（設定の変更・終了など）が引き継いだ。前の接続は切れている。
+    Superseded,
 }
 
 /// 本番の starter。`OpcUaServer::start` の同期の処理（`builder.build`・
@@ -171,20 +288,29 @@ struct Started {
 /// `profile` は握った profile（フォルダの本当のパスと id）。その DACL で許可されている
 /// 利用者のうち、確かめ済みの記録にある（記録が無ければ利用者のアカウントに解決できる）
 /// ものも、置き場の許可リストに入る（[`crate::opcua_pki::prepare`]）。
-fn real_starter(profile: Option<crate::opcua_pki::PkiProfile>) -> Starter {
+///
+/// `gate` は、管理者が断った証明書の記録（`None` はテストだけ）。
+fn real_starter(
+    profile: Option<crate::opcua_pki::PkiProfile>,
+    gate: Option<CertificateGate>,
+) -> Starter {
     Arc::new(move |config| {
         let profile = profile.clone();
+        let gate = gate.clone();
         Box::pin(async move {
             let handle = tokio::runtime::Handle::current();
-            tokio::task::spawn_blocking(move || start_blocking(&handle, config, profile.as_ref()))
-                .await
-                .map_err(|err| format!("OPC UA の起動処理が異常終了しました: {err}"))?
+            tokio::task::spawn_blocking(move || {
+                start_blocking(&handle, config, profile.as_ref(), gate.as_ref())
+            })
+            .await
+            .map_err(|err| format!("OPC UA の起動処理が異常終了しました: {err}"))?
         })
     })
 }
 
 /// blocking 用のスレッドで行う起動の本体（置き場を握る（サービスだけ）→ 置き場の確かめ →
-/// `OpcUaServer::start`）。
+/// 断った証明書を信頼の一覧から外す → `OpcUaServer::start`）。`handle` は Hub の runtime
+/// （DB を読む）。
 ///
 /// サービス（`profile.pin` が `Some`）では、鍵を作る・読む前に置き場の木を握り
 /// （[`crate::opcua_pki::pin`]。#623 PR6）、banto-opcua には握ったハンドルの本当のパスを渡す。
@@ -193,24 +319,29 @@ fn start_blocking(
     handle: &tokio::runtime::Handle,
     mut config: ServerConfig,
     profile: Option<&crate::opcua_pki::PkiProfile>,
+    gate: Option<&CertificateGate>,
 ) -> Result<Started, String> {
     #[cfg(test)]
     start_gate::wait(config.port);
-    let pki_pin = match (&config.pki_dir, profile.and_then(|p| p.pin.as_ref())) {
-        (Some(_), Some(base)) => Some(crate::opcua_pki::pin(base)?),
-        _ => None,
-    };
-    if let Some(pin) = &pki_pin {
-        config.pki_dir = Some(pin.dir().to_path_buf());
+    let mut pki_pin = None;
+    if let Some(dir) = &config.pki_dir {
+        let opened = crate::opcua_pki::open(dir, profile)?;
+        if let Some(gate) = gate {
+            handle.block_on(gate.enforce(opened.dir()))?;
+        }
+        config.pki_dir = Some(opened.dir().to_path_buf());
+        pki_pin = opened.into_pin();
     }
     let pki_dir = config.pki_dir.clone();
-    if let Some(dir) = &pki_dir {
-        crate::opcua_pki::prepare(dir, profile)?;
-    }
-    let server = handle
+    let runtime = ServerRuntime::new()?;
+    let server = runtime
         .block_on(OpcUaServer::start(config))
         .map_err(|err| describe_start_error(&err, pki_dir.as_deref()))?;
-    Ok(Started { server, pki_pin })
+    Ok(Started {
+        server,
+        runtime,
+        pki_pin,
+    })
 }
 
 /// 起動の失敗の文言。`Error::Pki`（置き場・鍵と証明書の組を用意できない）には、
@@ -306,6 +437,8 @@ struct PublishedTag {
 
 struct Inner {
     server: Option<RunningServer>,
+    /// `server` が動く runtime。`server` と一緒に入れ、一緒に止める。
+    runtime: Option<ServerRuntime>,
     /// `server` と一緒に持つ、握った置き場の木（サービスだけ。#623 PR6）。`server` を止めて
     /// から離す。
     pki_pin: Option<crate::opcua_pki::PkiPin>,
@@ -330,9 +463,12 @@ pub struct OpcUaPublisher {
     /// 状態は `inner` のロックの下でだけ書く（世代の判定と同じ順序に乗せる）。
     status: watch::Sender<OpcUaStatus>,
     starter: Starter,
+    regenerator: Regenerator,
     /// 鍵と証明書の置き場（[`crate::opcua_pki`]）。`None` は起動のたびの一時 PKI
     /// （テストだけ）。
-    pki_dir: Option<PathBuf>,
+    place: Option<PkiPlace>,
+    /// 管理者が断った証明書の記録（起動のときと、証明書の API が使う）。
+    gate: CertificateGate,
 }
 
 impl OpcUaPublisher {
@@ -346,18 +482,32 @@ impl OpcUaPublisher {
         pki_dir: PathBuf,
         profile: Option<crate::opcua_pki::PkiProfile>,
     ) -> Arc<Self> {
-        Self::with_starter(manager, real_starter(profile), Some(pki_dir))
+        let gate = CertificateGate::new(manager.pool());
+        let place = PkiPlace {
+            dir: pki_dir,
+            profile: profile.clone(),
+        };
+        Self::with_starter(
+            manager,
+            real_starter(profile, Some(gate.clone())),
+            crate::opcua_certificates::regenerator(place.clone()),
+            Some(place),
+            gate,
+        )
     }
 
     fn with_starter(
         manager: Arc<CollectorManager>,
         starter: Starter,
-        pki_dir: Option<PathBuf>,
+        regenerator: Regenerator,
+        place: Option<PkiPlace>,
+        gate: CertificateGate,
     ) -> Arc<Self> {
         Arc::new(Self {
             manager,
             inner: Mutex::new(Inner {
                 server: None,
+                runtime: None,
                 pki_pin: None,
                 tags: HashMap::new(),
                 settings: None,
@@ -370,8 +520,20 @@ impl OpcUaPublisher {
             }),
             status: watch::channel(OpcUaStatus::stopped(0)).0,
             starter,
-            pki_dir,
+            regenerator,
+            place,
+            gate,
         })
+    }
+
+    /// 鍵と証明書の置き場（証明書の API が、サーバーと同じ決まりで使う）。
+    pub(crate) fn place(&self) -> Option<&PkiPlace> {
+        self.place.as_ref()
+    }
+
+    /// 管理者が断った証明書の記録。
+    pub(crate) fn gate(&self) -> &CertificateGate {
+        &self.gate
     }
 
     /// 今の listener の状態（`GET /api/opcua-status`）。
@@ -435,37 +597,178 @@ impl OpcUaPublisher {
                 return;
             }
         }
+        self.begin_start(&mut inner, settings).await;
+    }
+
+    /// 世代を進め、動いている listener を止めて、`settings` で起動を始める（`inner` のロックの
+    /// 下で。起動の完了は待たない）。進めた世代を返す。
+    async fn begin_start(self: &Arc<Self>, inner: &mut Inner, settings: &OpcUaSettings) -> u64 {
         inner.generation += 1;
         let generation = inner.generation;
-        Self::stop_listener(&mut inner).await;
+        Self::stop_listener(inner).await;
         inner.settings = Some(settings.clone());
         if !settings.enabled {
             self.status.send_replace(OpcUaStatus::stopped(generation));
-            return;
+            return generation;
         }
-        let config = match server_config(settings, self.pki_dir.as_deref()) {
+        let config = match self.config_for(settings) {
             Ok(config) => config,
             Err(reason) => {
                 log_err_line(&format!("banto-hub: OPC UA を起動しません: {reason}"));
                 self.status
                     .send_replace(OpcUaStatus::failed(generation, reason));
-                return;
+                return generation;
             }
         };
         self.status.send_replace(OpcUaStatus::starting(generation));
         let previous = inner.start_task.take();
         let publisher = self.clone();
-        inner.start_task = Some(tokio::spawn(async move {
-            let outcome =
-                AssertUnwindSafe(publisher.clone().run_start(generation, config, previous))
-                    .catch_unwind()
-                    .await;
-            if let Err(panic) = outcome {
-                publisher
-                    .fail_after_panic(generation, panic_message(&*panic))
-                    .await;
+        inner.start_task = Some(tokio::spawn(self.clone().guarded(generation, async move {
+            publisher.run_start(generation, config, previous).await;
+        })));
+        generation
+    }
+
+    fn config_for(&self, settings: &OpcUaSettings) -> Result<ServerConfig, String> {
+        server_config(
+            settings,
+            self.place.as_ref().map(|place| place.dir.as_path()),
+        )
+    }
+
+    /// 起動タスクを走らせ、panic したら [`Self::fail_after_panic`] で終える。
+    async fn guarded(
+        self: Arc<Self>,
+        generation: u64,
+        task: impl std::future::Future<Output = ()> + Send + 'static,
+    ) {
+        if let Err(panic) = AssertUnwindSafe(task).catch_unwind().await {
+            self.fail_after_panic(generation, panic_message(&*panic))
+                .await;
+        }
+    }
+
+    /// 起動中か起動済みなら、今の設定のまま止めて起動し直し、全部の接続を切る（モジュール doc
+    /// 「信頼をやめたときの切断」）。戻ったときには前の listener と接続は無い（起動の途中だった
+    /// 回は、終わりしだい捨てられる）。始めた起動の世代を返す。結果は [`Self::wait_restart`]。
+    ///
+    /// 止まっている・失敗している・終了中なら切る接続が無いので、何もせずに `None`。失敗して
+    /// 止まっているサーバーを、ここから起動しない（鍵と証明書の組が分からずに止めたことがある）。
+    pub(crate) async fn restart(self: &Arc<Self>) -> Option<u64> {
+        let mut inner = self.inner.lock().await;
+        let state = self.status.borrow().state;
+        if inner.stopping || !matches!(state, OpcUaState::Starting | OpcUaState::Running) {
+            return None;
+        }
+        let settings = inner.settings.clone()?;
+        Some(self.begin_start(&mut inner, &settings).await)
+    }
+
+    /// `generation` の起動が終わるのを `limit` まで待ち、結果と（失敗なら）理由を返す。理由から
+    /// 絶対パスは除く。
+    pub(crate) async fn wait_restart(
+        &self,
+        generation: Option<u64>,
+        limit: Duration,
+    ) -> (OpcUaRestartResult, Option<String>) {
+        let Some(generation) = generation else {
+            return (OpcUaRestartResult::NotRunning, None);
+        };
+        let mut status = self.status.subscribe();
+        let _ = tokio::time::timeout(
+            limit,
+            status.wait_for(|status| {
+                status.generation != generation || status.state != OpcUaState::Starting
+            }),
+        )
+        .await;
+        let status = self.status();
+        if status.generation != generation {
+            return (OpcUaRestartResult::Superseded, None);
+        }
+        match status.state {
+            OpcUaState::Running => (OpcUaRestartResult::Running, None),
+            OpcUaState::Starting => (OpcUaRestartResult::Starting, None),
+            OpcUaState::Stopped => (OpcUaRestartResult::NotRunning, None),
+            OpcUaState::Failed => {
+                let reason = status.error.unwrap_or_default();
+                let reason = match &self.place {
+                    Some(place) => place.redact(&reason),
+                    None => reason,
+                };
+                (OpcUaRestartResult::Failed, Some(reason))
             }
-        }));
+        }
+    }
+
+    /// 自分の鍵と証明書を作り直し、OPC UA が有効なら続けて起動する（モジュール doc）。
+    /// 失敗して止まっていたときも起動する（設定の保存と同じ再試行）。
+    pub(crate) async fn regenerate(self: &Arc<Self>) -> Regeneration {
+        let mut inner = self.inner.lock().await;
+        if inner.stopping {
+            return Regeneration::NotReady;
+        }
+        let Some(settings) = inner.settings.clone() else {
+            return Regeneration::NotReady;
+        };
+        let config = match self.config_for(&settings) {
+            Ok(config) => config,
+            Err(reason) => return Regeneration::InvalidSettings(reason),
+        };
+        if settings.enabled {
+            inner.generation += 1;
+            Self::stop_listener(&mut inner).await;
+            self.status
+                .send_replace(OpcUaStatus::starting(inner.generation));
+        }
+        let generation = inner.generation;
+        let previous = inner.start_task.take();
+        let (done, outcome) = tokio::sync::oneshot::channel();
+        let publisher = self.clone();
+        inner.start_task = Some(tokio::spawn(self.clone().guarded(generation, async move {
+            publisher
+                .run_regenerate(generation, settings.enabled, config, previous, done)
+                .await;
+        })));
+        Regeneration::Started {
+            outcome,
+            generation: settings.enabled.then_some(generation),
+        }
+    }
+
+    /// 作り直しのタスクの本体。前の起動の後始末を待ってから作り直し、起動まで続ける。
+    async fn run_regenerate(
+        self: Arc<Self>,
+        generation: u64,
+        enabled: bool,
+        config: ServerConfig,
+        previous: Option<JoinHandle<()>>,
+        done: tokio::sync::oneshot::Sender<RegenerateOutcome>,
+    ) {
+        if let Some(previous) = previous {
+            let _ = previous.await;
+        }
+        if self.inner.lock().await.stopping {
+            let _ = done.send(RegenerateOutcome::Unchanged(
+                "Hub を終了しているため、作り直していません".to_owned(),
+            ));
+            return;
+        }
+        let outcome = (self.regenerator)(config.clone()).await;
+        if let RegenerateOutcome::Inconsistent(reason) = &outcome {
+            log_err_line(&format!("banto-hub: OPC UA を起動しません: {reason}"));
+            let inner = self.inner.lock().await;
+            if enabled && !inner.stopping && inner.generation == generation {
+                self.status
+                    .send_replace(OpcUaStatus::failed(generation, reason.clone()));
+            }
+            let _ = done.send(outcome);
+            return;
+        }
+        let _ = done.send(outcome);
+        if enabled {
+            self.run_start(generation, config, None).await;
+        }
     }
 
     /// 起動タスクが panic したとき、世代が最新で `starting` のままなら
@@ -512,15 +815,17 @@ impl OpcUaPublisher {
             // 次の起動タスクはこのタスクの終わりを待つので重ならない）。
             drop(inner);
             if let Ok(started) = result {
-                if let Err(err) = started.server.shutdown().await {
-                    log_err_line(&format!("banto-hub: OPC UA の停止に失敗しました: {err}"));
-                }
+                stop_server(started.server, started.runtime).await;
                 // 握った置き場の木は、listener を止めてから離す。
                 drop(started.pki_pin);
             }
             return;
         }
-        let Started { server, pki_pin } = match result {
+        let Started {
+            server,
+            runtime,
+            pki_pin,
+        } = match result {
             Ok(started) => started,
             Err(err) => {
                 log_err_line(&format!("banto-hub: OPC UA の起動に失敗しました: {err}"));
@@ -538,6 +843,7 @@ impl OpcUaPublisher {
             server.endpoint().to_owned(),
         ));
         inner.server = Some(server);
+        inner.runtime = Some(runtime);
         inner.pki_pin = pki_pin;
         self.reconcile(&mut inner);
         let publisher = self.clone();
@@ -559,10 +865,8 @@ impl OpcUaPublisher {
             worker.abort();
             let _ = worker.await;
         }
-        if let Some(server) = inner.server.take() {
-            if let Err(err) = server.shutdown().await {
-                log_err_line(&format!("banto-hub: OPC UA の停止に失敗しました: {err}"));
-            }
+        if let (Some(server), Some(runtime)) = (inner.server.take(), inner.runtime.take()) {
+            stop_server(server, runtime).await;
         }
         // 握った置き場の木は、listener を止めてから離す（#623 PR6）。
         inner.pki_pin = None;
@@ -916,7 +1220,7 @@ fn tag_reading(data_type: DataType, view: CurrentView) -> TagReading {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use banto_opcua_client::{ClientConfig, Error as ClientError, OpcUaClient, ReconnectPolicy};
     use banto_opcua_server::{model::MappedValue, TrustList, TrustState};
@@ -938,7 +1242,7 @@ mod tests {
                     .send(release_tx)
                     .expect("test receives start calls");
                 release_rx.await.expect("test releases the start")?;
-                real_starter(None)(config).await
+                real_starter(None, None)(config).await
             })
         });
         (publisher_with(starter).await, calls_rx)
@@ -965,10 +1269,17 @@ mod tests {
             Arc::new(crate::broker_glue::BrokerSimRegistry::new()),
             computed,
         ));
-        OpcUaPublisher::with_starter(manager, starter, pki_dir)
+        let gate = CertificateGate::new(manager.pool());
+        let place = pki_dir.map(|dir| PkiPlace { dir, profile: None });
+        let regenerator: Regenerator = Arc::new(|_| {
+            Box::pin(async {
+                RegenerateOutcome::Unchanged("試験では作り直さない".to_owned())
+            })
+        });
+        OpcUaPublisher::with_starter(manager, starter, regenerator, place, gate)
     }
 
-    fn free_port() -> u16 {
+    pub(crate) fn free_port() -> u16 {
         std::net::TcpListener::bind("127.0.0.1:0")
             .expect("reserve port")
             .local_addr()
@@ -1314,7 +1625,7 @@ mod tests {
     async fn a_second_start_reuses_the_key_and_certificate() {
         let root = crate::test_support::TempDir::new("opcua-pki-reuse");
         let pki = crate::opcua_pki::pki_dir(&root.path().join("data"));
-        let publisher = publisher_with_pki(real_starter(None), Some(pki.clone())).await;
+        let publisher = publisher_with_pki(real_starter(None, None), Some(pki.clone())).await;
         let port = free_port();
         let first_started = tokio::time::Instant::now();
         publisher.apply(&enabled(port)).await;
@@ -1338,7 +1649,7 @@ mod tests {
     }
 
     /// 暗号化したエンドポイントを開く設定（新しく有効にするときの既定）。
-    fn secure_only(port: u16) -> OpcUaSettings {
+    pub(crate) fn secure_only(port: u16) -> OpcUaSettings {
         OpcUaSettings {
             enabled: true,
             port,
@@ -1386,7 +1697,7 @@ mod tests {
     }
 
     /// `pki` の鍵を使うクライアント。サーバーの証明書は [`trust_server`] で前もって信頼する。
-    fn client_config(
+    pub(crate) fn client_config(
         endpoint: &str,
         pki: &std::path::Path,
         policy: SecurityPolicy,
@@ -1400,7 +1711,7 @@ mod tests {
     }
 
     /// 起動済みのサーバー（置き場 `server_pki`）の証明書を、クライアントの一覧で信頼する。
-    fn trust_server(client_pki: &std::path::Path, server_pki: &std::path::Path) {
+    pub(crate) fn trust_server(client_pki: &std::path::Path, server_pki: &std::path::Path) {
         let der = std::fs::read(server_pki.join("own").join("cert.der")).expect("server DER");
         TrustList::new(client_pki)
             .add_trusted(&der)
@@ -1446,7 +1757,7 @@ mod tests {
     /// #1017: 平文だけの設定は今までどおり、平文・匿名のエンドポイントだけを開いて読める。
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn plain_only_opens_the_anonymous_endpoint_alone() {
-        let publisher = publisher_with(real_starter(None)).await;
+        let publisher = publisher_with(real_starter(None, None)).await;
         publisher.apply(&enabled(free_port())).await;
         let running = wait_state(&publisher, OpcUaState::Running).await;
         let endpoint = running.endpoint.expect("endpoint");
@@ -1464,7 +1775,7 @@ mod tests {
         let root = crate::test_support::TempDir::new("opcua-secure-only");
         let pki = crate::opcua_pki::pki_dir(&root.path().join("data"));
         let client_pki = tempfile::tempdir().expect("client PKI");
-        let publisher = publisher_with_pki(real_starter(None), Some(pki.clone())).await;
+        let publisher = publisher_with_pki(real_starter(None, None), Some(pki.clone())).await;
         publisher.apply(&secure_only(free_port())).await;
         let running = wait_state(&publisher, OpcUaState::Running).await;
         let endpoint = running.endpoint.expect("endpoint");
@@ -1584,7 +1895,7 @@ mod tests {
         let root = crate::test_support::TempDir::new("opcua-sign-only");
         let pki = crate::opcua_pki::pki_dir(&root.path().join("data"));
         let client_pki = tempfile::tempdir().expect("client PKI");
-        let publisher = publisher_with_pki(real_starter(None), Some(pki.clone())).await;
+        let publisher = publisher_with_pki(real_starter(None, None), Some(pki.clone())).await;
         let settings = OpcUaSettings {
             sign_only_endpoint: true,
             ..secure_only(free_port())
@@ -1676,7 +1987,7 @@ mod tests {
                 marker.display()
             );
         }
-        let publisher = publisher_with_pki(real_starter(None), Some(pki.clone())).await;
+        let publisher = publisher_with_pki(real_starter(None, None), Some(pki.clone())).await;
         publisher.apply(&enabled(free_port())).await;
         wait_state(&publisher, OpcUaState::Running).await;
         publisher.shutdown().await;
@@ -1696,7 +2007,7 @@ mod tests {
         crate::opcua_pki::prepare(&pki, None).expect("pki dir");
         let blocker = pki.join("own").join("cert.der");
         std::fs::create_dir_all(blocker.join("blocker")).unwrap();
-        let publisher = publisher_with_pki(real_starter(None), Some(pki.clone())).await;
+        let publisher = publisher_with_pki(real_starter(None, None), Some(pki.clone())).await;
         let settings = enabled(free_port());
         publisher.apply(&settings).await;
         let failed = wait_state(&publisher, OpcUaState::Failed).await;
@@ -1736,7 +2047,7 @@ mod tests {
             assert!(output.status.success(), "icacls {args:?}: {output:?}");
         };
         icacls(&["/grant", "*S-1-5-32-545:(OI)(CI)(R)"]);
-        let publisher = publisher_with_pki(real_starter(None), Some(pki.clone())).await;
+        let publisher = publisher_with_pki(real_starter(None, None), Some(pki.clone())).await;
         let settings = enabled(free_port());
         publisher.apply(&settings).await;
         let failed = wait_state(&publisher, OpcUaState::Failed).await;
@@ -2048,7 +2359,7 @@ mod tests {
     ) -> Result<Started, String> {
         let config = server_config(settings, Some(&pki)).expect("config");
         let handle = tokio::runtime::Handle::current();
-        tokio::task::spawn_blocking(move || start_blocking(&handle, config, Some(&profile)))
+        tokio::task::spawn_blocking(move || start_blocking(&handle, config, Some(&profile), None))
             .await
             .expect("start_blocking")
     }
@@ -2094,7 +2405,11 @@ mod tests {
         let own = pki.join("own");
         let moved = pki.join("own-moved");
 
-        let Started { server, pki_pin } = start_with(pki.clone(), profile.clone())
+        let Started {
+            server,
+            pki_pin,
+            runtime: _runtime,
+        } = start_with(pki.clone(), profile.clone())
             .await
             .expect("first start under the pin");
         let pki_pin = pki_pin.expect("service start holds the pki tree");
@@ -2125,7 +2440,11 @@ mod tests {
             .output()
             .expect("icacls");
         assert!(granted.status.success(), "icacls: {granted:?}");
-        let Started { server, pki_pin } = start_with(pki.clone(), profile)
+        let Started {
+            server,
+            pki_pin,
+            runtime: _runtime,
+        } = start_with(pki.clone(), profile)
             .await
             .expect("second start reads the existing key");
         assert!(pki_pin.is_some());
@@ -2144,10 +2463,13 @@ mod tests {
         let client_pki = tempfile::tempdir().expect("client PKI");
         let (dirs, profile) = held_profile(root.path(), true);
         let pki = crate::opcua_pki::pki_dir(dirs.data.final_path());
-        let Started { server, pki_pin } =
-            start_with_settings(&secure_only(free_port()), pki.clone(), profile)
-                .await
-                .expect("start under the pin");
+        let Started {
+            server,
+            pki_pin,
+            runtime: _runtime,
+        } = start_with_settings(&secure_only(free_port()), pki.clone(), profile)
+            .await
+            .expect("start under the pin");
         assert!(pki_pin.is_some());
         trust_server(client_pki.path(), &pki);
         let config = client_config(
@@ -2176,6 +2498,99 @@ mod tests {
         drop(pki_pin);
     }
 
+    /// 握った木を開き直せるように、今の利用者へフルを足す（本番のサービスは SYSTEM で開く）。
+    #[cfg(windows)]
+    fn grant_full(dir: &std::path::Path) {
+        let who = format!(
+            r"{}\{}",
+            std::env::var("USERDOMAIN").expect("USERDOMAIN"),
+            std::env::var("USERNAME").expect("USERNAME")
+        );
+        let granted = std::process::Command::new("icacls")
+            .arg(dir)
+            .args(["/grant", &format!("{who}:(OI)(CI)(F)"), "/T", "/Q"])
+            .output()
+            .expect("icacls");
+        assert!(granted.status.success(), "icacls: {granted:?}");
+    }
+
+    /// #1017: サービスの経路で、サーバーが置き場の木を握ったままでも、証明書の操作
+    /// （取り込み・一覧・断って起動し直し・作り直し）ができ、終わっても木は握ったまま。
+    /// 止まっている間も、握って確かめてから触る。
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn certificates_are_managed_while_the_service_holds_the_tree() {
+        use crate::opcua_certificates::{normalize_thumbprint, OpcUaCertificates, OpcUaPeerState};
+        let root = crate::test_support::TempDir::new("opcua-service-pin-manage");
+        let client_pki = tempfile::tempdir().expect("client PKI");
+        let (dirs, profile) = held_profile(root.path(), true);
+        let pki = crate::opcua_pki::pki_dir(dirs.data.final_path());
+        let manager = publisher_with(real_starter(None, None))
+            .await
+            .manager
+            .clone();
+        let publisher = OpcUaPublisher::new(manager, pki.clone(), Some(profile));
+        let settings = secure_only(free_port());
+        publisher.apply(&settings).await;
+        let running = wait_state(&publisher, OpcUaState::Running).await;
+        grant_full(pki.parent().expect("opcua"));
+        let certificates = OpcUaCertificates::new(publisher.clone(), Arc::new(Mutex::new(())));
+        assert!(certificates.list().await.expect("list").own.is_some());
+
+        trust_server(client_pki.path(), &pki);
+        let config = client_config(
+            &running.endpoint.expect("endpoint"),
+            client_pki.path(),
+            SecurityPolicy::Basic256Sha256,
+            MessageSecurityMode::SignAndEncrypt,
+        );
+        OpcUaClient::connect_with(config.clone())
+            .await
+            .expect_err("unknown certificate");
+        let peers = certificates.list().await.expect("list").peers;
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].state, OpcUaPeerState::Pending);
+        let thumbprint = normalize_thumbprint(&peers[0].certificate.thumbprint).expect("40 桁");
+        certificates.trust(&thumbprint).await.expect("trust");
+        let client = OpcUaClient::connect_with(config.clone())
+            .await
+            .expect("trusted");
+
+        let own = pki.join("own");
+        let moved = pki.join("own-moved");
+        assert!(std::fs::rename(&own, &moved).is_err(), "握っている");
+        let cut = certificates.reject(&thumbprint).await.expect("reject");
+        let restart = cut.restart.expect("restarted");
+        assert_eq!(restart.result, OpcUaRestartResult::Running, "{restart:?}");
+        assert!(client.read_server_state().await.is_err());
+        OpcUaClient::connect_with(config)
+            .await
+            .expect_err("rejected");
+        let made = certificates.regenerate().await.expect("regenerate");
+        assert_eq!(made.restart.result, OpcUaRestartResult::Running);
+        assert!(std::fs::rename(&own, &moved).is_err(), "握ったまま");
+
+        // 止めると握りを放す。置き場をリンクに替えたら、止まっていても触らない。
+        publisher
+            .apply(&OpcUaSettings {
+                enabled: false,
+                ..settings
+            })
+            .await;
+        certificates.list().await.expect("list while stopped");
+        std::fs::rename(&own, &moved).expect("握りを放した");
+        junction(&own, &moved);
+        for refused in [
+            certificates.list().await.map(drop),
+            certificates.trust(&thumbprint).await.map(drop),
+            certificates.delete(&thumbprint).await.map(drop),
+        ] {
+            let reason = format!("{:?}", refused.expect_err("リンクの置き場"));
+            assert!(!reason.contains("opcua-service-pin-manage"), "{reason}");
+        }
+        publisher.shutdown().await;
+    }
+
     /// デスクトップの経路（`pin` が `None`）は今まで通り握らず、パスのままの確かめ
     /// （[`crate::opcua_pki::prepare`]）で断る（`own` がジャンクションのとき）。
     #[cfg(windows)]
@@ -2196,5 +2611,238 @@ mod tests {
         assert!(!reason.contains("握れない"), "{reason}");
         assert!(reason.contains("使えないため"), "{reason}");
         assert!(std::fs::read_dir(outside.path()).unwrap().next().is_none());
+    }
+
+    /// OPC UA Binary の最小の組み立て（平文）。応答を受け取らない相手を作るために使う。
+    #[derive(Default)]
+    struct Raw(Vec<u8>);
+
+    impl Raw {
+        fn u32(mut self, value: u32) -> Self {
+            self.0.extend(value.to_le_bytes());
+            self
+        }
+
+        fn string(self, value: Option<&str>) -> Self {
+            let Some(value) = value else {
+                return self.u32(u32::MAX);
+            };
+            let mut next = self.u32(value.len() as u32);
+            next.0.extend(value.as_bytes());
+            next
+        }
+
+        /// 要求の型（名前空間 0 の番号）と RequestHeader。
+        fn request(mut self, type_id: u16) -> Self {
+            self.0.extend([1, 0]);
+            self.0.extend(type_id.to_le_bytes());
+            self.0.extend([0, 0]); // AuthenticationToken
+            self.0.extend([0; 8]); // Timestamp
+            let mut next = self.u32(1).u32(0).string(None).u32(0);
+            next.0.extend([0, 0, 0]); // AdditionalHeader
+            next
+        }
+
+        fn framed(self, kind: &[u8; 4]) -> Vec<u8> {
+            let mut message = kind.to_vec();
+            message.extend((self.0.len() as u32 + 8).to_le_bytes());
+            message.extend(self.0);
+            message
+        }
+    }
+
+    /// 応答を 1 通読む（ヘッダーを除いた本文）。
+    async fn read_message(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
+        use tokio::io::AsyncReadExt;
+        let mut header = [0; 8];
+        stream.read_exact(&mut header).await.expect("header");
+        let size = u32::from_le_bytes(header[4..].try_into().unwrap()) as usize;
+        let mut body = vec![0; size - 8];
+        stream.read_exact(&mut body).await.expect("body");
+        body
+    }
+
+    /// 平文でつなぎ、応答を受け取らずに要求を送り続けて、サーバーの送信を詰まらせる。
+    async fn stalled_peer(port: u16) -> tokio::net::TcpStream {
+        use tokio::io::AsyncWriteExt;
+        const NONE: &str = "http://opcfoundation.org/UA/SecurityPolicy#None";
+        let url = format!("opc.tcp://127.0.0.1:{port}/");
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect");
+        let hello = Raw::default()
+            .u32(0)
+            .u32(65535)
+            .u32(65535)
+            .u32(0)
+            .u32(0)
+            .string(Some(&url))
+            .framed(b"HELF");
+        stream.write_all(&hello).await.expect("HEL");
+        read_message(&mut stream).await;
+        let open = Raw::default()
+            .u32(0)
+            .string(Some(NONE))
+            .string(None)
+            .string(None)
+            .u32(1)
+            .u32(1)
+            .request(446)
+            .u32(0)
+            .u32(0)
+            .u32(1)
+            .string(None)
+            .u32(600_000)
+            .framed(b"OPNF");
+        stream.write_all(&open).await.expect("OPN");
+        let opened = read_message(&mut stream).await;
+        // チャンネル番号・方式の名前・証明書 2 つ・番号 2 つ・型・ResponseHeader（24）・版の後。
+        let token = 4 + 4 + NONE.len() + 8 + 8 + 4 + 24 + 4;
+        let u32_at = |at: usize| u32::from_le_bytes(opened[at..at + 4].try_into().unwrap());
+        assert_eq!(u32_at(token), u32_at(0), "ChannelSecurityToken の位置");
+        let (channel, token) = (u32_at(0), u32_at(token + 4));
+        // 応答は 1 通 1.5 KB ほど。30 MB 分は OS の送受信のバッファに収まらない。
+        for request in 2..20_002 {
+            let message = Raw::default()
+                .u32(channel)
+                .u32(token)
+                .u32(request)
+                .u32(request)
+                .request(428)
+                .string(Some(&url))
+                .string(None)
+                .string(None)
+                .framed(b"MSGF");
+            stream.write_all(&message).await.expect("GetEndpoints");
+        }
+        stream
+    }
+
+    /// #1017: 応答を受け取らない相手がいても、起動し直しは上限のうちに済み、その接続も切れる。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_restart_cuts_a_peer_that_stops_reading() {
+        use tokio::io::AsyncReadExt;
+        let publisher = publisher_with(real_starter(None, None)).await;
+        let port = free_port();
+        publisher.apply(&enabled(port)).await;
+        wait_state(&publisher, OpcUaState::Running).await;
+        let mut stalled = stalled_peer(port).await;
+
+        let started = std::time::Instant::now();
+        let generation = publisher.restart().await;
+        assert!(generation.is_some());
+        let elapsed = started.elapsed();
+        // 上限まで待ったのは、送信が詰まっていた印。
+        assert!(
+            elapsed >= STOP_LIMIT && elapsed < STOP_LIMIT * 3,
+            "{elapsed:?}"
+        );
+        // 溜まっていた分を読み切ると、閉じられている。
+        let drained = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut buffer = vec![0; 1 << 16];
+            while matches!(stalled.read(&mut buffer).await, Ok(read) if read > 0) {}
+        })
+        .await;
+        assert!(drained.is_ok(), "接続が残っている");
+        let restarted = publisher
+            .wait_restart(generation, Duration::from_secs(60))
+            .await;
+        assert_eq!(restarted, (OpcUaRestartResult::Running, None));
+        publisher.shutdown().await;
+        assert_eq!(publisher.restart().await, None, "終了の後は起動しない");
+    }
+
+    /// #1017: 作り直しで組の状態が分からなくなったら、起動せずに理由を出す。異常終了も同じ。
+    /// 証明書の操作では起動せず、設定の保存で起動する。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_inconsistent_pair_keeps_the_server_stopped() {
+        use crate::opcua_certificates::{OpcUaCertificates, RegenerateFailure};
+        for panics in [false, true] {
+            let root = crate::test_support::TempDir::new("opcua-regenerate-inconsistent");
+            let place = PkiPlace {
+                dir: crate::opcua_pki::pki_dir(&root.path().join("data")),
+                profile: None,
+            };
+            let regenerator: Regenerator = Arc::new(move |_| {
+                Box::pin(async move {
+                    assert!(!panics, "作り直しの異常終了");
+                    RegenerateOutcome::Inconsistent("組が分からない".to_owned())
+                })
+            });
+            let manager = publisher_with(real_starter(None, None))
+                .await
+                .manager
+                .clone();
+            let gate = CertificateGate::new(manager.pool());
+            let publisher = OpcUaPublisher::with_starter(
+                manager,
+                real_starter(None, Some(gate.clone())),
+                regenerator,
+                Some(place),
+                gate,
+            );
+            let settings = secure_only(free_port());
+            publisher.apply(&settings).await;
+            wait_state(&publisher, OpcUaState::Running).await;
+            let certificates = OpcUaCertificates::new(publisher.clone(), Arc::new(Mutex::new(())));
+            let own = certificates.list().await.expect("list").own.expect("own");
+
+            let failure = certificates.regenerate().await.expect_err("inconsistent");
+            let RegenerateFailure::Inconsistent {
+                previous_thumbprint,
+                current_thumbprint,
+                ..
+            } = failure
+            else {
+                panic!("{failure:?}");
+            };
+            assert_eq!(previous_thumbprint.as_ref(), Some(&own.thumbprint));
+            assert_eq!(current_thumbprint.as_ref(), Some(&own.thumbprint));
+            let stopped = wait_state(&publisher, OpcUaState::Failed).await;
+            assert!(stopped.error.is_some());
+            assert!(publisher.inner.lock().await.server.is_none());
+            assert_eq!(publisher.restart().await, None);
+            assert_eq!(publisher.status(), stopped);
+
+            publisher.apply(&settings).await;
+            wait_state(&publisher, OpcUaState::Running).await;
+            publisher.shutdown().await;
+        }
+    }
+
+    /// #1017: 作り直しは、起動の途中の回の後始末を待ってから行い、前の回の結果を捨てる。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_regeneration_waits_for_the_start_in_flight() {
+        let (publisher, mut calls) = gated_publisher().await;
+        assert!(matches!(
+            publisher.regenerate().await,
+            Regeneration::NotReady
+        ));
+        publisher.apply(&enabled(free_port())).await;
+        let first = next_call(&mut calls).await;
+        let Regeneration::Started {
+            mut outcome,
+            generation,
+        } = publisher.regenerate().await
+        else {
+            panic!("受け付ける");
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(outcome.try_recv().is_err(), "前の起動が終わるまで始めない");
+        first.send(Ok(())).expect("first start");
+        assert!(matches!(outcome.await, Ok(RegenerateOutcome::Unchanged(_))));
+        next_call(&mut calls).await.send(Ok(())).expect("restart");
+        let restarted = publisher
+            .wait_restart(generation, Duration::from_secs(60))
+            .await;
+        assert_eq!(restarted.0, OpcUaRestartResult::Running);
+        publisher.shutdown().await;
+        assert_eq!(
+            publisher
+                .wait_restart(generation, Duration::from_secs(1))
+                .await
+                .0,
+            OpcUaRestartResult::Superseded
+        );
     }
 }

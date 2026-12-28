@@ -321,6 +321,117 @@ pub(crate) fn prepare(dir: &Path, profile: Option<&PkiProfile>) -> Result<(), St
     })
 }
 
+/// 置き場と、それを使うときの確かめに要る profile（サーバーの起動と、証明書の API が共有する。
+/// #1017）。
+#[derive(Debug, Clone)]
+pub(crate) struct PkiPlace {
+    /// 置き場（[`pki_dir`] の形）。
+    pub(crate) dir: PathBuf,
+    /// 握った profile（[`prepare`]・[`pin`]）。
+    pub(crate) profile: Option<PkiProfile>,
+}
+
+/// 確かめた置き場。サービスでは、これを持つ間だけ木を握る。
+#[derive(Debug)]
+pub(crate) struct OpenedPki {
+    dir: PathBuf,
+    pin: Option<PkiPin>,
+}
+
+impl OpenedPki {
+    /// banto-opcua に渡すパス（サービスでは、握ったハンドルの本当のパス）。
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// 握った木（サービスだけ）。サーバーが動いている間 `crate::opcua` が持つ。
+    pub(crate) fn into_pin(self) -> Option<PkiPin> {
+        self.pin
+    }
+}
+
+/// 置き場 `dir` を使う前の決まり。サービス（`profile.pin` が `Some`）では木を握り（[`pin`]）、
+/// どちらでも [`prepare`] で用意して確かめる。鍵・証明書・信頼の一覧に触るものは、必ず先に
+/// これを通す。サーバーが動いていて木を握っている間に重ねて呼んでもよい（握りはフォルダの
+/// 改名・削除だけを断り、重ねて開くことは許す）。同期の I/O なので、blocking 用のスレッドで呼ぶ。
+pub(crate) fn open(dir: &Path, profile: Option<&PkiProfile>) -> Result<OpenedPki, String> {
+    let pin = match profile.and_then(|p| p.pin.as_ref()) {
+        Some(base) => Some(pin(base)?),
+        None => None,
+    };
+    let dir = pin
+        .as_ref()
+        .map_or_else(|| dir.to_path_buf(), |pin| pin.dir().to_path_buf());
+    prepare(&dir, profile)?;
+    Ok(OpenedPki { dir, pin })
+}
+
+impl PkiPlace {
+    /// [`open`]。
+    pub(crate) fn open(&self) -> Result<OpenedPki, String> {
+        open(&self.dir, self.profile.as_ref())
+    }
+
+    /// 置き場があるか（読むだけの操作が、使ったことの無い Hub に置き場を作らないため）。
+    /// リンクは辿らない（あれば [`Self::open`] が断る）。
+    pub(crate) fn exists(&self) -> std::io::Result<bool> {
+        match std::fs::symlink_metadata(&self.dir) {
+            Ok(_) => Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// 証明書の API の応答・ログ・監査に出す理由から、絶対パスを除く（#1017）。置き換えても
+    /// 絶対パスらしいものが残れば、理由ごと出さない。
+    pub(crate) fn redact(&self, reason: &str) -> String {
+        let mut known = vec![(self.dir.clone(), "置き場")];
+        known.extend(
+            data_dir_of(&self.dir)
+                .ok()
+                .map(|dir| (dir.to_path_buf(), "data")),
+        );
+        if let Some(profile) = &self.profile {
+            known.push((profile.dir.clone(), "profile"));
+            if let Some(base) = &profile.pin {
+                known.push((base.data.path().to_path_buf(), "data"));
+            }
+        }
+        let mut names: Vec<(String, &str)> = known
+            .iter()
+            .flat_map(|(path, name)| {
+                let shown = path.display().to_string();
+                let short = shown.strip_prefix(r"\\?\").map(str::to_owned);
+                let long = (cfg!(windows) && short.is_none()).then(|| format!(r"\\?\{shown}"));
+                [Some(shown), short, long]
+                    .into_iter()
+                    .flatten()
+                    .map(|path| (path, *name))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        // 長いものから置き換える（親を先に置き換えると、子の名前が残る）。
+        names.sort_by_key(|(path, _)| std::cmp::Reverse(path.len()));
+        let mut shown = reason.to_owned();
+        for (path, name) in &names {
+            shown = shown.replace(path.as_str(), &format!("<{name}>"));
+        }
+        let absolute = if cfg!(windows) {
+            shown.contains(r":\") || shown.contains(r"\\")
+        } else {
+            shown.match_indices('/').any(|(at, _)| {
+                at == 0 || shown[..at].ends_with([' ', '（', '(', '`', '"', ':', '、'])
+            })
+        };
+        if absolute {
+            "鍵と証明書の置き場を使えません（OPC UA の設定を保存して起動し直すと、状態に理由が出ます）"
+                .to_owned()
+        } else {
+            shown
+        }
+    }
+}
+
 /// 置き場 `dir`（[`pki_dir`] の形）から、データのフォルダを取る。`…/opcua/pki` で
 /// 終わっていなければ断る（1 段ずつ辿って確かめる範囲を決められない）。
 #[cfg_attr(not(any(windows, unix)), allow(dead_code))]

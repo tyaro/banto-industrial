@@ -1154,6 +1154,7 @@ dependencies = [
  "banto-instance-lock",
  "banto-mcp",
  "banto-opcua-client",
+ "banto-opcua-pki",
  "banto-opcua-server",
  "banto-plc",
  "banto-plc-write",
