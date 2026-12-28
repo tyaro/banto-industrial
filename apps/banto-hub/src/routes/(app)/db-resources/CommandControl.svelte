@@ -3,6 +3,7 @@
 	import { runControl } from '#lib/banto/runControl.svelte.js';
 	import { formatSqliteUtc } from '#lib/banto/sqliteTime.js';
 	import {
+		DbRequestError,
 		readCommandStatus,
 		setCommandAcceptance,
 		reportInvestigation,
@@ -10,12 +11,22 @@
 	} from '#lib/banto/dbResourcesAdmin.js';
 	import {
 		type CommandStatus,
+		type ReportFailure,
 		type Resolution,
+		acceptanceView,
+		addFailure,
 		canResume,
-		outcomes,
+		clearReported,
+		reportFailureText,
+		resourceLabel,
+		resultText,
+		splitRegistered,
 		auditCategories
 	} from '#lib/banto/dbCommandControl.js';
 	import CloseInvestigation from './CloseInvestigation.svelte';
+
+	// 定義の一覧。読めていない間は null。
+	let { resources }: { resources: { id: number; name: string }[] | null } = $props();
 
 	let snapshot = $state<CommandStatus | null>(null);
 	let busy = $state(false);
@@ -25,6 +36,14 @@
 	let message = $state('');
 	let transactionsEnded = $state(false);
 	let replayPrevented = $state(false);
+	let autoResume = $state(false);
+	let reportOpen = $state(false);
+	// 定期の状態の取得が 5 秒を超えて返らない。返るまでは取得の失敗と同じに扱う。
+	let slow = $state(false);
+	// 報告の失敗は案件ごとに残す。消すのは、その案件の報告の成功、調査の一覧への掲載、
+	// 利用者が閉じる操作だけ。
+	let reportFailures = $state<ReportFailure[]>([]);
+	let registeredNotice = $state('');
 	let sourceId = $state('');
 	let correlationId = $state('');
 	let requestId = $state<number>();
@@ -32,6 +51,11 @@
 	let generation = 0;
 	const plc = $derived(runControl.statusFailed ? undefined : runControl.status?.write_enabled);
 	const validId = (s: string) => /^[A-Za-z0-9_-]{1,128}$/.test(s);
+	const unavailable = $derived(loadFailed || slow);
+	const view = $derived(acceptanceView(snapshot, unavailable));
+	// 操作の応答を待つ間は、最後に取れた状態を言い切らない。
+	const waiting = $derived(busy && (view.label === '受付中' || view.label === '停止中'));
+	const unknownReplies = $derived(snapshot?.unknownReplies.filter((u) => u.count > 0) ?? []);
 	const canReport = $derived(
 		validId(sourceId) &&
 			validId(correlationId) &&
@@ -41,17 +65,32 @@
 	function resetChecks() {
 		transactionsEnded = false;
 		replayPrevented = false;
+		autoResume = false;
 	}
 	function apply(next: CommandStatus) {
 		if (!canResume(next) || next.recent[0]?.id !== snapshot?.recent[0]?.id) resetChecks();
 		if (!next.investigations.some((i) => i.id === selected)) selected = null;
 		snapshot = next;
 		loadFailed = false;
+		const { remaining, registered } = splitRegistered(reportFailures, next.investigations);
+		if (registered.length) {
+			reportFailures = remaining;
+			registeredNotice = registered
+				.map(
+					(f) => `調査の登録を確認しました（送信元 ${f.sourceId}・相関 ID ${f.correlationId}）。`
+				)
+				.join('');
+		}
 	}
 	async function refresh() {
 		if (busy || loading) return;
 		const current = generation;
 		loading = true;
+		// 要求は打ち切らない。`loading` の間は次を送らない。
+		const timer = setTimeout(() => {
+			slow = true;
+			resetChecks();
+		}, 5000);
 		try {
 			const latest = await readCommandStatus();
 			if (current === generation) apply(latest);
@@ -61,6 +100,8 @@
 				loadFailed = true;
 			}
 		} finally {
+			clearTimeout(timer);
+			slow = false;
 			loading = false;
 		}
 	}
@@ -69,19 +110,25 @@
 		const timer = setInterval(() => void refresh(), 3000);
 		return () => clearInterval(timer);
 	});
-	async function change(operation: () => Promise<CommandStatus>, notice: string) {
-		if (busy) return;
+	async function change(
+		operation: () => Promise<CommandStatus>,
+		notice: string,
+		failed?: (e: unknown) => void
+	) {
+		if (busy) return false;
 		generation++;
 		busy = true;
 		error = '';
 		message = '';
+		registeredNotice = '';
 		try {
 			apply(await operation());
 			message = notice;
 			selected = null;
 			return true;
 		} catch (e) {
-			error = e instanceof Error ? e.message : '受付状態を変更できませんでした。';
+			if (failed) failed(e);
+			else error = e instanceof Error ? e.message : '受付状態を変更できませんでした。';
 			loadFailed = true;
 			return false;
 		} finally {
@@ -93,25 +140,53 @@
 	function stop() {
 		void change(
 			() => setCommandAcceptance({ enabled: false }),
-			'DB 登録受付を停止しました。処理中の件数を確認してください。'
+			'DB 登録受付を停止し、「自動で戻す」を外しました。処理中の件数を確認してください。'
 		);
 	}
 	function resume() {
-		if (!snapshot || loadFailed || !canResume(snapshot) || !transactionsEnded || !replayPrevented)
+		if (!snapshot || unavailable || !canResume(snapshot) || !transactionsEnded || !replayPrevented)
 			return;
-		if (!confirm('Hub 全体の DB 登録受付を再開しますか？')) return;
+		const chosen = autoResume;
+		const choice = chosen
+			? 'Hub の再起動と監査の障害の後に、受付を自動で戻します。'
+			: 'Hub の再起動と監査の障害の後は、自動では戻しません。';
+		if (!confirm('Hub 全体の DB 登録受付を再開しますか？\n' + choice)) return;
 		void change(
-			() => setCommandAcceptance({ enabled: true, transactionsEnded, replayPrevented }),
-			'DB 登録受付を再開しました。'
+			() =>
+				setCommandAcceptance({
+					enabled: true,
+					transactionsEnded,
+					replayPrevented,
+					autoResume: chosen
+				}),
+			'DB 登録受付を再開しました。' + choice
 		);
 	}
 	async function report(event: SubmitEvent) {
 		event.preventDefault();
-		if (!canReport || !confirm('DB 登録受付を停止して調査を登録しますか？')) return;
+		if (
+			!canReport ||
+			!confirm('DB 登録受付を停止して調査を登録しますか？「自動で戻す」も外れます。')
+		)
+			return;
+		const input = { sourceId, correlationId, requestId: requestId ?? null };
 		if (
 			await change(
-				() => reportInvestigation({ sourceId, correlationId, requestId: requestId ?? null }),
-				'調査の登録を受け付けました。同じ案件は既存の記録にまとめられます。'
+				async () => {
+					const next = await reportInvestigation(input);
+					reportFailures = clearReported(reportFailures, input);
+					return next;
+				},
+				'調査を登録し、DB 登録受付を停止しました。同じ案件は既存の記録にまとめられます。',
+				(e) => {
+					reportFailures = addFailure(reportFailures, {
+						...input,
+						text: reportFailureText(
+							e instanceof DbRequestError ? e.status : undefined,
+							e instanceof Error ? e.message : ''
+						)
+					});
+				}
 			)
 		) {
 			sourceId = '';
@@ -122,7 +197,7 @@
 	function close(id: number, input: Resolution) {
 		void change(
 			() => resolveInvestigation(id, input),
-			'調査を終了しました。登録受付は停止したままです。'
+			'調査を終了しました。登録受付は停止したままで、「自動で戻す」も外れました（停止も保存しました）。'
 		);
 	}
 </script>
@@ -132,33 +207,44 @@
 	<strong>
 		PLC 書き込み受付 ・ {plc === undefined ? '確認できません' : plc ? '受付中' : '停止中'}
 	</strong>
-	<strong>
-		DB 登録受付 ・ {loadFailed
-			? '確認できません'
-			: !snapshot
-				? '読込中'
-				: snapshot.enabled
-					? '受付中'
-					: '停止中'}
-	</strong>
+	<strong>DB 登録受付 ・ {view.label}{waiting ? '（操作の応答待ち）' : ''}</strong>
 	<button disabled={busy || loading} onclick={() => void refresh()}>受付状態を更新</button>
-	{#if snapshot?.enabled || loadFailed || snapshot?.auditFailed}
-		<button class="warning" disabled={busy} onclick={stop}>
-			{snapshot?.auditFailed ? '停止を維持して監査を再試行' : 'DB 登録受付を停止'}
-		</button>
+	{#if view.stop}
+		<button class="warning" disabled={busy} onclick={stop}>{view.stop}</button>
 	{/if}
 </div>
+<!-- 文が変わらない間は要素を作り直さないので、定期の更新では読み上げを繰り返さない。 -->
+{#if view.note?.alert}
+	<p role="alert" class="warning">{view.note.text}</p>
+{:else if view.note && !busy}
+	<p role="status">{view.note.text}</p>
+{/if}
 <p>
-	DB 登録受付は Hub 全体に適用され、再起動時は停止します。PLC
+	DB 登録受付は Hub 全体に適用されます。Hub
+	の再起動と監査の障害の後は、再開のときに「自動で戻す」を選んでいなければ停止したままです。PLC
 	書き込み受付や収集状態とは独立しています。停止しても開始済みの取引は取り消されません。
 </p>
-{#if loadFailed}<p role="alert" class="warning">
-		受付状態を確認できません。接続を確認し、状態を更新してください。
-	</p>{/if}
-{#if error}<p role="alert" class="warning">{error}</p>{:else if message}<p role="status">
+{#each reportFailures as failure (failure.sourceId + ' ' + failure.correlationId)}
+	<div class="fields failure">
+		<p role="alert" class="warning">
+			送信元 {failure.sourceId} / 相関 ID {failure.correlationId}
+			{failure.requestId === null ? '' : ` / 要求 ID ${failure.requestId}`} の報告: {failure.text}
+		</p>
+		<button
+			type="button"
+			onclick={() => (reportFailures = reportFailures.filter((f) => f !== failure))}
+		>
+			報告の失敗の知らせを閉じる
+		</button>
+	</div>
+{/each}
+{#if registeredNotice}<p role="status">{registeredNotice}</p>{/if}
+{#if busy}
+	<p role="status">Hub の応答を待っています。監査の障害中は 20 秒ほどかかることがあります。</p>
+{:else if error}<p role="alert" class="warning">{error}</p>{:else if message}<p role="status">
 		{message}
 	</p>{/if}
-{#if snapshot && !loadFailed}
+{#if snapshot && !unavailable}
 	<div class="fields">
 		<span>処理中 {snapshot.inFlight} 件</span>
 		<span>監査保留 {snapshot.pending} 件</span>
@@ -177,10 +263,19 @@
 			{/if}
 		</span>
 	</div>
-	{#if snapshot.auditFailed}
-		<p role="alert" class="warning">
-			監査の保存先を復旧後、停止を維持して監査を再試行してください。バッチは再登録されません。
-		</p>
+	{#if unknownReplies.length}
+		<h4>応答が結果不明になった登録（無人の送り直し）</h4>
+		<ul>
+			{#each unknownReplies as item (item.resourceId)}
+				<li>
+					{resourceLabel(item.resourceId, resources)} ・ {item.count} 件 ・ 最後
+					<time datetime={item.lastAt.replace(' ', 'T') + 'Z'}>
+						{formatSqliteUtc(item.lastAt)}
+					</time>
+				</li>
+			{/each}
+		</ul>
+		<p>監査の保持期間の中の件数です。続くときは、DB と回線を調べてください。</p>
 	{/if}
 	<fieldset disabled={busy}>
 		{#if !snapshot.enabled}
@@ -191,8 +286,14 @@
 						<input type="checkbox" bind:checked={transactionsEnded} /> 切断した接続を含め、外部 DB の該当取引はすべて終了した
 					</label>
 					<label>
-						<input type="checkbox" bind:checked={replayPrevented} /> SCADA などの送信元で元の要求が再実行されないことを確認した
+						<input type="checkbox" bind:checked={replayPrevented} /> 無人の送り直しを認めた定義を除き、送信元で元の要求が再実行されないことを確認した
 					</label>
+					<label>
+						<input type="checkbox" bind:checked={autoResume} /> Hub の再起動と監査の障害の後に、受付を自動で戻す
+					</label>
+					<p>
+						選ばなければ、どちらの後も停止したままです。管理者の停止、応答喪失の報告、調査の終了、無人の送り直しを認めない定義の結果不明で、この設定は外れます。
+					</p>
 					<button
 						class="primary"
 						disabled={!transactionsEnded || !replayPrevented}
@@ -215,7 +316,7 @@
 				<div class="fields">
 					<strong>調査 #{item.id} ・ {formatSqliteUtc(item.openedAt)}</strong>
 					<span>送信元 {item.sourceId ?? '未指定'} / 相関 ID {item.correlationId}</span>
-					<span>要求 ID {item.requestId ?? '不明'} ・ {outcomes[item.result] ?? item.result}</span>
+					<span>要求 ID {item.requestId ?? '不明'} ・ {resultText(item)}</span>
 					<button
 						disabled={snapshot.enabled || snapshot.inFlight !== 0}
 						onclick={() => (selected = item.id)}
@@ -228,11 +329,12 @@
 				{/if}
 			{/each}
 		{/if}
-		<details>
+		<details bind:open={reportOpen}>
 			<summary>送信元での応答喪失を報告</summary>
 			<p>
-				SCADA などで再送を止めてから登録します。DB 登録受付も停止します。送信元と相関 ID
-				は英数字・ハイフン・下線で各 1〜128 文字です。Hub の要求 ID が分かる場合は指定してください。
+				SCADA などで再送を止めてから登録します。DB
+				登録受付も停止し、「自動で戻す」も外れます。送信元と相関 ID は英数字・ハイフン・下線で各
+				1〜128 文字です。Hub の要求 ID が分かる場合は指定してください。
 			</p>
 			<form class="fields" onsubmit={report}>
 				<label>送信元 ID<input required maxlength="128" bind:value={sourceId} /></label>
@@ -290,7 +392,7 @@
 								<td>#{row.id} ・ {formatSqliteUtc(row.at)}</td><td>{row.correlationId}</td><td>
 									#{row.resourceId} ・ {row.contractVersion}
 								</td><td>
-									{outcomes[row.result] ?? row.result}{row.reason ? ' ・ ' + row.reason : ''}
+									{resultText(row)}
 								</td>
 							</tr>
 						{/each}
@@ -324,6 +426,10 @@
 	}
 	label {
 		margin: 0.5rem 0;
+	}
+	ul {
+		font-size: 0.82rem;
+		padding-left: 1.2rem;
 	}
 	p {
 		font-size: 0.82rem;

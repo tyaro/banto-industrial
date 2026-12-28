@@ -9,7 +9,8 @@ import {
 	recipeError,
 	pageError,
 	newPage,
-	purpose
+	purpose,
+	resendValue
 } from './dbResourceForm';
 
 describe('DB連携管理', () => {
@@ -121,5 +122,13 @@ describe('DB連携管理', () => {
 				selected
 			)
 		).toEqual([]);
+	});
+	it('無人の送り直しを認めないままなら、省略と manual の書き方を変えない', () => {
+		expect(resendValue(false, undefined)).toBeUndefined();
+		expect(resendValue(false, 'manual')).toBe('manual');
+		expect(resendValue(false, 'automatic')).toBeUndefined();
+		expect(resendValue(true, undefined)).toBe('automatic');
+		expect(JSON.stringify(forSave(newDefinition('command')))).not.toContain('resend');
+		expect(forSave({ ...newDefinition('command'), resend: 'manual' }).resend).toBe('manual');
 	});
 });

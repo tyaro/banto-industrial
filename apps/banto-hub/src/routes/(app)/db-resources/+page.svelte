@@ -169,7 +169,7 @@
 			PostgreSQL
 			の表・ビューを定義し、検証してから有効化します。外部アプリは専用キーで一覧照会・レシピ照会・バッチ登録を実行できます。用途が未指定の照会は非公開です。
 		</p>
-		<section><CommandControl /></section>
+		<section><CommandControl resources={loaded ? rows : null} /></section>
 		{#if error}<p role="alert">{error}</p>{/if}
 		<fieldset disabled={busy}>
 			<div class="fields">
@@ -224,12 +224,24 @@
 													: '未検証'}<br />{connections.find((c) => c.id === row.draft.connectionId)
 													?.name ?? '#' + row.draft.connectionId} / {row.draft.schema}.{row.draft
 													.table}
+												{#if row.draft.resend === 'automatic'}
+													<br />下書き ・ 無人の送り直しを認める
+												{/if}
 											</td>
 											<td>
 												{#if row.activeVersion !== null}{purpose(row.kind, row.activeMode)}<br
 													/>v{row.activeVersion}<br /><code>
 														{row.contractVersion}
-													</code>{:else}無効{/if}
+													</code>
+													{#if row.kind === 'command'}
+														<!-- 一覧の応答が持つ設定は下書きの分だけ。版が違えば有効版の設定は言わない。 -->
+														{#if row.activeVersion !== row.draftVersion}
+															<br />無人の送り直し ・ 下書きと版が違うため、ここでは確認できません
+														{:else if row.draft.resend === 'automatic'}
+															<br />無人の送り直しを認める
+														{/if}
+													{/if}
+												{:else}無効{/if}
 											</td>
 											<td>
 												<div class="fields">

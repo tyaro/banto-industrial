@@ -56,10 +56,10 @@
 //!   duplicate with [`DbDuplicateContent::Match`];
 //! - attempts are at least 5 s apart, longer if the failure lasts.
 //!
-//! **Do not use unattended resending yet**: the Hub now keeps accepting
-//! registrations of such a command after an unknown result and can resume by
-//! itself after a restart or an audit failure, but its admin UI and the
-//! operating procedures are not ready.
+//! The Hub administrator allows this per command, and separately chooses
+//! whether acceptance comes back by itself after a restart or an audit failure
+//! (docs/hub/banto-hub-operations.md, chapter 3). A Hub that does not report
+//! the policy counts as [`DbResendPolicy::Manual`]: do not resend.
 //!
 //! # The confirmation
 //!

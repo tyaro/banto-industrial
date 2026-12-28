@@ -1305,6 +1305,10 @@
             },
             "type": "array"
           },
+          "resumesAfterRecovery": {
+            "description": "監査の障害が直り、処理中の登録が終わると、Hub が受付を自動で戻す予定（#1710）。\n起動時の監査の失敗の後は false で、管理者の再開が要る。",
+            "type": "boolean"
+          },
           "retention": {
             "items": {
               "$ref": "#/components/schemas/DbAuditRetention"
@@ -1336,6 +1340,7 @@
           "enabled",
           "autoResume",
           "stopUnsaved",
+          "resumesAfterRecovery",
           "inFlight",
           "pending",
           "unresolved",

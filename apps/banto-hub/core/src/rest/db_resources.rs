@@ -434,6 +434,9 @@ struct DbCommandStatus {
     /// 停止を設定 DB に保存できていない（Hub が保存し直す）。このまま Hub を再起動すると
     /// 受付が戻ることがある。
     stop_unsaved: bool,
+    /// 監査の障害が直り、処理中の登録が終わると、Hub が受付を自動で戻す予定（#1710）。
+    /// 起動時の監査の失敗の後は false で、管理者の再開が要る。
+    resumes_after_recovery: bool,
     in_flight: i64,
     pending: i64,
     unresolved: i64,
