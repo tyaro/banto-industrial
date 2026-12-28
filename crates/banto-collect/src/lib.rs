@@ -39,6 +39,11 @@
 //!   concurrency design (one task per connection, in-task min-deadline
 //!   scheduler, non-blocking reconnect). [`BackoffConfig`] and
 //!   [`ConnectionStatus`] are its public surface.
+//! - `save` (private, 2026-12-28, docs/crates/banto-collect-save-queue-design.md):
+//!   reading and saving are separate. A connection task puts each row in a
+//!   queue and goes back to its next tick; one saver per writer takes the rows
+//!   out in order and appends them, so a stalled disk delays the records but
+//!   costs no tick. [`SaveStatus`] says how much is not on disk yet.
 //! - [`client`] (R2b-3a-3, docs/hub/driver/banto-hub-driver-io-design.md §4.3): the
 //!   [`CollectClient`] a task reads through, the [`ClientFactory`] seam
 //!   (connection key -> client), and the one production client,
@@ -91,6 +96,8 @@ pub mod event;
 // #383 段階3 P3: the external value source (banto-hub as a data source) -
 // the trait the app implements and the pure mapping the task uses.
 pub mod external;
+// The queue between reading and saving.
+mod save;
 mod schedule;
 pub mod sessions;
 mod task;
@@ -118,6 +125,7 @@ pub use event::{
 pub use external::{
     ExternalLink, ExternalQuality, ExternalReading, ExternalSnapshot, ExternalSource,
 };
+pub use save::{SaveStatus, SaveStatusHandle};
 pub use schedule::GroupTiming;
 pub use sessions::{BrokerSessions, SessionSync};
 pub use task::{BackoffConfig, ConnectionStatus, EXTERNAL_RECONNECT_ATTEMPT};

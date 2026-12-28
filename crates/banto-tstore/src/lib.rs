@@ -76,6 +76,11 @@
 //! ファイル選び（[`findable::candidate_date_range`]）と保持期間の削除
 //! （[`files::prune_files`]）はこの契約に依存する。
 //!
+//! 読取りと保存を分ける呼び手（`banto-collect`）のための口は [`writer`] のモジュール doc
+//! 「列を挟む書き手」: 行き先の日付を渡す [`writer::TsWriter::append_queued`]、書き手のロックを
+//! 待たずに読める確定の状態 [`writer::TsWriter::save_status`]、書き手の外で持つ日付を写す
+//! [`writer::TsWriter::with_held_dates`]。
+//!
 //! [`error`][]: [`error::TstoreError`]。
 
 pub mod clock;
@@ -108,4 +113,6 @@ pub use place::{
     ReadOnlyFile, EVACUATED_INFIX,
 };
 pub use reader::{Sample, TsReader, TsSnapshot};
-pub use writer::{TsWriter, WriterOptions};
+pub use writer::{
+    HeldDates, QueuedRow, TsWriter, WriterOptions, WriterSaveStatus, WriterStatusHandle,
+};

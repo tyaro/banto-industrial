@@ -6,7 +6,7 @@ from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from .sources import events, samples
+from .sources import events, samples, save_until_stop
 
 
 def make_tstore(path, rows, group="grp:1", period_ms=1000, table="samples_1"):
@@ -43,6 +43,79 @@ TWO_GROUPS = [
     (1710, "conn:1", ENTERED, entered_detail("grp:2", 700)),
     (1770, "conn:1", CLEARED, cleared_detail("grp:2", 2, 900, 3, stopping=True)),
     (1900, "conn:1", CLEARED, cleared_detail("grp:1", 4, 800, 1)),
+]
+# 行の破棄の記録（収集全体の出来事で接続キーは無い）。理由の文は回収で持ち出さない。
+DROPS = [
+    (1950, None, "save_dropped_entered", "保存待ちが上限を超えたため、古い行から捨て始めました（記録に残りません）"),
+    (1960, None, "save_dropped_cleared", "行を捨てる状態が終わりました（捨てた行 12）"),
+    (1970, None, "save_dropped_entered", "SECRET"),
+    (1980, None, "save_dropped_cleared",
+     "行を捨てる状態が終わりました（捨てた行 5。うち最後の書き出しの失敗で 3: SECRET）\n（SECRET）"),
+]
+DROPPED_ROWS = (17, 3)  # DROPS の合計と、うち最後の書き出しの失敗
+
+
+def dropped(ts, rows):
+    """行の破棄の始まりと終わりの 1 組。"""
+    return [(ts, None, "save_dropped_entered", DROPS[0][3]),
+            (ts, None, "save_dropped_cleared", f"行を捨てる状態が終わりました（捨てた行 {rows}）")]
+
+
+START, STOP = "collection_started", "collection_stopped"
+APPEND_FAILED, APPEND_OK = "append_failure_entered", "append_failure_cleared"
+# 回収の試験用の 3 つの運転: 期間の後で破棄して停止、破棄なしで停止、停止の記録なし。
+AFTER_WINDOW = [
+    (3900, None, START), *dropped(5500, 7), (5600, None, STOP),
+    (6900, None, START), (8500, None, STOP), (9900, None, START),
+]
+# (名前, 出来事, 状態, 収集停止の時刻, 捨てた行)。期間は [1000, 2000)。
+SAVE_CASES = [
+    ("停止の記録だけ", [(500, None, START), (2500, None, STOP)], "confirmed", 2500, 0),
+    ("終了時刻ちょうどの停止", [(500, None, START), (2000, None, STOP)], "confirmed", 2000, 0),
+    ("期間外だけの破棄", [(500, None, START), *dropped(2400, 7), (2500, None, STOP)],
+     "failed", 2500, 7),
+    ("期間内の破棄", [(500, None, START), *dropped(1500, 4), (2500, None, STOP)],
+     "failed", 2500, 4),
+    ("最後の書き出しの失敗（停止の記録は無い）", [(500, None, START), *dropped(2500, 3)],
+     "failed", None, 3),
+    ("最後の書き出しの失敗の後の別の運転",
+     [(500, None, START), *dropped(2500, 3), (3000, None, START), *dropped(3100, 9),
+      (3500, None, STOP)], "failed", None, 3),
+    ("停止なし", [(500, None, START), (1500, "conn:1", "plc_connected")], "unconfirmed", None, 0),
+    ("記録なし", [], "unconfirmed", None, 0),
+    ("停止なしで別の運転", [(500, None, START), (3000, None, START), (3500, None, STOP)],
+     "unconfirmed", None, 0),
+    ("開始の記録も停止も無く別の運転", [(3000, None, START), (3500, None, STOP)],
+     "unconfirmed", None, 0),
+    ("異常終了の後の別の運転",
+     [(500, None, START), (3000, None, "abnormal_end"), (3000, None, START), (3500, None, STOP)],
+     "unconfirmed", None, 0),
+    ("停止の後の別の運転の破棄",
+     [(500, None, START), (2500, None, STOP), (2600, None, START), *dropped(2700, 9),
+      (2800, "conn:1", APPEND_FAILED), (2900, None, STOP)], "confirmed", 2500, 0),
+    ("測定中の停止と起動",
+     [(500, None, START), (1200, None, STOP), (1300, None, START), (2500, None, STOP)],
+     "confirmed", 2500, 0),
+    ("測定中の停止で終わり、期間の後に別の運転",
+     [(500, None, START), (1200, None, STOP), (2600, None, START), *dropped(2700, 9),
+      (2900, None, STOP)], "confirmed", 1200, 0),
+    ("測定中に停止の記録のない起動",
+     [(500, None, START), (1300, None, START), (2500, None, STOP)], "unconfirmed", 2500, 0),
+    ("測定中の異常終了",
+     [(500, None, START), (1300, None, "abnormal_end"), (1301, None, START), (2500, None, STOP)],
+     "unconfirmed", 2500, 0),
+    ("期間の前の破棄と失敗は含めない",
+     [(500, None, START), *dropped(600, 9), (700, "conn:1", APPEND_FAILED),
+      (800, "conn:1", APPEND_OK), (2500, None, STOP)], "confirmed", 2500, 0),
+    ("期間の前から続く書き込みの失敗",
+     [(500, None, START), (700, "conn:1", APPEND_FAILED), (2500, None, STOP)], "failed", 2500, 0),
+    ("期間外の書き込みの失敗",
+     [(500, None, START), (2300, "conn:1", APPEND_FAILED), (2500, None, STOP)], "failed", 2500, 0),
+    ("終わりの記録がない破棄",
+     [(500, None, START), dropped(2400, 7)[0], (2500, None, STOP)], "unconfirmed", 2500, 0),
+    ("数を読めない破棄",
+     [(500, None, START), (2400, None, "save_dropped_entered"),
+      (2400, None, "save_dropped_cleared", "SECRET"), (2500, None, STOP)], "unconfirmed", 2500, 0),
 ]
 BAD_DETAILS = [
     (ENTERED, entered_detail("grp:1", 600) + "SECRET"),
@@ -181,6 +254,47 @@ class SourcesTest(unittest.TestCase):
             self.assertEqual(len(warnings), 4)
             self.assertNotIn("SECRET", repr(warnings))
             self.db.unlink()
+
+    def test_dropped_rows_are_summed_from_the_cleared_records(self):
+        for make in (make_hub, make_historian):
+            with self.subTest(source=make.__name__):
+                path = self.folder / f"drops-{make.__name__}.sqlite3"
+                make(path, DROPS)
+                saving = save_until_stop(path, 0, 3000)
+                self.assertEqual(saving["status"], "failed")
+                self.assertEqual((saving["dropped_rows"], saving["dropped_rows_at_final_flush"]),
+                                 DROPPED_ROWS)
+                self.assertEqual(saving["unconfirmed_reasons"], ["収集停止の記録がありません"])
+
+    def test_saving_is_followed_until_the_run_stops(self):
+        for make in (make_hub, make_historian):
+            for i, (name, rows, status, stopped, lost) in enumerate(SAVE_CASES):
+                with self.subTest(source=make.__name__, case=name):
+                    path = self.folder / f"save-{make.__name__}-{i}.sqlite3"
+                    make(path, rows)
+                    saving = save_until_stop(path, 1000, 2000)
+                    self.assertEqual((saving["status"], saving["stopped_ms"], saving["dropped_rows"]),
+                                     (status, stopped, lost), saving)
+                    if status != "failed":
+                        self.assertEqual(bool(saving["unconfirmed_reasons"]), status == "unconfirmed")
+                    self.assertNotIn("SECRET", repr(saving))
+
+    def test_an_event_gap_before_the_stop_leaves_the_saving_unconfirmed(self):
+        for gap, status in ((2400, "unconfirmed"), (500, "confirmed"), (2600, "confirmed")):
+            with self.subTest(gap=gap):
+                make_historian(self.db, [(400, None, START), (2500, None, STOP)])
+                with closing(sqlite3.connect(self.db)) as db, db:
+                    db.execute("INSERT INTO event_gaps VALUES ('local','19700101','19700101',?,?)",
+                               (gap, gap))
+                self.assertEqual(save_until_stop(self.db, 1000, 2000)["status"], status)
+                self.db.unlink()
+
+    def test_an_old_export_without_drop_records_is_unconfirmed(self):
+        make_hub(self.db, [(500, None, START), (2500, None, STOP)])
+        with closing(sqlite3.connect(self.db)) as db, db:
+            for column in ("group_key", "late_ms", "over_count", "max_late_ms", "skipped"):
+                db.execute(f"ALTER TABLE collect_events ADD COLUMN {column}")
+        self.assertEqual(save_until_stop(self.db, 1000, 2000)["status"], "unconfirmed")
 
     def test_late_details_are_parsed_only_when_the_whole_text_matches(self):
         for make in (make_hub, make_historian):

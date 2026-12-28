@@ -100,6 +100,16 @@ pub enum EventKind {
     /// carries how many reads were late, the latest one, and how many ticks
     /// were skipped.
     CollectionLateCleared,
+    /// Rows started being dropped, i.e. they will be missing from the records
+    /// (2026-12-28 オーナー決定, docs/crates/banto-collect-save-queue-design.md
+    /// §3.1・§3.3): too many rows were waiting to be saved, or the final write
+    /// of a data file failed. Collector-wide, emitted once per episode;
+    /// `detail` says why.
+    SaveDroppedEntered,
+    /// The companion edge to [`EventKind::SaveDroppedEntered`]: everything that
+    /// was waiting has been handed over again, or the data file was closed.
+    /// `detail` carries how many rows were dropped.
+    SaveDroppedCleared,
 }
 
 impl EventKind {
@@ -119,6 +129,8 @@ impl EventKind {
             EventKind::AppendFailureCleared => "append_failure_cleared",
             EventKind::CollectionLateEntered => "collection_late_entered",
             EventKind::CollectionLateCleared => "collection_late_cleared",
+            EventKind::SaveDroppedEntered => "save_dropped_entered",
+            EventKind::SaveDroppedCleared => "save_dropped_cleared",
         }
     }
 }
@@ -190,6 +202,14 @@ impl CollectEvent {
             value: None,
             limit_value: None,
             detail: None,
+        }
+    }
+
+    /// A collector-wide event with a `detail` (`save_dropped_*`).
+    pub(crate) fn collector(ts_ms: i64, kind: EventKind, detail: String) -> Self {
+        Self {
+            detail: Some(detail),
+            ..Self::lifecycle(ts_ms, kind)
         }
     }
 

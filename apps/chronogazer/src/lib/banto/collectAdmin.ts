@@ -1435,6 +1435,8 @@ const eventKindLabels: Record<string, string> = {
 	append_failure_cleared: '書き込み復帰',
 	collection_late_entered: '収集の遅れ',
 	collection_late_cleared: '収集の遅れ復帰',
+	save_dropped_entered: '記録の欠落',
+	save_dropped_cleared: '記録の欠落の終わり',
 	abnormal_end: '異常終了',
 	archive_rewritten: 'アーカイブ再作成',
 	archive_failed: 'アーカイブ作成失敗',
