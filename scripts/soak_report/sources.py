@@ -134,6 +134,28 @@ _DETAIL = {
 }
 _EXPORTED = ("group_key", "late_ms", "over_count", "max_late_ms", "skipped")
 
+# 行の破棄の終わり（banto-collect の save.rs）。理由の文は使わない。回収
+# （Export-Soak.ps1）は数だけで組み立て直した文を dropped_detail 列に入れる。
+_DROPPED = re.compile(
+    f"行を捨てる状態が終わりました（捨てた行 {_NUM}"
+    f"(?:。うち最後の書き出しの失敗で {_NUM}(?:: .*)?)?）", re.DOTALL)
+
+
+def _drop_warnings(entered: int, cleared: list) -> list[str]:
+    """捨てた行の合計。cleared は終わりの記録の詳細文。"""
+    matches = [_DROPPED.fullmatch(v) if isinstance(v, str) else None for v in cleared]
+    found = [m for m in matches if m]
+    out = []
+    if found:
+        total = sum(int(m[1]) for m in found)
+        final = sum(int(m[2] or 0) for m in found)
+        out.append(f"期間中に捨てた行は {total} 行です（うち最後の書き出しの失敗で {final} 行）")
+    if len(found) < len(matches):
+        out.append("捨てた行の数を読み取れない記録があります")
+    if entered > len(cleared):
+        out.append("期間内に終わりの記録がない行の破棄があります（捨てた行の数は不明）")
+    return out
+
 
 def _late_info(kind: str, values: tuple) -> dict | None:
     """回収で取り出した列、または詳細文 1 列から、遅れのグループと数値を作る。"""
@@ -173,6 +195,8 @@ _WARN = {
     "append_failure_cleared": "期間中に記録失敗からの復帰が記録されています",
     "collection_late_entered": "期間中に収集の遅れが記録されています",
     "collection_late_cleared": "期間中に収集の遅れからの復帰が記録されています",
+    "save_dropped_entered": "期間中に行の破棄が記録されています",
+    "save_dropped_cleared": "期間中に行の破棄の終わりが記録されています",
     "abnormal_end": "期間中に異常終了が記録されています",
 }
 
@@ -186,6 +210,8 @@ def events(db: Path, start_ms: int,
     rows = []
     warnings = []
     has_gaps = False
+    drops_entered = 0
+    drops_cleared = []
     with _open(db) as conn:
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
         if "events" in tables and "collect_events" not in tables:
@@ -202,6 +228,7 @@ def events(db: Path, start_ms: int,
         columns = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
         if "group_key" in columns:
             extra = ", ".join(_EXPORTED)
+            extra += ", dropped_detail" if "dropped_detail" in columns else ", NULL"
         else:
             extra = detail if detail in columns else "NULL"
         for timestamp, key, kind, *values in conn.execute(query.format(extra=extra), (start_ms, end_ms)):
@@ -214,9 +241,14 @@ def events(db: Path, start_ms: int,
             elif kind in LATE:
                 if not isinstance(key, str) or not re.fullmatch(r"conn:[0-9]+", key):
                     raise ValueError("出来事の接続キーが不正です")
-                rows.append((timestamp, key, kind, _late_info(kind, tuple(values))))
+                rows.append((timestamp, key, kind, _late_info(kind, tuple(values[:len(_EXPORTED)]))))
             elif kind in ("collection_started", "collection_stopped", "abnormal_end"):
                 rows.append((timestamp, None, kind))
+            elif kind == "save_dropped_entered":
+                drops_entered += 1
+            elif kind == "save_dropped_cleared":
+                drops_cleared.append(values[-1])
             if kind in _WARN and _WARN[kind] not in warnings:
                 warnings.append(_WARN[kind])
+    warnings.extend(_drop_warnings(drops_entered, drops_cleared))
     return source, rows, warnings, has_gaps

@@ -44,6 +44,15 @@ TWO_GROUPS = [
     (1770, "conn:1", CLEARED, cleared_detail("grp:2", 2, 900, 3, stopping=True)),
     (1900, "conn:1", CLEARED, cleared_detail("grp:1", 4, 800, 1)),
 ]
+# 行の破棄の記録（収集全体の出来事で接続キーは無い）。理由の文は回収で持ち出さない。
+DROPS = [
+    (1950, None, "save_dropped_entered", "保存待ちが上限を超えたため、古い行から捨て始めました（記録に残りません）"),
+    (1960, None, "save_dropped_cleared", "行を捨てる状態が終わりました（捨てた行 12）"),
+    (1970, None, "save_dropped_entered", "SECRET"),
+    (1980, None, "save_dropped_cleared",
+     "行を捨てる状態が終わりました（捨てた行 5。うち最後の書き出しの失敗で 3: SECRET）\n（SECRET）"),
+]
+DROP_WARNING = "期間中に捨てた行は 17 行です（うち最後の書き出しの失敗で 3 行）"
 BAD_DETAILS = [
     (ENTERED, entered_detail("grp:1", 600) + "SECRET"),
     (ENTERED, "SECRET" + entered_detail("grp:1", 600)),
@@ -181,6 +190,17 @@ class SourcesTest(unittest.TestCase):
             self.assertEqual(len(warnings), 4)
             self.assertNotIn("SECRET", repr(warnings))
             self.db.unlink()
+
+    def test_dropped_rows_are_summed_from_the_cleared_records(self):
+        for make in (make_hub, make_historian):
+            with self.subTest(source=make.__name__):
+                path = self.folder / f"drops-{make.__name__}.sqlite3"
+                make(path, DROPS)
+                warnings = events(path, 0, 3000)[2]
+                self.assertIn(DROP_WARNING, warnings)
+                self.assertFalse([w for w in warnings if "不明" in w or "読み取れない" in w])
+                self.assertIn("期間内に終わりの記録がない行の破棄があります（捨てた行の数は不明）",
+                              events(path, 0, 1960)[2])
 
     def test_late_details_are_parsed_only_when_the_whole_text_matches(self):
         for make in (make_hub, make_historian):

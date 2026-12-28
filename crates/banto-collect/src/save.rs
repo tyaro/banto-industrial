@@ -484,7 +484,22 @@ impl SaveBoard {
 
     fn retire(&self, queue: &Arc<SaveQueue>) {
         let mut state = lock(&self.state);
-        lock(&queue.state).finished = true;
+        let left = {
+            // 閉じた後に入った行（`Collector` を止めずに手放したとき）はもう書かれないので、
+            // `finished` を立てるのと同じロックの中で、捨てた行に数える。
+            let mut queued = lock(&queue.state);
+            queued.finished = true;
+            let left = queued.rows.len() + usize::from(queued.in_flight.is_some());
+            queued.dropped += left as u64;
+            queued.rows.clear();
+            queued.in_flight = None;
+            queued.cells = 0;
+            queued.dates.clear();
+            left
+        };
+        if left > 0 {
+            eprintln!("banto-collect: 保存の処理が終わるときに残っていた {left} 行を捨てました");
+        }
         let last = queue.status();
         state.live.retain(|live| !Arc::ptr_eq(live, queue));
         state.retired.dropped_rows += last.dropped_rows;

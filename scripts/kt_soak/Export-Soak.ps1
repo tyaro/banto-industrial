@@ -164,6 +164,8 @@ foreach ($role in 'hub','chrono') {
 
 # 収集の遅れの 2 種類は、詳細文が固定書式（banto-collect の task.rs）と全文一致するときだけ、
 # グループのキーと数値を列にして持ち出す。合わなければ NULL。詳細文そのものは持ち出さない。
+# 行の破棄の終わりは、捨てた行の数（と最後の書き出しの失敗の数）だけを取り出し、決まった文に
+# 組み立て直して dropped_detail 列に入れる。理由の文は持ち出さない。
 # 同じ書式の解釈が scripts/soak_report/sources.py にもある。
 function Get-Between([string]$Column, [string]$Left, [string]$Right) {
     $from = "instr($Column,'$Left')+$($Left.Length)"
@@ -180,7 +182,14 @@ function Get-LateSql([string]$Columns, [string]$Detail, [string]$From) {
         'グループ '||g||' の読み始めの遅れが収まりました（超えた回数 '||n||'、最大 '||m||'ms、飛ばした刻み '||s||'）',
         'グループ '||g||' の読み始めの遅れが続いたまま収集を止めました（超えた回数 '||n||'、最大 '||m||'ms、飛ばした刻み '||s||'）')
         AND $group AND $(Test-Digits 'n') AND $(Test-Digits 'm') AND $(Test-Digits 's')"
+    $head = '行を捨てる状態が終わりました（捨てた行 '
+    $failed = '。うち最後の書き出しの失敗で '
+    $alone = "kind='save_dropped_cleared' AND d='$head'||r||'）' AND $(Test-Digits 'r')"
+    $lost = "kind='save_dropped_cleared' AND instr(d,'$head'||t||'$failed'||f||': ')=1
+        AND substr(d,-1)='）' AND $(Test-Digits 't') AND $(Test-Digits 'f')"
     return "SELECT $Columns,
+        CASE WHEN $alone THEN '$head'||r||'）'
+             WHEN $lost THEN '$head'||t||'$failed'||f||'）' END AS dropped_detail,
         CASE WHEN e_ok OR c_ok THEN g END AS group_key,
         CASE WHEN e_ok THEN CAST(a AS INTEGER) END AS late_ms,
         CASE WHEN c_ok THEN CAST(n AS INTEGER) END AS over_count,
@@ -192,7 +201,10 @@ function Get-LateSql([string]$Columns, [string]$Detail, [string]$From) {
         $(Get-Between $Detail '（境界 ' 'ms）') AS b,
         $(Get-Between $Detail '超えた回数 ' '、最大 ') AS n,
         $(Get-Between $Detail '、最大 ' 'ms、飛ばした') AS m,
-        $(Get-Between $Detail '飛ばした刻み ' '）') AS s
+        $(Get-Between $Detail '飛ばした刻み ' '）') AS s,
+        $(Get-Between $Detail '（捨てた行 ' '）') AS r,
+        $(Get-Between $Detail '（捨てた行 ' '。うち') AS t,
+        $(Get-Between $Detail '失敗で ' ': ') AS f
         FROM $From))"
 }
 
@@ -200,7 +212,7 @@ function Get-LateSql([string]$Columns, [string]$Detail, [string]$From) {
 $kinds = "('plc_connected','plc_disconnected','plc_reconnected','collection_started',
            'collection_stopped','clock_regression_entered','clock_regression_cleared',
            'append_failure_entered','append_failure_cleared','collection_late_entered',
-           'collection_late_cleared','abnormal_end')"
+           'collection_late_cleared','save_dropped_entered','save_dropped_cleared','abnormal_end')"
 $null = [KtSoakSqlite]::Run("$out\hub\events.sqlite3", "$hubSql
     CREATE TABLE collect_events AS $(Get-LateSql 'id,ts,kind,connection_key' 'detail' `
         "src.collect_events WHERE kind IN $kinds");")

@@ -395,6 +395,22 @@ async fn a_row_pushed_right_after_the_queue_emptied_is_never_left_behind() {
     assert_eq!(rig.stored().await.len(), 300);
 }
 
+/// 保存の処理が終わる時点で列に残っていた行は、捨てた行に数える。1 スレッドのランタイムで
+/// 待たずに進めるので、保存の処理は行を取り出さない。
+#[tokio::test]
+async fn rows_left_in_the_queue_at_retire_are_counted_as_dropped() {
+    let rig = Rig::new(MAX_QUEUED_CELLS).await;
+    let worker = rig.worker().await;
+    let queue = worker.queue();
+    for i in 0..3 {
+        queue.push(row(T0_MS + i * 100, i as f64));
+    }
+    rig.board.retire(&queue);
+    let status = rig.board.status();
+    assert_eq!(status.dropped_rows, 3);
+    assert_eq!(status.unsaved_rows, 0);
+}
+
 // --- H4: append-failure tracker (pure logic) ---------------------------
 
 #[test]
