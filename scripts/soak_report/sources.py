@@ -304,15 +304,21 @@ def save_until_stop(db: Path, start_ms: int, end_ms: int) -> dict:
     ときだけ収集停止を記録する（banto-collect の collector.rs）ので、停止の記録は、その時点で
     未確定の行が無いことの証拠になる。停止の記録なしに次の収集が始まった所があれば確かめられない。
     同じ範囲の保存の遅れ（save_late_*）も数えるが、行は失われていないので status には使わない。
+
+    期間内の停止より後から end_ms までに出来事の欠けがあれば、起動し直しの記録が失われたかも
+    しれないので、その停止で打ち切らず、次の記録まで読む。欠けを調べる範囲も、少なくとも
+    end_ms まで。
     """
     running = None  # 記録が無ければ None（分からない）
     stopped_ms = None
+    stop_seen = -(2**62)  # 最後に止まったと記録された時刻
     unclean = entered = cleared = rows = final = unreadable = failures = recoveries = 0
     carried = 0  # 期間の開始の時点で続いている書き込みの失敗
     late = late_unreadable = 0
     late_ms = late_rows = None
     with _open(db) as conn:
         _, query, has_drops = _layout(conn)
+        ranges = list(_gap_ranges(conn, end_ms))
         for ts, _, kind, *values in conn.execute(query, (-(2**62), 2**62)):
             if not isinstance(ts, int):
                 raise ValueError("出来事の時刻が整数ではありません")
@@ -320,20 +326,27 @@ def save_until_stop(db: Path, start_ms: int, end_ms: int) -> dict:
                 if kind in ("collection_started", "collection_stopped", "abnormal_end"):
                     running = kind == "collection_started"
                     carried = 0
+                    if not running:
+                        stop_seen = ts
                 elif kind == "append_failure_entered":
                     carried += 1
                 elif kind == "append_failure_cleared":
                     carried = max(carried - 1, 0)
                 continue
             if ts >= end_ms and running is False:
-                break
+                if not (stop_seen < end_ms
+                        and any(hi >= max(start_ms, stop_seen) for _, hi in ranges)):
+                    break
+                running, stopped_ms = None, None
             if kind == "collection_stopped":
-                running, stopped_ms = False, ts
+                running, stopped_ms, stop_seen = False, ts, ts
             elif kind in ("collection_started", "abnormal_end"):
                 # どちらも次の起動の側の記録。前の運転に停止の記録が無かったことが分かる。
                 if running or (running is None and (ts >= end_ms or kind == "abnormal_end")):
                     unclean += 1
                 running, stopped_ms = kind == "collection_started", None
+                if not running:
+                    stop_seen = ts
                 if ts >= end_ms:
                     break
             elif kind == "save_dropped_entered":
@@ -359,7 +372,7 @@ def save_until_stop(db: Path, start_ms: int, end_ms: int) -> dict:
                 failures += 1
             elif kind == "append_failure_cleared":
                 recoveries += 1
-        until = 2**62 if stopped_ms is None else stopped_ms + 1
+        until = 2**62 if stopped_ms is None else max(end_ms, stopped_ms + 1)
         has_gaps = any(hi >= start_ms for _, hi in _gap_ranges(conn, until))
 
     reasons = []

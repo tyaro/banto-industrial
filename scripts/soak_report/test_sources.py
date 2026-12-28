@@ -346,6 +346,53 @@ class SourcesTest(unittest.TestCase):
                 self.assertNotIn("SECRET", repr(saving))
                 self.db.unlink()
 
+    def test_a_gap_after_an_early_stop_is_looked_for_up_to_the_end_of_the_period(self):
+        # 1500 で停止した後、再開の記録を保存できず、収集は期間の終わりまで続いた。
+        rows = [(500, None, START), (1500, None, STOP), lost_events(1501, 1800),
+                (2500, None, STOP)]
+        for exported in (False, True):
+            with self.subTest(exported=exported):
+                make_hub(self.db, rows)
+                if exported:
+                    with closing(sqlite3.connect(self.db)) as db, db:
+                        for column in ("group_key", "late_ms", "over_count", "max_late_ms",
+                                       "skipped", "dropped_detail", "lost_detail"):
+                            db.execute(f"ALTER TABLE collect_events ADD COLUMN {column}")
+                        db.execute("UPDATE collect_events SET lost_detail=detail "
+                                   "WHERE kind='events_dropped'")
+                        db.execute("ALTER TABLE collect_events DROP COLUMN detail")
+                saving = save_until_stop(self.db, 1000, 2000)
+                self.assertEqual((saving["status"], saving["stopped_ms"]),
+                                 ("unconfirmed", 2500), saving)
+                self.db.unlink()
+
+    def test_a_chronogazer_gap_after_an_early_stop_leaves_the_saving_unconfirmed(self):
+        for gap, status in ((1600, "unconfirmed"), (2600, "confirmed")):
+            with self.subTest(gap=gap):
+                make_historian(self.db, [(500, None, START), (1500, None, STOP)])
+                with closing(sqlite3.connect(self.db)) as db, db:
+                    db.execute("INSERT INTO event_gaps VALUES ('local','19700101','19700101',?,?)",
+                               (gap, gap))
+                self.assertEqual(save_until_stop(self.db, 1000, 2000)["status"], status)
+                self.db.unlink()
+
+    def test_records_after_the_period_are_read_when_an_early_stop_may_be_stale(self):
+        for make in (make_hub, make_historian):
+            with self.subTest(source=make.__name__):
+                path = self.folder / f"stale-{make.__name__}.sqlite3"
+                make(path, [(500, None, START), (1500, None, STOP), *dropped(2100, 5),
+                            (2500, None, STOP), (2600, None, START), *dropped(2700, 7)])
+                with closing(sqlite3.connect(path)) as db, db:
+                    if make is make_hub:
+                        db.execute("INSERT INTO collect_events VALUES (NULL,?,?,?,?)",
+                                   lost_events(1501, 1800))
+                    else:
+                        db.execute("INSERT INTO event_gaps VALUES "
+                                   "('local','19700101','19700101',1501,1800)")
+                saving = save_until_stop(path, 1000, 2000)
+                self.assertEqual((saving["status"], saving["stopped_ms"], saving["dropped_rows"]),
+                                 ("failed", 2500, 5), saving)
+
     def test_an_old_export_without_drop_records_is_unconfirmed(self):
         columns = ["group_key", "late_ms", "over_count", "max_late_ms", "skipped"]
         for more, hub, chronogazer in (
