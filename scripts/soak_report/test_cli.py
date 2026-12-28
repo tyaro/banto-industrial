@@ -10,7 +10,7 @@ import tempfile
 import unittest
 
 from .test_sources import (ENTERED, TWO_GROUPS, entered_detail, cleared_detail, CLEARED,
-                           make_historian, make_hub, make_tstore)
+                           dropped, make_historian, make_hub, make_tstore)
 
 
 START = 1_797_724_800_000  # 2026-12-20 00:00 UTC
@@ -190,6 +190,25 @@ class CliTest(unittest.TestCase):
         section = self.cli("--events", self.events).stdout.split("## 収集の遅れ", 1)[1]
         self.assertIn("不完全", section)
         self.assertIn("最長の継続時間 (ms) | 未測定", section)
+
+    def test_saving_until_the_stop_after_the_window(self):
+        run = [(START - 100, None, "collection_started"), (START + 9000, None, "collection_stopped")]
+        for name, rows, status, text in (
+            ("ok", run, "confirmed", "**確認済み: 捨てた行 0**"),
+            ("lost", [*run, *dropped(START + 8000, 7)], "failed", "**不合格の扱い: 捨てた行 7（"),
+            ("open", run[:1], "unconfirmed", "**未確認: "),
+        ):
+            with self.subTest(name=name):
+                path = self.data / f"{name}.sqlite3"
+                make_hub(path, rows)
+                data = json.loads(self.cli("--events", path, "--format", "json").stdout)
+                self.assertEqual(data["save_until_stop"]["status"], status)
+                # 期間の外の出来事は、期間内の注意には出ない。
+                self.assertFalse([w for w in data["warnings"] if w.startswith("期間中に")])
+                self.assertEqual(len(data["warnings"]), status != "confirmed")
+                section = self.cli("--events", path).stdout.split("## 停止までの保存", 1)[1]
+                self.assertIn(text, section)
+        self.assertIsNone(json.loads(self.cli("--format", "json").stdout)["save_until_stop"])
 
     def test_invalid_inputs_leave_stdout_empty(self):
         for options in [

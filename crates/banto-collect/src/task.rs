@@ -111,8 +111,9 @@
 //!   This crate does *not* clamp the time to be monotonic; it only makes the
 //!   fact that it regressed observable. A step back of 1 s or less is waited
 //!   out instead: no overwrite, no event (owner decision 2026-12-25).
-//! - **Append failure.** [`AppendHealth`] tracks, per group, whether
-//!   `TsWriter::append` is currently in a failing streak. What used to be
+//! - **Append failure.** The saver (`crate::save`, where the outcome is known)
+//!   tracks, per group, whether the append is currently in a failing streak.
+//!   What used to be
 //!   `let _ = writer.append(...).await;` (failure silently swallowed) is now
 //!   `eprintln!` on every failure (operator-visible in logs immediately) plus
 //!   an event on the two edges (failing streak started / recovered). The
@@ -120,7 +121,7 @@
 //!   loop, it is just no longer silent. This includes `banto-tstore`'s #424
 //!   rejection (`TstoreError::PtimeOutsideFileDate`, owner decision
 //!   2026-09-24): if the wall clock jumps by about a day between taking a
-//!   tick and the `append`, that one sample would land in a
+//!   tick and queueing its row, that one sample would land in a
 //!   file a query covering its time could miss, so it is dropped (not retried) and
 //!   reported through this same failure path; the next tick comes from the
 //!   jumped clock and is written normally.
@@ -128,14 +129,14 @@
 //! ## External connections (#383 段階3 P3)
 //!
 //! A `"push"` connection has no socket: [`run_external_connection`] runs the
-//! **same** scheduler ([`GroupTimer`]), the same clock-regression, lateness
-//! and append-failure trackers, and the same row/cache/threshold step
+//! **same** scheduler ([`GroupTimer`]), the same clock-regression and lateness
+//! trackers, and the same row/cache/threshold step
 //! (`record_ticks`) as [`run_connection`] - only the source of a tick's values
 //! differs. On every wake in which a group is due it takes
 //! a [`crate::external::ExternalSource::snapshot`] (synchronous and
 //! lock-light, never the network), takes a new one within the same wake only
-//! when a later group is due for a newer tick (an earlier group's storage ran
-//! into it), turns the link state into
+//! when a later group is due for a newer tick (storing an earlier group's
+//! events ran into it), turns the link state into
 //! `plc_connected` / `plc_disconnected` / `plc_reconnected` edges
 //! ([`crate::external::LinkTracker`], the #344 rule) and the per-tag
 //! readings into cache + row values ([`crate::external::classify_external`]).
@@ -149,7 +150,7 @@ use std::time::Duration;
 
 use banto_driver_api::{FatalError, ItemError, ReadQuality, Reading, Value};
 use banto_tags::scale_raw;
-use banto_tstore::{Clock, TsWriter};
+use banto_tstore::Clock;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -161,6 +162,7 @@ use crate::event::{CollectEvent, EventKind, EventSink, ThresholdLevel};
 use crate::external::{
     classify_external, ExternalLink, ExternalSnapshot, ExternalSource, LinkEdge, LinkTracker,
 };
+use crate::save::{SaveInput, SaveRow};
 use crate::schedule::{
     ClockGrid, ClockRegressionTracker, ClockTransition, DueTick, GroupTiming, LatenessSummary,
     LatenessTracker,
@@ -267,16 +269,19 @@ pub(crate) fn retain_timing(timing: &TimingMap, keys: &HashSet<String>) {
 
 /// Everything one connection task shares with the rest of the engine.
 pub(crate) struct TaskContext {
-    /// The *current* writer, read fresh on every append via `borrow().clone()`
+    /// The save queue of the *current* writer, borrowed fresh for every row
     /// rather than held for the task's lifetime (T7-1, docs/hub/tag-server-design.md
     /// §4.3): [`crate::collector::Collector::apply_config`] can rotate the
     /// writer (a config change that alters the collected tag/group set - and
     /// therefore the frozen `StoreConfig` schema - forces a fresh file) while
     /// this connection's task keeps running untouched. A `watch` channel
-    /// (not a `Mutex<Arc<TsWriter>>`) because the update is a simple
+    /// (not a `Mutex`) because the update is a simple
     /// broadcast-the-latest-value, not a read-modify-write. See
     /// `collector.rs`'s module doc for the full picture.
-    pub writer_rx: watch::Receiver<Arc<TsWriter>>,
+    ///
+    /// Never keep a clone of the `Arc` outside the borrow: the queue closes
+    /// when the last one is gone (`crate::save`).
+    pub queue_rx: watch::Receiver<Arc<SaveInput>>,
     pub clock: Arc<dyn Clock>,
     pub current: CurrentValuesHandle,
     pub events: EventSink,
@@ -341,60 +346,6 @@ fn set_status(ctx: &TaskContext, key: &str, status: ConnectionStatus) {
         .write()
         .expect("status map lock poisoned")
         .insert(key.to_string(), status);
-}
-
-/// The transition [`AppendHealth::record`] reports - `None` on every
-/// non-edge call (a repeat failure within an already-reported streak, or a
-/// success while already healthy).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AppendTransition {
-    /// The first failure of a new streak (`streak` is always 1 here).
-    Entered { streak: u64 },
-    /// A success ended a streak of `streak` (>= 1) consecutive failures.
-    Recovered { streak: u64 },
-}
-
-/// One group's `TsWriter::append` failure-streak tracker (H4, this module's
-/// doc comment) - the append-failure twin of [`ClockRegressionTracker`],
-/// same "pure edge detector, `record_group` drives it" shape. Kept per group
-/// (not per connection): `TsWriter::append`'s `UnknownGroup` failure mode
-/// (`collector.rs`'s module doc, step 4 of `apply_config`) can affect one
-/// group on a connection while its siblings keep succeeding, so a single
-/// connection-wide flag could flap between "recovered" and "entered" from
-/// unrelated groups' successes/failures within the very same tick.
-#[derive(Debug, Default, Clone, Copy)]
-struct AppendHealth {
-    failing: bool,
-    streak: u64,
-}
-
-impl AppendHealth {
-    /// Record one append outcome. `succeeded = false` increments the streak
-    /// and reports `Entered` the moment it starts (streak 0 -> 1);
-    /// `succeeded = true` reports `Recovered` (with the streak length that
-    /// just ended) iff a streak was in progress, then resets it to 0.
-    fn record(&mut self, succeeded: bool) -> Option<AppendTransition> {
-        if succeeded {
-            if self.failing {
-                let streak = self.streak;
-                self.failing = false;
-                self.streak = 0;
-                Some(AppendTransition::Recovered { streak })
-            } else {
-                None
-            }
-        } else {
-            self.streak += 1;
-            if self.failing {
-                None
-            } else {
-                self.failing = true;
-                Some(AppendTransition::Entered {
-                    streak: self.streak,
-                })
-            }
-        }
-    }
 }
 
 /// How much of a wait is left to [`std::thread::sleep`]. More than one tick of
@@ -566,7 +517,6 @@ pub(crate) async fn run_connection(
     mut stop_rx: watch::Receiver<bool>,
 ) {
     let conn_key = plan.key.clone();
-    let group_count = plan.groups.len();
 
     let mut timer = GroupTimer::new(&ctx, &conn_key, &plan.groups);
     // Per-group per-tag active threshold levels.
@@ -575,9 +525,6 @@ pub(crate) async fn run_connection(
         .iter()
         .map(|g| vec![None; g.tags.len()])
         .collect();
-    // H4: one append-failure tracker per group (`AppendHealth`'s own doc
-    // comment explains why per-group, not per-connection).
-    let mut append_health: Vec<AppendHealth> = vec![AppendHealth::default(); group_count];
 
     // Start out wanting to connect immediately.
     let mut attempt: u32 = 0;
@@ -600,8 +547,10 @@ pub(crate) async fn run_connection(
             biased;
 
             // Stop first: a stop request should win over pending ticks.
-            _ = stop_rx.changed() => {
-                if *stop_rx.borrow() {
+            stop = stop_rx.changed() => {
+                // `Err`: the collector was dropped without `stop`. Nobody can
+                // stop this task any more, so it ends by itself.
+                if stop.is_err() || *stop_rx.borrow() {
                     break;
                 }
             }
@@ -669,7 +618,7 @@ pub(crate) async fn run_connection(
             }
 
             _ = precise_sleep(wait) => {
-                for i in 0..group_count {
+                for (i, thresholds) in threshold_state.iter_mut().enumerate() {
                     let Some(due) = timer.take_due(i).await else {
                         continue;
                     };
@@ -709,8 +658,7 @@ pub(crate) async fn run_connection(
                                 time,
                                 &ctx,
                                 &conn_key,
-                                &mut threshold_state[i],
-                                &mut append_health[i],
+                                thresholds,
                             )
                             .await;
                         }
@@ -724,8 +672,7 @@ pub(crate) async fn run_connection(
                                 time,
                                 &ctx,
                                 &conn_key,
-                                &mut threshold_state[i],
-                                &mut append_health[i],
+                                thresholds,
                             )
                             .await;
                             // #344: only a *transition out of a working
@@ -762,8 +709,7 @@ pub(crate) async fn run_connection(
                                 time,
                                 &ctx,
                                 &conn_key,
-                                &mut threshold_state[i],
-                                &mut append_health[i],
+                                thresholds,
                             )
                             .await;
                         }
@@ -866,7 +812,6 @@ async fn record_group(
     ctx: &TaskContext,
     conn_key: &str,
     threshold_state: &mut [Option<ThresholdLevel>],
-    append_health: &mut AppendHealth,
 ) {
     let ticks: Vec<TagTick> = group
         .tags
@@ -874,16 +819,7 @@ async fn record_group(
         .enumerate()
         .map(|(idx, tag)| classify_plc(results.map(|r| &r[idx]), tag.scaling.as_ref()))
         .collect();
-    record_ticks(
-        group,
-        &ticks,
-        time,
-        ctx,
-        conn_key,
-        threshold_state,
-        append_health,
-    )
-    .await;
+    record_ticks(group, &ticks, time, ctx, conn_key, threshold_state).await;
 }
 
 /// #383 段階3 P3: an external group's tick - each tag's reading from the
@@ -896,7 +832,6 @@ async fn record_external_group(
     ctx: &TaskContext,
     conn_key: &str,
     threshold_state: &mut [Option<ThresholdLevel>],
-    append_health: &mut AppendHealth,
 ) {
     let ticks: Vec<TagTick> = group
         .external_names
@@ -918,14 +853,13 @@ async fn record_external_group(
         ctx,
         conn_key,
         threshold_state,
-        append_health,
     )
     .await;
 }
 
 /// The step every tick of every group ends in (PLC or external): cache each
-/// tag, raise threshold edges on Good values, and append one row of the
-/// `recorded` values. `ticks` is aligned with `group.tags`.
+/// tag, raise threshold edges on Good values, and queue one row of the
+/// `recorded` values for saving. `ticks` is aligned with `group.tags`.
 async fn record_ticks(
     group: &GroupPlan,
     ticks: &[TagTick],
@@ -933,10 +867,9 @@ async fn record_ticks(
     ctx: &TaskContext,
     conn_key: &str,
     threshold_state: &mut [Option<ThresholdLevel>],
-    append_health: &mut AppendHealth,
 ) {
-    // Threshold delivery and tstore may await I/O. Make the whole tick
-    // visible first and release the cache lock before either can run.
+    // Threshold delivery may await I/O. Make the whole tick visible first and
+    // release the cache lock before it can run.
     ctx.current.publish_group(
         ptime_ms,
         group.period_ms,
@@ -998,82 +931,28 @@ async fn record_ticks(
 
     // Simulation values remain live in the current cache and continue to
     // drive threshold/event processing above, but they are not a record of
-    // the physical PLC and must never be appended to the real tstore. Keep
-    // append-health untouched so suppression cannot create a false failure or
-    // recovery edge. (An external connection is never `simulation`; where a
+    // the physical PLC and must never be appended to the real tstore - so they
+    // never enter the queue, and suppression cannot create a false append
+    // failure or recovery edge. (An external connection is never `simulation`; where a
     // source's value came from is not interpreted, so its simulated values
     // are recorded like any Good value - 2026-10-11.)
     if ctx.simulation {
         return;
     }
 
-    // An append failure never tears the loop down - a 24/365 recorder keeps
-    // collecting through a transient storage hiccup (the in-memory cache and
-    // live events still flow). A persistent failure (e.g. disk full) is an
-    // operational condition surfaced elsewhere, not a reason to kill this
-    // connection's collection. H4 (2026-08-08 owner decision,
-    // docs/improvement-plan.md): unlike before, the failure itself is no
-    // longer silently discarded - `eprintln!` gives every failure immediate
-    // operator-visible log output, and `append_health` (this module's doc
-    // comment) turns the failing-streak start/end into a recorded
-    // `collect_events` row via the same edge-only pattern the threshold
-    // events above use.
+    // Reading does not wait for storage: the row goes into the save queue
+    // (`crate::save`) and the saver appends it, reporting a failure there.
     //
     // Re-borrowed fresh on every call (T7-1: `apply_config` may have rotated
-    // the writer since the last tick) - the `Ref` guard from `borrow()` is
-    // dropped at the end of this statement, before the `.await`, so it never
-    // needs to be `Send` across an await point.
-    let writer = ctx.writer_rx.borrow().clone();
-    let append_result = writer.append(&group.key, ptime_ms, &values).await;
-    // `record` first (its own `streak` counter is the single source of
-    // truth), then the eprintln below reads the just-updated `streak`.
-    let transition = append_health.record(append_result.is_ok());
-
-    if let Err(err) = &append_result {
-        eprintln!(
-            "banto-collect: 接続 {conn_key} グループ {} の書き込みに失敗しました \
-             (ptime={ptime_ms}, 連続{}回目): {err}",
-            group.key, append_health.streak
-        );
-    }
-
-    match transition {
-        Some(AppendTransition::Entered { .. }) => {
-            // `record` only ever reports `Entered` when this call's append
-            // failed, so `append_result` is `Err` here - the fallback text
-            // is unreachable in practice, kept only so this can never panic.
-            let reason = append_result
-                .as_ref()
-                .err()
-                .map(ToString::to_string)
-                .unwrap_or_else(|| "不明なエラー".to_string());
-            ctx.events
-                .emit(CollectEvent::connection(
-                    ptime_ms,
-                    EventKind::AppendFailureEntered,
-                    conn_key,
-                    Some(format!(
-                        "グループ {} の書き込みが失敗し始めました: {reason}",
-                        group.key
-                    )),
-                ))
-                .await;
-        }
-        Some(AppendTransition::Recovered { streak }) => {
-            ctx.events
-                .emit(CollectEvent::connection(
-                    ptime_ms,
-                    EventKind::AppendFailureCleared,
-                    conn_key,
-                    Some(format!(
-                        "グループ {} の書き込みが{streak}回の失敗から復旧しました",
-                        group.key
-                    )),
-                ))
-                .await;
-        }
-        None => {}
-    }
+    // the writer since the last tick). The push happens *inside* the borrow,
+    // which `send_replace` waits out: once it has returned, no row can enter
+    // the old writer's queue any more, so that queue can be closed.
+    ctx.queue_rx.borrow().push(SaveRow {
+        conn_key: conn_key.to_string(),
+        group_key: group.key.clone(),
+        ptime_ms,
+        values,
+    });
 }
 
 /// #383 段階3 P3: run one external (`"push"`) connection until `stop_rx` flips
@@ -1088,14 +967,12 @@ pub(crate) async fn run_external_connection(
     mut stop_rx: watch::Receiver<bool>,
 ) {
     let conn_key = plan.key.clone();
-    let group_count = plan.groups.len();
     let mut timer = GroupTimer::new(&ctx, &conn_key, &plan.groups);
     let mut threshold_state: Vec<Vec<Option<ThresholdLevel>>> = plan
         .groups
         .iter()
         .map(|g| vec![None; g.tags.len()])
         .collect();
-    let mut append_health: Vec<AppendHealth> = vec![AppendHealth::default(); group_count];
     let mut link = LinkTracker::default();
     set_status(
         &ctx,
@@ -1111,8 +988,10 @@ pub(crate) async fn run_external_connection(
         tokio::select! {
             biased;
 
-            _ = stop_rx.changed() => {
-                if *stop_rx.borrow() {
+            stop = stop_rx.changed() => {
+                // `Err`: the collector was dropped without `stop`. Nobody can
+                // stop this task any more, so it ends by itself.
+                if stop.is_err() || *stop_rx.borrow() {
                     break;
                 }
             }
@@ -1121,13 +1000,13 @@ pub(crate) async fn run_external_connection(
                 // One snapshot per tick, taken when the first group turns out
                 // to be due: groups firing for the same tick see the same link
                 // state and values (`crate::external`'s module doc). An earlier
-                // group's storage can run into the next tick, and a view from
+                // group's events can run into the next tick, and a view from
                 // before it must not be recorded as that tick's. A newer tick
                 // takes it again, and so do ticks chosen anew after a clock
                 // jump (a new generation of the grid), where the numbers do
                 // not compare. After a step back, event times go back too.
                 let mut taken: Option<(u64, i64, ExternalSnapshot)> = None;
-                for i in 0..group_count {
+                for (i, thresholds) in threshold_state.iter_mut().enumerate() {
                     let Some(due) = timer.take_due(i).await else {
                         continue;
                     };
@@ -1151,8 +1030,7 @@ pub(crate) async fn run_external_connection(
                         due.tick_ms,
                         &ctx,
                         &conn_key,
-                        &mut threshold_state[i],
-                        &mut append_health[i],
+                        thresholds,
                     )
                     .await;
                     timer.note_lateness(i, &due).await;
@@ -1272,7 +1150,16 @@ fn classify_threshold(value: f64, tag: &crate::config::TagPlan) -> Option<Thresh
 mod tests {
     use super::*;
     use crate::config::Thresholds;
-    use banto_tstore::{GroupConfig, ManualClock, StoreConfig, TagColumn, TstoreError};
+    use crate::save::{SaveBoard, SaveWorker, MAX_QUEUED_CELLS};
+    use banto_tstore::{GroupConfig, ManualClock, StoreConfig, TagColumn, TsWriter, TstoreError};
+
+    /// The saver reports from its own task: wait for the next event.
+    async fn next_event(live: &mut tokio::sync::broadcast::Receiver<CollectEvent>) -> CollectEvent {
+        tokio::time::timeout(Duration::from_secs(10), live.recv())
+            .await
+            .expect("an event should have been emitted")
+            .expect("the live channel is open")
+    }
 
     /// 2026-07-12T00:00:00Z - a fixed anchor for the append-health tests.
     const T0_MS: i64 = 20_646 * 86_400_000;
@@ -1367,67 +1254,6 @@ mod tests {
         assert_eq!(classify_threshold(10.0, &tag), None);
     }
 
-    // --- H4: append-failure tracker (pure logic) ---------------------------
-
-    #[test]
-    fn append_health_success_while_healthy_is_never_a_transition() {
-        let mut health = AppendHealth::default();
-        assert_eq!(health.record(true), None);
-        assert_eq!(health.record(true), None);
-    }
-
-    #[test]
-    fn append_health_reports_entered_once_then_stays_silent_while_still_failing() {
-        let mut health = AppendHealth::default();
-        assert_eq!(
-            health.record(false),
-            Some(AppendTransition::Entered { streak: 1 })
-        );
-        assert_eq!(
-            health.record(false),
-            None,
-            "still failing - no repeat event"
-        );
-        assert_eq!(health.record(false), None);
-        assert_eq!(
-            health.streak, 3,
-            "the streak keeps counting even while silent"
-        );
-    }
-
-    #[test]
-    fn append_health_reports_recovered_with_the_streak_length_that_just_ended() {
-        let mut health = AppendHealth::default();
-        health.record(false);
-        health.record(false);
-        health.record(false);
-        assert_eq!(
-            health.record(true),
-            Some(AppendTransition::Recovered { streak: 3 })
-        );
-        assert_eq!(health.streak, 0, "the streak resets once recovered");
-        assert_eq!(
-            health.record(true),
-            None,
-            "back to healthy - no repeat event"
-        );
-    }
-
-    #[test]
-    fn append_health_detects_a_second_independent_failure_streak() {
-        let mut health = AppendHealth::default();
-        health.record(false);
-        assert_eq!(
-            health.record(true),
-            Some(AppendTransition::Recovered { streak: 1 })
-        );
-        assert_eq!(
-            health.record(false),
-            Some(AppendTransition::Entered { streak: 1 }),
-            "a fresh streak must be detected again, not suppressed by the earlier one"
-        );
-    }
-
     /// #532: every `threshold_*` event carries the limit it was judged
     /// against - on the live channel and in the `collect_events` row. A move
     /// from H to HH clears H (limit = H's value) and enters HH (limit = HH's
@@ -1450,20 +1276,18 @@ mod tests {
                 }],
             }],
         };
-        let writer = Arc::new(
-            TsWriter::open(dir.path(), config, clock.clone())
-                .await
-                .expect("writer should open"),
-        );
-        let (_writer_tx, writer_rx) = watch::channel(writer);
+        let writer = TsWriter::open(dir.path(), config, clock.clone())
+            .await
+            .expect("writer should open");
         let pool = banto_storage::connect_sqlite_memory()
             .await
             .expect("sqlite memory pool");
         crate::migrate(&pool).await.expect("collect_events");
         let events = EventSink::new(pool.clone());
         let mut live = events.subscribe();
+        let (_saver, input) = SaveWorker::for_test(writer, clock.clone(), events.clone());
         let ctx = TaskContext {
-            writer_rx,
+            queue_rx: watch::channel(input).1,
             clock: clock.clone(),
             current: CurrentValuesHandle::new(clock.clone()),
             events,
@@ -1487,7 +1311,6 @@ mod tests {
             })],
         };
         let mut threshold_state = vec![None];
-        let mut append_health = AppendHealth::default();
 
         for (offset, value) in [(100, 50.0), (200, 85.0), (300, 105.0), (400, 50.0)] {
             let reading = [Ok(Reading::good(Value::F64(value)))];
@@ -1498,7 +1321,6 @@ mod tests {
                 &ctx,
                 "conn:1",
                 &mut threshold_state,
-                &mut append_health,
             )
             .await;
         }
@@ -1589,12 +1411,9 @@ mod tests {
                 }],
             }],
         };
-        let writer1 = Arc::new(
-            TsWriter::open(dir.path(), other_group_config, clock.clone())
-                .await
-                .expect("writer1 should open"),
-        );
-        let (writer_tx, writer_rx) = watch::channel(writer1);
+        let writer1 = TsWriter::open(dir.path(), other_group_config, clock.clone())
+            .await
+            .expect("writer1 should open");
 
         let pool = banto_storage::connect_sqlite_memory()
             .await
@@ -1602,11 +1421,17 @@ mod tests {
         let events = EventSink::new(pool);
         let mut live = events.subscribe();
 
+        let board = SaveBoard::new(MAX_QUEUED_CELLS);
+        let start =
+            |writer| SaveWorker::start(Arc::new(writer), &board, clock.clone(), events.clone());
+        let (saver1, input1) = start(writer1);
+        let (queue_tx, queue_rx) = watch::channel(input1);
+
         let mut ctx = TaskContext {
-            writer_rx,
+            queue_rx,
             clock: clock.clone(),
             current: CurrentValuesHandle::new(clock.clone()),
-            events,
+            events: events.clone(),
             status: Arc::new(RwLock::new(HashMap::new())),
             timing: TimingMap::default(),
             backoff: BackoffConfig::default(),
@@ -1627,7 +1452,6 @@ mod tests {
             }],
         };
         let mut threshold_state = vec![None];
-        let mut append_health = AppendHealth::default();
         let good = [Ok(Reading::good(Value::F64(1.0)))];
 
         // A simulation tick updates the in-memory path above but must not call
@@ -1641,14 +1465,9 @@ mod tests {
             &ctx,
             "conn:1",
             &mut threshold_state,
-            &mut append_health,
         )
         .await;
-        assert!(
-            live.try_recv().is_err(),
-            "simulation suppression must not emit append-health events"
-        );
-        assert_eq!(append_health.streak, 0);
+        assert_eq!(board.status().unsaved_rows, 0);
 
         // Tick 1: physical collection genuinely fails (UnknownGroup) - the
         // entering edge.
@@ -1660,17 +1479,13 @@ mod tests {
             &ctx,
             "conn:1",
             &mut threshold_state,
-            &mut append_health,
         )
         .await;
-        let evt = live.try_recv().expect("an event should have been emitted");
+        let evt = next_event(&mut live).await;
         assert_eq!(evt.kind, EventKind::AppendFailureEntered);
         assert_eq!(evt.connection_key.as_deref(), Some("conn:1"));
+        assert_eq!(evt.ts_ms, T0_MS + 1_000, "not the simulated tick");
         assert!(evt.detail.is_some());
-        assert!(
-            live.try_recv().is_err(),
-            "only the entering edge should emit, nothing else"
-        );
 
         // Tick 2: still fails against the same (unrotated) writer - no
         // repeat event, this is not a per-tick emission.
@@ -1681,14 +1496,8 @@ mod tests {
             &ctx,
             "conn:1",
             &mut threshold_state,
-            &mut append_health,
         )
         .await;
-        assert!(
-            live.try_recv().is_err(),
-            "a second consecutive failure must not re-emit AppendFailureEntered"
-        );
-        assert_eq!(append_health.streak, 2);
 
         // "Rotate" the writer (T7-1-style, over the same watch channel
         // `apply_config` uses) to one that knows "target-group".
@@ -1706,16 +1515,19 @@ mod tests {
                 }],
             }],
         };
-        let writer2 = Arc::new(
-            TsWriter::open(dir.path(), target_group_config, clock.clone())
-                .await
-                .expect("writer2 should open"),
+        let writer2 = TsWriter::open(dir.path(), target_group_config, clock.clone())
+            .await
+            .expect("writer2 should open");
+        let (saver2, input2) = start(writer2);
+        queue_tx.send_replace(input2);
+        saver1.close().await.expect("nothing was buffered");
+        assert!(
+            live.try_recv().is_err(),
+            "a second consecutive failure must not re-emit AppendFailureEntered"
         );
-        writer_tx
-            .send(writer2)
-            .expect("the watch channel still has a live receiver in ctx");
 
-        // Tick 3: now genuinely succeeds - the recovery edge.
+        // Tick 3: now genuinely succeeds - the recovery edge, of the streak that
+        // the old writer left behind.
         record_group(
             &group,
             Some(&good),
@@ -1723,19 +1535,15 @@ mod tests {
             &ctx,
             "conn:1",
             &mut threshold_state,
-            &mut append_health,
         )
         .await;
-        let evt = live
-            .try_recv()
-            .expect("a recovery event should have been emitted");
+        let evt = next_event(&mut live).await;
         assert_eq!(evt.kind, EventKind::AppendFailureCleared);
         assert!(
-            evt.detail.as_deref().is_some_and(|d| d.contains('2')),
+            evt.detail.as_deref().is_some_and(|d| d.contains("2回")),
             "the recovery detail should mention the 2-failure streak that just ended: {:?}",
             evt.detail
         );
-        assert_eq!(append_health.streak, 0);
 
         // Tick 4: healthy - no repeat event.
         record_group(
@@ -1745,14 +1553,15 @@ mod tests {
             &ctx,
             "conn:1",
             &mut threshold_state,
-            &mut append_health,
         )
         .await;
+        saver2.close().await.expect("close");
         assert!(live.try_recv().is_err());
+        assert_eq!(board.status().rejected_rows, 2);
     }
 
     /// #424 (owner decision 2026-09-24): a wall-clock jump of a day or more
-    /// between reading a tick's `ptime` and the `append` call makes
+    /// between reading a tick's `ptime` and queueing the row makes
     /// `TsWriter::append` reject that one sample
     /// (`TstoreError::PtimeOutsideFileDate` - the writer has already rotated
     /// to the new date's file, which the old `ptime` cannot be found in).
@@ -1785,15 +1594,17 @@ mod tests {
                 .await
                 .expect("writer should open"),
         );
-        let (writer_tx, writer_rx) = watch::channel(writer.clone());
 
         let pool = banto_storage::connect_sqlite_memory()
             .await
             .expect("sqlite memory pool");
         let events = EventSink::new(pool);
         let mut live = events.subscribe();
+        let board = SaveBoard::new(MAX_QUEUED_CELLS);
+        let (saver, input) =
+            SaveWorker::start(writer.clone(), &board, clock.clone(), events.clone());
         let ctx = TaskContext {
-            writer_rx,
+            queue_rx: watch::channel(input).1,
             clock: clock.clone(),
             current: CurrentValuesHandle::new(clock.clone()),
             events,
@@ -1816,7 +1627,6 @@ mod tests {
             }],
         };
         let mut threshold_state = vec![None];
-        let mut append_health = AppendHealth::default();
         let value = |v: f64| [Ok(Reading::good(Value::F64(v)))];
 
         // Tick 1: normal.
@@ -1827,13 +1637,11 @@ mod tests {
             &ctx,
             "conn:1",
             &mut threshold_state,
-            &mut append_health,
         )
         .await;
-        assert!(live.try_recv().is_err());
 
         // Tick 2: `ptime` read, then the clock jumps 3 days forward before
-        // the append (the writer rotates to the new date's file).
+        // the row is queued (so it is dated with the new day).
         let stale_ptime = manual.now_ms() + 100;
         manual.advance_ms(72 * 3_600_000);
         record_group(
@@ -1843,18 +1651,15 @@ mod tests {
             &ctx,
             "conn:1",
             &mut threshold_state,
-            &mut append_health,
         )
         .await;
-        let evt = live.try_recv().expect("the failure edge should be emitted");
+        let evt = next_event(&mut live).await;
         assert_eq!(evt.kind, EventKind::AppendFailureEntered);
         let detail = evt.detail.expect("detail");
         assert!(
             detail.contains("書き込めません"),
             "the reason should be the #424 rejection: {detail}"
         );
-        assert!(live.try_recv().is_err());
-        assert_eq!(append_health.streak, 1);
 
         // Confirm the reason directly, too: the same append is rejected
         // with the #424 error (and is still not written).
@@ -1863,6 +1668,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, TstoreError::PtimeOutsideFileDate { .. }));
+        drop(writer);
 
         // Tick 3: `ptime` from the jumped clock - written, recovery edge.
         let fresh_ptime = manual.now_ms();
@@ -1873,15 +1679,11 @@ mod tests {
             &ctx,
             "conn:1",
             &mut threshold_state,
-            &mut append_health,
         )
         .await;
-        let evt = live
-            .try_recv()
-            .expect("the recovery edge should be emitted");
+        let evt = next_event(&mut live).await;
         assert_eq!(evt.kind, EventKind::AppendFailureCleared);
-        assert!(live.try_recv().is_err());
-        assert_eq!(append_health.streak, 0);
+        assert!(evt.detail.expect("detail").contains("1回の失敗から復旧"));
 
         // Tick 4: healthy, no event.
         record_group(
@@ -1891,16 +1693,15 @@ mod tests {
             &ctx,
             "conn:1",
             &mut threshold_state,
-            &mut append_health,
         )
         .await;
-        assert!(live.try_recv().is_err());
 
-        // On disk: ticks 1, 3, 4 - the dropped sample is nowhere.
+        // On disk: ticks 1, 3, 4 - the dropped sample is nowhere, and counted.
         drop(ctx);
-        drop(writer_tx);
-        let writer = Arc::try_unwrap(writer).unwrap_or_else(|_| panic!("sole owner"));
-        writer.close().await.unwrap();
+        saver.close().await.unwrap();
+        assert!(live.try_recv().is_err(), "one edge each, nothing else");
+        assert_eq!(board.status().rejected_rows, 1);
+        assert_eq!(board.status().dropped_rows, 0);
         let mut stored = Vec::new();
         for file in banto_tstore::list_data_files(dir.path()).unwrap() {
             let reader = banto_tstore::TsReader::open(&file.path).await.unwrap();
@@ -1982,12 +1783,9 @@ mod tests {
                 })
                 .to_vec(),
         };
-        let writer = Arc::new(
-            TsWriter::open(dir.path(), config, clock.clone())
-                .await
-                .expect("writer should open"),
-        );
-        let (writer_tx, writer_rx) = watch::channel(writer.clone());
+        let writer = TsWriter::open(dir.path(), config, clock.clone())
+            .await
+            .expect("writer should open");
         let reading = ExternalReading {
             value: Some(1.0),
             quality: ExternalQuality::Good,
@@ -1999,16 +1797,18 @@ mod tests {
         let written = Arc::new(Mutex::new(Vec::new()));
         let status: StatusMap = Arc::new(RwLock::new(HashMap::new()));
         let timing = TimingMap::default();
+        let events = EventSink::with_destination(Arc::new(SlowWrite {
+            clock: manual.clone(),
+            source: source.clone(),
+            written: written.clone(),
+            meanwhile: Box::new(meanwhile),
+        }));
+        let (saver, input) = SaveWorker::for_test(writer, clock.clone(), events.clone());
         let ctx = TaskContext {
-            writer_rx,
+            queue_rx: watch::channel(input).1,
             clock: clock.clone(),
             current: CurrentValuesHandle::new(clock.clone()),
-            events: EventSink::with_destination(Arc::new(SlowWrite {
-                clock: manual.clone(),
-                source: source.clone(),
-                written: written.clone(),
-                meanwhile: Box::new(meanwhile),
-            })),
+            events,
             status: status.clone(),
             timing: timing.clone(),
             backoff: BackoffConfig::default(),
@@ -2063,9 +1863,7 @@ mod tests {
 
         // The rows, not the current values: g1 may already have gone round
         // again for the new tick when the stop arrives.
-        drop(writer_tx);
-        let writer = Arc::try_unwrap(writer).unwrap_or_else(|_| panic!("sole owner"));
-        writer.close().await.unwrap();
+        saver.close().await.unwrap();
         let mut rows = std::collections::BTreeMap::new();
         for file in banto_tstore::list_data_files(dir.path()).unwrap() {
             let reader = banto_tstore::TsReader::open(&file.path).await.unwrap();
@@ -2223,20 +2021,18 @@ mod tests {
                 tags: vec![column("u"), column("g")],
             }],
         };
-        let writer = Arc::new(
-            TsWriter::open(dir.path(), config, clock.clone())
-                .await
-                .expect("writer should open"),
-        );
-        let (writer_tx, writer_rx) = watch::channel(writer.clone());
+        let writer = TsWriter::open(dir.path(), config, clock.clone())
+            .await
+            .expect("writer should open");
         let pool = banto_storage::connect_sqlite_memory()
             .await
             .expect("sqlite memory pool");
         crate::migrate(&pool).await.expect("collect_events");
         let events = EventSink::new(pool);
         let mut live = events.subscribe();
+        let (saver, input) = SaveWorker::for_test(writer, clock.clone(), events.clone());
         let ctx = TaskContext {
-            writer_rx,
+            queue_rx: watch::channel(input).1,
             clock: clock.clone(),
             current: CurrentValuesHandle::new(clock.clone()),
             events,
@@ -2265,7 +2061,6 @@ mod tests {
             tags: vec![plan("u"), plan("g")],
         };
         let mut threshold_state = vec![None, None];
-        let mut append_health = AppendHealth::default();
         let batch_of = |q: ReadQuality, v: f64| {
             vec![
                 reading_of(Value::F64(v), q),
@@ -2285,7 +2080,6 @@ mod tests {
                 &ctx,
                 "conn:1",
                 &mut threshold_state,
-                &mut append_health,
             )
             .await;
         }
@@ -2321,7 +2115,6 @@ mod tests {
             &ctx,
             "conn:1",
             &mut threshold_state,
-            &mut append_health,
         )
         .await;
         let r = ctx.current.snapshot_readings();
@@ -2331,9 +2124,7 @@ mod tests {
         assert_eq!(evt.kind, EventKind::ThresholdEntered);
 
         drop(ctx);
-        drop(writer_tx);
-        let writer = Arc::try_unwrap(writer).unwrap_or_else(|_| panic!("sole owner"));
-        writer.close().await.unwrap();
+        saver.close().await.unwrap();
         let mut stored = Vec::new();
         for file in banto_tstore::list_data_files(dir.path()).unwrap() {
             let reader = banto_tstore::TsReader::open(&file.path).await.unwrap();
@@ -2375,21 +2166,20 @@ mod tests {
                 tags: vec![column("u"), column("g")],
             }],
         };
-        let writer = Arc::new(
-            TsWriter::open(dir.path(), config, clock.clone())
-                .await
-                .expect("writer should open"),
-        );
-        let (writer_tx, writer_rx) = watch::channel(writer.clone());
+        let writer = TsWriter::open(dir.path(), config, clock.clone())
+            .await
+            .expect("writer should open");
         let pool = banto_storage::connect_sqlite_memory()
             .await
             .expect("sqlite memory pool");
         crate::migrate(&pool).await.expect("collect_events");
+        let events = EventSink::new(pool);
+        let (saver, input) = SaveWorker::for_test(writer, clock.clone(), events.clone());
         let ctx = TaskContext {
-            writer_rx,
+            queue_rx: watch::channel(input).1,
             clock: clock.clone(),
             current: CurrentValuesHandle::new(clock.clone()),
-            events: EventSink::new(pool),
+            events,
             status: Arc::new(RwLock::new(HashMap::new())),
             timing: TimingMap::default(),
             backoff: BackoffConfig::default(),
@@ -2415,7 +2205,6 @@ mod tests {
             tags: vec![plan("u"), plan("g")],
         };
         let mut threshold_state = vec![None, None];
-        let mut append_health = AppendHealth::default();
         let err: Result<Reading, ItemError> = Err(ItemError::Device(
             banto_driver_api::DeviceError::new(1, "no answer"),
         ));
@@ -2477,7 +2266,6 @@ mod tests {
                 &ctx,
                 "conn:1",
                 &mut threshold_state,
-                &mut append_health,
             )
             .await;
             let r = ctx.current.snapshot_readings();
@@ -2498,9 +2286,7 @@ mod tests {
         }
 
         drop(ctx);
-        drop(writer_tx);
-        let writer = Arc::try_unwrap(writer).unwrap_or_else(|_| panic!("sole owner"));
-        writer.close().await.unwrap();
+        saver.close().await.unwrap();
         let mut stored = Vec::new();
         for file in banto_tstore::list_data_files(dir.path()).unwrap() {
             let reader = banto_tstore::TsReader::open(&file.path).await.unwrap();

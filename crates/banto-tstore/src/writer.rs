@@ -57,6 +57,21 @@
 //! `close` の最後の flush も失敗したら、書けなかった行を同じカウンタに足して
 //! ログへ出す。
 //!
+//! ## 列を挟む書き手（2026-12-28、`docs/crates/banto-collect-save-queue-design.md`）
+//!
+//! `banto-collect` は読んだ行を自分の列に入れ、1 本の保存の処理がここへ渡す。書き出しの
+//! 作り（バッファ・しきい値・切り替え・持ち越し・上書き）は変えず、次の口だけを足している:
+//!
+//! - [`TsWriter::append_queued`] — 行き先の日付（列に入れた時点の時計の日付）を渡して足す。
+//!   切り替えも #424 の判定も、書く時点の時計でなくその日付で行う。行をバッファへ移し終えた
+//!   所で `on_buffered` を呼ぶので、呼び手はそこで列から除ける（どの時点でも、列か書き手の
+//!   どちらかがその行を持つ）。
+//! - [`TsWriter::save_status`]・[`TsWriter::save_status_handle`] — 確定していない行の数と、
+//!   最も古い行を列に入れた時刻。**書き手のロックを取らない**ので、書き出しが止まっている
+//!   間も読める（ロックの外の写しを、書き出しを始める前と終えた後に更新する）。
+//! - [`TsWriter::with_held_dates`] — 書き手の外（列）で持っている日付を写す口。保持の削除・
+//!   予行・[`TsWriter::pinned_dates`] が、書き手自身の日付と同じに扱う。
+//!
 //! ## Wall-clock-wins upsert on a `ptime` collision (owner decision 2026-08-08)
 //!
 //! `Inner::flush_locked`'s `INSERT INTO samples_<n> ... VALUES ...` carries an
@@ -101,7 +116,8 @@
 //!
 //! ## The ptime/file-date contract (#424, owner decision 2026-09-24)
 //!
-//! The file a row goes into is picked by the clock (rotation above), not by
+//! The file a row goes into is picked by the clock (rotation above; for
+//! [`TsWriter::append_queued`], the clock when the row was queued), not by
 //! the row's own `ptime_ms`, while the read side (`banto-tsquery`'s
 //! `candidate_files`) picks the files to open by the date in their *name*
 //! alone. The two only agree if a row's time is near its file's date, so
@@ -144,6 +160,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 use sqlx::{QueryBuilder, Sqlite, SqlitePool};
 use tokio::sync::Mutex;
@@ -211,6 +228,83 @@ struct GroupRuntime {
 struct BufferedRow {
     ptime_ms: i64,
     values: Vec<Option<f64>>,
+    /// 列に入れた時刻（[`WriterSaveStatus::oldest_queued_at`] のため）。
+    queued_at: Instant,
+}
+
+/// [`TsWriter::append_queued`] に渡す 1 行。
+#[derive(Debug, Clone, Copy)]
+pub struct QueuedRow<'a> {
+    pub group_key: &'a str,
+    pub ptime_ms: i64,
+    /// [`TsWriter::append`] の `values` と同じ。
+    pub values: &'a [Option<f64>],
+    /// 行き先のファイルの日付（列に入れた時点の時計のローカル日付）。
+    pub file_date: LocalDate,
+    /// 列に入れた時刻（単調時計）。
+    pub queued_at: Instant,
+}
+
+/// 書き手の外で持っている（まだ `append_queued` していない）行の日付を写す口。書き手の
+/// ロックの中から同期に呼ばれるので、短く返し、**書き手のロックを取ってはいけない**。
+pub type HeldDates = Arc<dyn Fn() -> Vec<LocalDate> + Send + Sync>;
+
+/// 書き手の中で、まだファイルに確定していない行（[`TsWriter::save_status`]）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WriterSaveStatus {
+    /// 確定していない行の数。書き出しの途中の行と、失敗して持ち越している行を含む。
+    pub unsaved_rows: usize,
+    /// その中で最も古い行を列に入れた時刻（単調時計）。行が無ければ `None`。
+    pub oldest_queued_at: Option<Instant>,
+    /// 捨てた行の累計（[`TsWriter::dropped_rows`]）。
+    pub dropped_rows: u64,
+}
+
+/// ロックの外の写し。持つのは写す間だけなので、書き出しの間も待たずに読める。
+#[derive(Default)]
+struct Published {
+    unsaved_rows: usize,
+    oldest_queued_at: Option<Instant>,
+    /// 開いているファイルの日付と、未書き込みの行がある日付。
+    dates: Vec<LocalDate>,
+}
+
+/// 書き手を握らずに [`WriterSaveStatus`] を読む口。書き手を閉じた後も最後の値を返す。
+#[derive(Clone)]
+pub struct WriterStatusHandle {
+    published: Arc<std::sync::Mutex<Published>>,
+    dropped_rows: Arc<AtomicU64>,
+}
+
+impl std::fmt::Debug for WriterStatusHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("WriterStatusHandle")
+            .field(&self.status())
+            .finish()
+    }
+}
+
+impl WriterStatusHandle {
+    fn published(&self) -> std::sync::MutexGuard<'_, Published> {
+        self.published
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn status(&self) -> WriterSaveStatus {
+        let published = self.published();
+        WriterSaveStatus {
+            unsaved_rows: published.unsaved_rows,
+            oldest_queued_at: published.oldest_queued_at,
+            dropped_rows: self.dropped_rows.load(Ordering::Relaxed),
+        }
+    }
+
+    /// 書き手が開いている日付と、未書き込みの行がある日付の写し。[`TsWriter::pinned_dates`]
+    /// と違って書き手のロックを待たず、外で持っている日付は含まない。
+    pub fn dates(&self) -> Vec<LocalDate> {
+        self.published().dates.clone()
+    }
 }
 
 /// 1 つの日付ぶんの未書き込みの行（グループごと、追加した順）。
@@ -250,6 +344,12 @@ struct Inner {
     /// ログへ出したか。1 行ごとに出すと失敗が続く間ログが溢れる。
     drop_logged: bool,
     last_flush_ms: i64,
+    /// 未書き込みの行の中で最も古い `queued_at`。
+    oldest_queued_at: Option<Instant>,
+    /// ロックの外の写し（[`Inner::publish`] が更新する）。
+    status: WriterStatusHandle,
+    /// [`TsWriter::with_held_dates`]。
+    held_dates: Option<HeldDates>,
 }
 
 /// One data-file series' writer. Cheap to hold across a long-running
@@ -264,6 +364,8 @@ pub struct TsWriter {
     /// `Inner::dropped_rows` と同じカウンタ。ロックを取らずに読めるように
     /// 外に持つ。
     dropped_rows: Arc<AtomicU64>,
+    /// `Inner::status` と同じ写し。
+    status: WriterStatusHandle,
 }
 
 // Manual `Debug` (not `#[derive]`): `Inner` holds `Arc<dyn Clock>`, and
@@ -325,9 +427,17 @@ impl TsWriter {
         let (file, seq) = resolve_file(&place, &config, &config_hash, today, now_ms).await?;
         let groups = build_group_runtime(&config);
         let dropped_rows = Arc::new(AtomicU64::new(0));
+        let status = WriterStatusHandle {
+            published: Arc::new(std::sync::Mutex::new(Published {
+                dates: vec![today],
+                ..Published::default()
+            })),
+            dropped_rows: dropped_rows.clone(),
+        };
 
         Ok(Self {
             dropped_rows: dropped_rows.clone(),
+            status: status.clone(),
             inner: Mutex::new(Inner {
                 place,
                 config,
@@ -346,8 +456,19 @@ impl TsWriter {
                 dropped_rows,
                 drop_logged: false,
                 last_flush_ms: now_ms,
+                oldest_queued_at: None,
+                status,
+                held_dates: None,
             }),
         })
+    }
+
+    /// 書き手の外（列）で持っている日付を写す口を付ける。以後、保持の削除・予行・
+    /// [`Self::pinned_dates`] は、その日付も書き手自身の日付と同じに扱う（消さない・締めない）。
+    /// 最初の行を列に入れる前に付けること。
+    pub fn with_held_dates(mut self, held_dates: HeldDates) -> Self {
+        self.inner.get_mut().held_dates = Some(held_dates);
+        self
     }
 
     /// Buffer one group's one-period sample. `values` must be exactly
@@ -380,55 +501,29 @@ impl TsWriter {
         // この行の行き先の日付。時計を読むのは 1 回だけにして、切り替えの
         // 判定・#424 の判定・溜める先を同じ日付にそろえる。
         let today = LocalDate::from_epoch_ms(inner.clock.now_ms(), inner.clock.utc_offset_ms());
-        // 切り替えが失敗しても、ここではまだ返さない（#542）。行は `today`
-        // 宛てに溜めてから、最後にこの失敗を返す。
-        let rotation = inner.rotate_if_needed(Some(today)).await;
+        let row = QueuedRow {
+            group_key,
+            ptime_ms,
+            values,
+            file_date: today,
+            queued_at: Instant::now(),
+        };
+        inner.append_row(row, || {}).await
+    }
 
-        let expected = inner
-            .groups
-            .get(group_key)
-            .ok_or_else(|| TstoreError::UnknownGroup(group_key.to_string()))?
-            .column_count;
-        if values.len() != expected {
-            return Err(TstoreError::ValueCountMismatch {
-                group_key: group_key.to_string(),
-                expected,
-                actual: values.len(),
-            });
-        }
-        // #424 contract (this module's doc, "The ptime/file-date contract"):
-        // checked against the file this row would actually land in - i.e.
-        // *after* `rotate_if_needed` - and before anything is buffered, so a
-        // rejected row is never written. Any rotation `rotate_if_needed` just
-        // did (flush of the old day's buffer, file switch) stands.
-        // 切り替えが失敗していても、行き先は `today` のファイル（回復後に
-        // 切り替えてから書く）なので、判定も `today` に対して行う。
-        if !ptime_is_findable_in(today, ptime_ms) {
-            return Err(TstoreError::PtimeOutsideFileDate {
-                ptime_ms,
-                file_date: today,
-            });
-        }
-
-        inner
-            .buffers
-            .entry(today)
-            .or_default()
-            .entry(group_key.to_string())
-            .or_default()
-            .push(BufferedRow {
-                ptime_ms,
-                values: values.to_vec(),
-            });
-        inner.buffered_row_count += 1;
-        inner.buffered_cells += values.len() + 1;
-        inner.enforce_retention_cap();
-
-        // 切り替えが済んでいないなら、しきい値の flush はしない（開いている
-        // ファイルの日付の行はもう書けないと分かっている）。次の append が
-        // 切り替えからやり直す。
-        rotation?;
-        inner.maybe_flush().await
+    /// [`Self::append`] の、行き先の日付と列に入れた時刻を渡す版（このモジュールの doc
+    /// 「列を挟む書き手」）。書く時点の時計は、日付の切り替えにも #424 の判定にも使わない。
+    ///
+    /// `on_buffered` は、行をバッファへ移し終えた所で**書き手のロックの中から**同期に 1 回だけ
+    /// 呼ぶ。その後に書き出し（ディスクの待ち）が続くので、呼び手はここで列から行を除ける。
+    /// 検証のエラーで行を受け付けなかったときは呼ばない。`Err` の意味は [`Self::append`] と
+    /// 同じで、書き込みの失敗では `on_buffered` を呼んだ後に `Err` を返す。
+    pub async fn append_queued(
+        &self,
+        row: QueuedRow<'_>,
+        on_buffered: impl FnOnce() + Send,
+    ) -> Result<(), TstoreError> {
+        self.inner.lock().await.append_row(row, on_buffered).await
     }
 
     /// Force a flush of whatever is currently buffered, regardless of
@@ -448,6 +543,17 @@ impl TsWriter {
     /// 日付の切り替えの失敗中に溜めた新しい日付の行も同じ上限に含む（#542）。
     pub fn dropped_rows(&self) -> u64 {
         self.dropped_rows.load(Ordering::Relaxed)
+    }
+
+    /// まだ確定していない行の数と、最も古い行を列に入れた時刻。書き手のロックを取らない
+    /// （このモジュールの doc「列を挟む書き手」）。
+    pub fn save_status(&self) -> WriterSaveStatus {
+        self.status.status()
+    }
+
+    /// [`Self::save_status`] を、書き手を握らずに読む口。
+    pub fn save_status_handle(&self) -> WriterStatusHandle {
+        self.status.clone()
     }
 
     /// 保持期間を過ぎたデータファイルを消す（#538）。[`crate::files::prune_files`]
@@ -562,9 +668,9 @@ impl TsWriter {
             .plan_prune(retention_days, today, &inner.pinned_dates())
     }
 
-    /// 書き手が今開いている日付と、未書き込みの行がある日付（[`Self::prune_files`] が消さない
-    /// 日付と同じ）を、書き手のロックの下で読んだ写し（#1306 段 3: 2 段目の書き出しはこれらの
-    /// 日付を締めない）。
+    /// 書き手が今開いている日付、未書き込みの行がある日付、書き手の外で持っている日付
+    /// （[`Self::with_held_dates`]。[`Self::prune_files`] が消さない日付と同じ）を、書き手のロックの下で
+    /// 読んだ写し（#1306 段 3: 2 段目の書き出しはこれらの日付を締めない）。
     ///
     /// ロックを離した後は古くなりうる（時計が戻って書き手がその日付へ戻るなど）。呼ぶ側は
     /// これを「今は締めない」の目安にだけ使い、正しさは元の版（`data_version`）の見直しで
@@ -579,6 +685,7 @@ impl TsWriter {
         let mut inner = self.inner.lock().await;
         inner.max_retained_cells = cells.max(1);
         inner.enforce_retention_cap();
+        inner.publish();
     }
 
     /// Flush any remaining buffered rows and close the underlying
@@ -601,6 +708,11 @@ impl TsWriter {
                     "banto-tstore: 終了時の書き込みに失敗したため、未書き込みの {lost} 行を捨てました（失敗の間に捨てた行は累計 {} 行）: {err}",
                     inner.dropped_rows.load(Ordering::Relaxed)
                 );
+                inner.buffers.clear();
+                inner.buffered_row_count = 0;
+                inner.buffered_cells = 0;
+                inner.oldest_queued_at = None;
+                inner.publish();
             }
         }
         // 握りは pool を閉じ終えた後に離す（#623 PR4）。
@@ -615,6 +727,98 @@ impl TsWriter {
 }
 
 impl Inner {
+    /// [`TsWriter::append`]・[`TsWriter::append_queued`] の中身。
+    async fn append_row(
+        &mut self,
+        row: QueuedRow<'_>,
+        on_buffered: impl FnOnce() + Send,
+    ) -> Result<(), TstoreError> {
+        let QueuedRow {
+            group_key,
+            ptime_ms,
+            values,
+            file_date,
+            queued_at,
+        } = row;
+        // 切り替えが失敗しても、ここではまだ返さない（#542）。行は `file_date`
+        // 宛てに溜めてから、最後にこの失敗を返す。
+        let rotation = self.rotate_if_needed(Some(file_date)).await;
+
+        let expected = self
+            .groups
+            .get(group_key)
+            .ok_or_else(|| TstoreError::UnknownGroup(group_key.to_string()))?
+            .column_count;
+        if values.len() != expected {
+            return Err(TstoreError::ValueCountMismatch {
+                group_key: group_key.to_string(),
+                expected,
+                actual: values.len(),
+            });
+        }
+        // #424 contract (this module's doc, "The ptime/file-date contract"):
+        // checked against the file this row would actually land in - i.e.
+        // *after* `rotate_if_needed` - and before anything is buffered, so a
+        // rejected row is never written. Any rotation `rotate_if_needed` just
+        // did (flush of the old day's buffer, file switch) stands.
+        // 切り替えが失敗していても、行き先は `file_date` のファイル（回復後に
+        // 切り替えてから書く）なので、判定も `file_date` に対して行う。
+        if !ptime_is_findable_in(file_date, ptime_ms) {
+            return Err(TstoreError::PtimeOutsideFileDate {
+                ptime_ms,
+                file_date,
+            });
+        }
+
+        self.buffers
+            .entry(file_date)
+            .or_default()
+            .entry(group_key.to_string())
+            .or_default()
+            .push(BufferedRow {
+                ptime_ms,
+                values: values.to_vec(),
+                queued_at,
+            });
+        self.buffered_row_count += 1;
+        self.buffered_cells += values.len() + 1;
+        self.oldest_queued_at = Some(match self.oldest_queued_at {
+            Some(oldest) => oldest.min(queued_at),
+            None => queued_at,
+        });
+        self.enforce_retention_cap();
+        // 書き出しで止まる前に写しへ出す。`on_buffered` で列から除くのはその後なので、
+        // 列 → 写しの順に見る読み手から行が消えて見えることは無い。
+        self.publish();
+        on_buffered();
+
+        // 切り替えが済んでいないなら、しきい値の flush はしない（開いている
+        // ファイルの日付の行はもう書けないと分かっている）。次の append が
+        // 切り替えからやり直す。
+        rotation?;
+        self.maybe_flush().await
+    }
+
+    /// ロックの外の写し（[`WriterStatusHandle`]）を今の状態に合わせる。
+    fn publish(&self) {
+        let mut published = self.status.published();
+        published.unsaved_rows = self.buffered_row_count;
+        published.oldest_queued_at = self.oldest_queued_at;
+        published.dates.clear();
+        published.dates.extend(self.own_dates());
+    }
+
+    /// 残っている行から `oldest_queued_at` を求め直す（行が減ったとき）。
+    fn refresh_oldest(&mut self) {
+        self.oldest_queued_at = self
+            .buffers
+            .values()
+            .flat_map(|groups| groups.values())
+            .flatten()
+            .map(|row| row.queued_at)
+            .min();
+    }
+
     async fn maybe_flush(&mut self) -> Result<(), TstoreError> {
         let now_ms = self.clock.now_ms();
         let should_flush = self.buffered_row_count >= self.options.max_buffered_rows
@@ -626,12 +830,24 @@ impl Inner {
         }
     }
 
-    /// 消してはいけない日付: 開いているファイルの日付と、未書き込みの行が
-    /// ある日付（#538 / #542）。
+    /// 開いているファイルの日付と、未書き込みの行がある日付（重ならない）。
+    fn own_dates(&self) -> impl Iterator<Item = LocalDate> + '_ {
+        self.buffers
+            .keys()
+            .copied()
+            .chain((!self.buffers.contains_key(&self.current_date)).then_some(self.current_date))
+    }
+
+    /// 消してはいけない日付: 開いているファイルの日付、未書き込みの行がある日付
+    /// （#538 / #542）、書き手の外で持っている日付（[`TsWriter::with_held_dates`]）。
     fn pinned_dates(&self) -> Vec<LocalDate> {
-        let mut dates: Vec<LocalDate> = self.buffers.keys().copied().collect();
-        if !dates.contains(&self.current_date) {
-            dates.push(self.current_date);
+        let mut dates: Vec<LocalDate> = self.own_dates().collect();
+        if let Some(held) = &self.held_dates {
+            for date in held() {
+                if !dates.contains(&date) {
+                    dates.push(date);
+                }
+            }
         }
         dates
     }
@@ -675,10 +891,13 @@ impl Inner {
                 pool: std::mem::replace(&mut self.pool, file.pool),
                 pin: std::mem::replace(&mut self.pin, file.pin),
             };
-            // 前の日付の握りは、その pool を閉じ終えた後に離す（#623 PR4）。
-            old.close().await;
+            // `pool` と同時に替える（閉じる途中で処理が落ちても、違う日付のファイルへ
+            // 書かないため）。
             self.current_date = next;
             self.current_seq = seq;
+            // 前の日付の握りは、その pool を閉じ終えた後に離す（#623 PR4）。
+            old.close().await;
+            self.publish();
         }
     }
 
@@ -771,6 +990,8 @@ impl Inner {
                 self.buffered_row_count -= rows.len();
                 self.buffered_cells -= rows.iter().map(|r| r.values.len() + 1).sum::<usize>();
             }
+            self.refresh_oldest();
+            self.publish();
         }
         // 全部の日付を書き終えたときだけ「回復した」とみなす。切り替えの途中
         // （古い日付は書けたが新しい日付が残っている）ではまだ言わない。
@@ -858,6 +1079,7 @@ impl Inner {
         }
         self.buffered_cells = cells;
         self.buffered_row_count = rows_left;
+        self.refresh_oldest();
         if dropped > 0 {
             self.dropped_rows.fetch_add(dropped, Ordering::Relaxed);
             if !self.drop_logged {
@@ -3600,5 +3822,200 @@ mod tests {
                 .chain((0..8).map(|i| (day(1), d2 + i)))
                 .collect::<Vec<_>>()
         );
+    }
+
+    // --- 列を挟む書き手（docs/crates/banto-collect-save-queue-design.md） ----
+
+    fn queued(ptime_ms: i64, file_date: LocalDate, values: &[Option<f64>]) -> QueuedRow<'_> {
+        QueuedRow {
+            group_key: "g1",
+            ptime_ms,
+            values,
+            file_date,
+            queued_at: Instant::now(),
+        }
+    }
+
+    /// 行き先は渡した日付で決まり、書く時点の時計では決まらない。#424 の判定もその日付。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn append_queued_uses_the_given_date_for_the_file_and_the_ptime_check() {
+        let dir = TempDir::new("queued-date");
+        let clock = clock_at(DAY1_START_MS);
+        let writer = TsWriter::open(dir.path(), one_column_config(), clock.clone())
+            .await
+            .unwrap();
+        // 保存が遅れて、時計はもう 3 日先。
+        clock.advance_ms(3 * DAY_MS);
+        let v = [Some(1.0)];
+        writer
+            .append_queued(queued(DAY1_START_MS, day(0), &v), || {})
+            .await
+            .expect("その日の行として書ける");
+        writer
+            .append_queued(queued(DAY1_START_MS + DAY_MS, day(1), &v), || {})
+            .await
+            .expect("次の日");
+        // 時計が戻った後に入れた行は、前の日のファイルへ戻る。同じ刻みは後の値が勝つ。
+        writer
+            .append_queued(queued(DAY1_START_MS, day(0), &[Some(2.0)]), || {})
+            .await
+            .expect("戻った日");
+        let mut called = false;
+        let err = writer
+            .append_queued(queued(DAY1_START_MS, day(3), &v), || called = true)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            TstoreError::PtimeOutsideFileDate { file_date, .. } if file_date == day(3)
+        ));
+        assert!(!called, "断った行では呼ばない");
+        writer.close().await.unwrap();
+        assert_eq!(
+            all_rows(dir.path(), "g1").await,
+            vec![
+                (day(0), DAY1_START_MS, vec![Some(2.0)]),
+                (day(1), DAY1_START_MS + DAY_MS, vec![Some(1.0)]),
+            ]
+        );
+    }
+
+    /// 書き出しが止まっている間も状態は待たずに読め、`on_buffered` はその前に呼ばれている。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn save_status_is_readable_while_a_flush_is_stuck() {
+        use sqlx::Connection;
+        let dir = TempDir::new("status-stuck");
+        let options = WriterOptions {
+            max_buffered_rows: 1,
+            flush_interval_ms: i64::MAX,
+        };
+        let writer = Arc::new(
+            TsWriter::open_with_options(
+                dir.path(),
+                one_column_config(),
+                clock_at(DAY1_START_MS),
+                options,
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(writer.save_status(), WriterSaveStatus::default());
+        let path = list_data_files(dir.path()).unwrap()[0].path.clone();
+        let mut other = sqlx::SqliteConnection::connect_with(
+            &sqlx::sqlite::SqliteConnectOptions::new().filename(path),
+        )
+        .await
+        .unwrap();
+        sqlx::query("BEGIN IMMEDIATE")
+            .execute(&mut other)
+            .await
+            .unwrap();
+
+        let (buffered_tx, buffered_rx) = tokio::sync::oneshot::channel();
+        let at = Instant::now();
+        let task = tokio::spawn({
+            let writer = writer.clone();
+            async move {
+                let mut row = queued(DAY1_START_MS, day(0), &[Some(1.0)]);
+                row.queued_at = at;
+                writer
+                    .append_queued(row, || buffered_tx.send(()).unwrap())
+                    .await
+            }
+        });
+        buffered_rx.await.expect("書き出しで止まる前に呼ばれる");
+        for _ in 0..2 {
+            let status = writer.save_status();
+            assert_eq!(status.unsaved_rows, 1);
+            assert_eq!(status.oldest_queued_at, Some(at));
+            assert_eq!(writer.save_status_handle().dates(), vec![day(0)]);
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(!task.is_finished());
+
+        sqlx::query("COMMIT").execute(&mut other).await.unwrap();
+        other.close().await.unwrap();
+        task.await.unwrap().unwrap();
+        assert_eq!(writer.save_status(), WriterSaveStatus::default());
+    }
+
+    /// 上限で捨てる・日付ごとに書けた・最後の書き出しに失敗したときの、状態の数。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn save_status_follows_the_retained_rows() {
+        let dir = TempDir::new("status-retained");
+        let writer = TsWriter::open(dir.path(), two_group_config(), clock_at(DAY1_START_MS))
+            .await
+            .unwrap();
+        let handle = writer.save_status_handle();
+        writer.set_max_retained_cells(30).await;
+        break_inserts(&writer).await;
+        let base = Instant::now();
+        let at = |i: i64| base + std::time::Duration::from_secs(i as u64);
+        for i in 0..11 {
+            let mut row = queued(DAY1_START_MS + i * 1_000, day(0), &[Some(1.0), None]);
+            row.queued_at = at(i);
+            let _ = writer.append_queued(row, || {}).await;
+        }
+        assert_eq!(
+            handle.status(),
+            WriterSaveStatus {
+                unsaved_rows: 9,
+                oldest_queued_at: Some(at(2)),
+                dropped_rows: 2,
+            }
+        );
+        writer.close().await.expect_err("最後の書き出しの失敗");
+        assert_eq!(
+            handle.status(),
+            WriterSaveStatus {
+                unsaved_rows: 0,
+                oldest_queued_at: None,
+                dropped_rows: 11,
+            }
+        );
+    }
+
+    /// 外で持っている日付のファイルは、予行でも削除でも残る。離したら消せる。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn held_dates_are_pinned_in_the_plan_and_the_prune() {
+        let dir = TempDir::new("held-dates");
+        let held = Arc::new(std::sync::Mutex::new(vec![day(0)]));
+        TsWriter::open(dir.path(), one_column_config(), clock_at(DAY1_START_MS))
+            .await
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+        let writer = TsWriter::open(
+            dir.path(),
+            one_column_config(),
+            clock_at(DAY1_START_MS + 3 * DAY_MS),
+        )
+        .await
+        .unwrap()
+        .with_held_dates({
+            let held = held.clone();
+            Arc::new(move || held.lock().unwrap().clone())
+        });
+        assert_eq!(writer.pinned_dates().await, vec![day(3), day(0)]);
+        assert!(writer
+            .plan_prune(0, day(3))
+            .await
+            .unwrap()
+            .deleted
+            .is_empty());
+        assert!(writer
+            .prune_files(0, day(3))
+            .await
+            .unwrap()
+            .deleted
+            .is_empty());
+        held.lock().unwrap().clear();
+        assert_eq!(writer.plan_prune(0, day(3)).await.unwrap().deleted.len(), 1);
+        assert_eq!(
+            writer.prune_files(0, day(3)).await.unwrap().deleted.len(),
+            1
+        );
+        writer.close().await.unwrap();
     }
 }

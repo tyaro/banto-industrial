@@ -35,8 +35,8 @@ try {
     @'
 from pathlib import Path
 import json, sqlite3, sys
-from scripts.soak_report.test_sources import (BAD_DETAILS, TWO_GROUPS, make_tstore,
-    make_hub, make_historian)
+from scripts.soak_report.test_sources import (AFTER_WINDOW, BAD_DETAILS, DROPS, TWO_GROUPS,
+    make_tstore, make_hub, make_historian)
 p = Path(sys.argv[1])
 for folder in ('measure','hub','chrono/events'):
     (p/folder).mkdir(parents=True)
@@ -48,14 +48,14 @@ for product in ('hub','chrono'):
     make_tstore(p/product/'19700102-001.sqlite3', [(86400000,1,2)])
     (p/product/'other.sqlite3').write_bytes(b'SECRET')
 bad = [(2500+i,'conn:1',kind,detail) for i,(kind,detail) in enumerate(BAD_DETAILS)]
-make_hub(p/'settings.sqlite3', [(1000,'conn:1','plc_disconnected'), *TWO_GROUPS, *bad])
+make_hub(p/'settings.sqlite3', [(1000,'conn:1','plc_disconnected'), *TWO_GROUPS, *DROPS, *bad, *AFTER_WINDOW])
 with sqlite3.connect(p/'settings.sqlite3') as db:
     db.execute("CREATE TABLE settings AS SELECT 'SECRET' AS private")
 make_historian(p/'chrono/events/events.sqlite3', [
     (1000,'conn:2','plc_disconnected'), (1100,'conn:2','plc_disconnected'),
     (1300,'conn:2','plc_reconnected'), (1400,'conn:2','plc_connected'),
     (1500,'conn:2','plc_connected'), (1600,'conn:2','plc_connected'),
-    (300,None,'collection_started'), *TWO_GROUPS, *bad])
+    (300,None,'collection_started'), *TWO_GROUPS, *DROPS, *bad, *AFTER_WINDOW])
 with sqlite3.connect(p/'chrono/events/events.sqlite3') as db:
     db.executescript("""
       UPDATE events SET replaces_seq=1 WHERE seq=2;
@@ -92,8 +92,9 @@ from argparse import Namespace
 from pathlib import Path
 import sqlite3, sys
 from scripts.soak_report.__main__ import report
-from scripts.soak_report.sources import events, samples
-from scripts.soak_report.test_sources import BAD_DETAILS, TWO_GROUPS
+from scripts.soak_report.sources import events, samples, save_until_stop
+from scripts.soak_report.test_sources import (AFTER_WINDOW, BAD_DETAILS, DROPPED_ROWS, DROPS,
+    TWO_GROUPS)
 p = Path(sys.argv[1])
 out = p/'out'
 assert len([f for f in out.rglob('*') if f.is_file()]) == 8
@@ -117,6 +118,16 @@ for product, original in (('hub', p/'settings.sqlite3'), ('chrono', p/'chrono/ev
         args = Namespace(data=out/product/'data', events=out/product/'events.sqlite3',
                          start_ms=1000, end_ms=end, late_ms=100)
         return report(args, {'grp:1':1000}, [])['lateness']
+    # 捨てた行の数は、回収の後の集計にも出る（接続キーの無い出来事も落ちない）。
+    for path in (out/product/'events.sqlite3', original):
+        saving = save_until_stop(path,0,3000)
+        assert (saving['dropped_rows'], saving['dropped_rows_at_final_flush']) == DROPPED_ROWS, saving
+    # 期間の後の停止までの保存も、回収の前後で同じになる（期間の外の出来事も持ち出す）。
+    for start, end, status, lost in ((4000,5000,'failed',7), (7000,8000,'confirmed',0),
+                                     (10000,11000,'unconfirmed',0)):
+        saving = save_until_stop(out/product/'events.sqlite3', start, end)
+        assert saving == save_until_stop(original, start, end), saving
+        assert (saving['status'], saving['dropped_rows']) == (status, lost), saving
     good = lateness(2000)
     assert good['max_duration_ms'] == 200 and good['unclosed_since_ms'] == [], good
     assert (good['max_late_ms'], good['over_count'], good['skipped']) == (900, 6, 4), good
@@ -132,7 +143,7 @@ assert source == 'chronogazer' and gaps and warnings
 assert [r[:3] for r in rows] == [(300,None,'collection_started'), (1100,'conn:2','plc_disconnected'),
     (1300,'conn:2','plc_reconnected')] + [r[:3] for r in TWO_GROUPS], rows
 with sqlite3.connect(out/'chrono/events.sqlite3') as db:
-    assert db.execute('SELECT count(*) FROM events').fetchone()[0] == 3 + len(TWO_GROUPS) + len(BAD_DETAILS)
+    assert db.execute('SELECT count(*) FROM events').fetchone()[0] == 3 + len(TWO_GROUPS) + len(DROPS) + len(BAD_DETAILS) + len(AFTER_WINDOW)
     assert db.execute('SELECT count(*) FROM event_gaps').fetchone()[0] == 1
 assert not any(p.rglob('*-shm'))
 '@ | python -B - $root
