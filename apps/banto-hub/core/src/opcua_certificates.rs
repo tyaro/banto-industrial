@@ -15,12 +15,12 @@
 //! 頼りに、途中で失敗しても落ちても信頼に倒れない順で書く:
 //!
 //! - 信頼をやめる: DB に断った記録 → ファイル → サーバーを起動し直して接続を切る。
-//! - 信頼する・取り込む: ファイル → **最後に** DB の記録を消す。記録があったものの途中で失敗したら、
-//!   ファイルを信頼の側から外し、起動し直して接続を切る。外せなくても、記録が残っているので次の
-//!   起動が断る。記録の無い相手（確認待ち・新規の取り込み）も同じで、外せれば確認待ちのまま、
-//!   外せなければ**断った記録を足して**から切る（外せるまで起動しないことがある）。その記録も
-//!   足せないときだけは、切ったうえで、信頼が残っているかもしれないと返す。元から信頼していた
-//!   相手は、前のまま信頼する。
+//! - 信頼する・取り込む: DB に断った記録（前からあれば、そのまま）→ ファイル → **最後に** DB の
+//!   記録を消す。まだ信頼していない相手は、断っていた・確認待ち・新規のどれでも同じ順にするので、
+//!   途中で落ちても、断った扱いで残る。最初の記録を書けなければ、何も変えない。その後で失敗したら、
+//!   ファイルを信頼の側から外し、外せたら、足した記録を消して元の状態に戻す（消せなければ断った扱いの
+//!   まま）。外せなければ記録を残すので、外せるまで起動しない。信頼の側に置いたかもしれなければ、
+//!   起動し直して接続を切る。元から信頼していた相手は、記録を足さず、失敗しても前のまま信頼する。
 //! - 一覧から消す: 信頼の側にファイルがあれば、DB に断った記録 → 両方の側のファイル → DB の記録を
 //!   消す → 起動し直し。
 //!
@@ -325,7 +325,7 @@ pub(crate) enum ChangeError {
     NotStored,
     /// DB を読み書きできない。何も変えていない。
     Database(String),
-    /// 証明書のファイルを読み書きできない。信頼が残っているかもしれないときは、理由に書く。
+    /// 証明書のファイルを読み書きできない。
     Files(String),
     /// 途中まで進んで失敗した。断った記録があるか、確認待ちのままで、信頼はしていない。
     Incomplete {
@@ -443,7 +443,7 @@ impl OpcUaCertificates {
         let record = Denied::new(&cert.info);
         let wanted = thumbprint.to_owned();
         let previous = previous_state(listed.as_ref(), denied.as_ref());
-        self.grant((write, guard), record, denied, previous, move |list| {
+        self.grant((write, guard), record, previous, move |list| {
             list.trust(&wanted)
         })
         .await
@@ -463,26 +463,33 @@ impl OpcUaCertificates {
         let guard = self.publisher.gate().lock().await;
         let (listed, denied) = self.find(thumbprint).await?;
         let previous = previous_state(listed.as_ref(), denied.as_ref());
-        self.grant((write, guard), record, denied, previous, move |list| {
+        self.grant((write, guard), record, previous, move |list| {
             list.add_trusted(&der)
         })
         .await
     }
 
-    /// `place` で信頼の一覧に置き終えてから、最後に断った記録を消す。途中で失敗したら、置きかけた
-    /// 信頼を外し、外せなければ断った記録（無ければ `record`）で断る。最初の引数は、書込みの鍵と
-    /// [`CertificateGate`] の鍵（起動し直す前に離す）。
+    /// 断った記録を置いてから `place` で信頼の一覧に置き、最後に記録を消す（モジュール doc）。途中で
+    /// 失敗したら、置きかけた信頼を外して元の状態に戻し、外せなければ断った記録を残す。最初の引数は、
+    /// 書込みの鍵と [`CertificateGate`] の鍵（起動し直す前に離す）。
     async fn grant(
         &self,
         (write, guard): (MutexGuard<'_, ()>, MutexGuard<'_, ()>),
         record: Denied,
-        denied: Option<Denied>,
         previous_state: Option<OpcUaPeerState>,
         place: impl FnOnce(&TrustList) -> io::Result<CertificateInfo> + Send + 'static,
     ) -> Result<OpcUaCertificateChange, ChangeError> {
+        let gate = self.publisher.gate();
+        let thumbprint = &record.thumbprint;
+        let was_trusted = previous_state == Some(OpcUaPeerState::Trusted);
+        let was_denied = previous_state == Some(OpcUaPeerState::Rejected);
+        // ここで失敗したら何も変わっていない。成功したら、最後に消すまで断った扱いになる。
+        if !was_trusted {
+            gate.deny(&record).await.map_err(database)?;
+        }
         let mut granted = self.files(move |dir| place(&TrustList::new(dir))).await;
-        if let (Ok(_), Some(denied)) = (&granted, &denied) {
-            if let Err(err) = self.publisher.gate().forget(&denied.thumbprint).await {
+        if granted.is_ok() && !was_trusted {
+            if let Err(err) = gate.forget(thumbprint).await {
                 granted = Err(FilesError::Failed(format!("断った記録を消せません: {err}")));
             }
         }
@@ -503,32 +510,34 @@ impl OpcUaCertificates {
             Err(err) => err,
         };
         // 元から信頼していたものは、前のまま信頼している。
-        let revoked = if previous_state == Some(OpcUaPeerState::Trusted) {
+        let revoked = if was_trusted {
             Ok(false)
         } else {
-            self.revoke_files(&record.thumbprint).await
+            self.revoke_files(thumbprint).await
         };
-        // 記録の無い相手を外せないままにすると、信頼が残る。断った記録で、次の起動に断らせる。
-        let mut unrecorded = false;
-        if let Err(reason) = &revoked {
-            let thumbprint = &record.thumbprint;
-            log_err_line(&format!(
-                "banto-hub: 信頼の途中で失敗した OPC UA の証明書 {thumbprint} を、信頼の一覧から外せませんでした: {reason}"
-            ));
-            if denied.is_none() {
-                if let Err(err) = self.publisher.gate().deny(&record).await {
-                    unrecorded = true;
+        // ファイルは外せたのに、足した記録が残った。
+        let mut left_denied = false;
+        match &revoked {
+            Err(reason) => {
+                log_err_line(&format!(
+                    "banto-hub: 信頼の途中で失敗した OPC UA の証明書 {thumbprint} を、信頼の一覧から外せませんでした。断った扱いにします: {reason}"
+                ));
+            }
+            Ok(_) if !was_trusted && !was_denied => {
+                if let Err(err) = gate.forget(thumbprint).await {
+                    left_denied = true;
                     log_err_line(&format!(
-                        "banto-hub: OPC UA の証明書 {thumbprint} の断った記録を残せませんでした。信頼が残っているかもしれません: {err}"
+                        "banto-hub: 信頼の途中で失敗した OPC UA の証明書 {thumbprint} を、元の状態に戻せませんでした。断った扱いにします: {err}"
                     ));
                 }
             }
+            Ok(_) => {}
         }
         let placed = revoked != Ok(false);
         let reason = match err {
             // 確かめた後に、一覧の上限で消えた。信頼の側には何も置いていない。
-            FilesError::NotFound if !placed => return Err(ChangeError::NotStored),
-            FilesError::Failed(reason) if !placed && denied.is_none() => {
+            FilesError::NotFound if !placed && !left_denied => return Err(ChangeError::NotStored),
+            FilesError::Failed(reason) if !placed && !left_denied && !was_denied => {
                 return Err(ChangeError::Files(reason))
             }
             FilesError::NotFound => io_reason(&io::Error::from(io::ErrorKind::NotFound)),
@@ -537,11 +546,6 @@ impl OpcUaCertificates {
         drop(guard);
         // 信頼の側に置いた間に、つながったかもしれない。
         let restart = self.cut(write, placed).await;
-        if unrecorded {
-            return Err(ChangeError::Files(format!(
-                "{reason}。置きかけた証明書を信頼の一覧から外せず、断った記録も残せなかったので、この証明書への信頼が残っているかもしれません"
-            )));
-        }
         Err(ChangeError::Incomplete {
             reason,
             previous_state,
