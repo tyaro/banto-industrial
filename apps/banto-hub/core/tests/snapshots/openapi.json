@@ -4922,7 +4922,7 @@
             "description": "DER の証明書として読めない"
           },
           "500": {
-            "description": "失敗。`certificate_change_incomplete` なら、断った相手のまま（信頼はしていない）"
+            "description": "失敗。`certificate_change_incomplete` なら信頼はしていない（確認待ちか、断った扱い）。`certificate_files_failed` なら一覧で状態を確かめる"
           }
         },
         "summary": "証明書のファイルを取り込んで信頼する。",
@@ -5107,7 +5107,7 @@
             "description": "拇印の形が違う"
           },
           "500": {
-            "description": "失敗。`certificate_change_incomplete` なら、断った相手のまま（信頼はしていない）"
+            "description": "失敗。`certificate_change_incomplete` なら信頼はしていない（確認待ちか、断った扱い）。`certificate_files_failed` なら一覧で状態を確かめる"
           }
         },
         "summary": "一覧にある証明書を信頼する。次の接続から通る。",

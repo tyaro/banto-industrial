@@ -239,6 +239,11 @@ fn make_certificate(dir: &Path) -> String {
 const KEEP_RECORDS: &str = "CREATE TRIGGER keep BEFORE DELETE ON hub_opcua_denied_certificates \
                             BEGIN SELECT RAISE(ABORT, 'refused'); END";
 
+/// 断った記録を足すことだけを失敗させる。
+const REFUSE_RECORDS: &str =
+    "CREATE TRIGGER refuse BEFORE INSERT ON hub_opcua_denied_certificates \
+                              BEGIN SELECT RAISE(ABORT, 'refused'); END";
+
 /// ファイルを、読む・書くは許し、消すことだけを断って開く。
 #[cfg(windows)]
 fn lock_against_deletion(path: PathBuf) -> std::fs::File {
@@ -661,7 +666,8 @@ async fn a_failed_grant_falls_back_to_the_rejection() {
     }
     env.sql("DROP TRIGGER keep").await;
 
-    // ファイルの操作の失敗（拒否の側を消せない）でも同じ。記録の無いものは確認待ちに戻る。
+    // ファイルの操作の失敗（拒否の側を消せない）でも同じ。記録の無いものは確認待ちに戻り、
+    // 置いた間につながったかもしれないので切る。
     #[cfg(windows)]
     {
         let rejected = env.file("rejected", &peer.thumbprint);
@@ -679,9 +685,14 @@ async fn a_failed_grant_falls_back_to_the_rejection() {
         let generation = env.publisher.status().generation;
         let (status, body) = env.post(&peer.thumbprint, "trust").await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
-        assert_eq!(body["error"], "certificate_files_failed", "{body}");
+        assert_eq!(body["error"], "certificate_change_incomplete", "{body}");
+        assert_eq!(body["restart"]["result"], "running", "{body}");
         assert!(!trusted.exists());
-        assert_eq!(env.publisher.status().generation, generation);
+        assert_ne!(env.publisher.status().generation, generation);
+        assert_eq!(env.denied_rows().await, 0);
+        let (_, _, detail) = env.audited().await.pop().unwrap();
+        assert_eq!(detail["previousState"], "pending", "{detail}");
+        assert_ne!(detail["subject"], "", "{detail}");
         assert_eq!(
             env.state_of(&peer.thumbprint).await.as_deref(),
             Some("pending")
@@ -690,6 +701,75 @@ async fn a_failed_grant_falls_back_to_the_rejection() {
     }
     assert_eq!(env.post(&peer.thumbprint, "trust").await.0, StatusCode::OK);
     drop(peer.connect(env.port).await.expect("trusted"));
+    env.publisher.shutdown().await;
+}
+
+/// 記録の無い相手の取り込みに失敗し、信頼の側からも外せなければ、断った記録を残して、外せるまで
+/// サーバーを動かさない。記録も残せなければ、切ったうえで、信頼が残りうると知らせる。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_grant_that_cannot_be_undone_is_recorded_as_a_rejection() {
+    let env = Env::running("opcua-cert-grant-stuck").await;
+    let peer = Peer::new(&env.pki);
+    let other = Peer::new(&env.pki);
+    assert_eq!(env.import(other.der()).await.0, StatusCode::OK);
+    let client = other.connect(env.port).await.expect("trusted");
+    // 空でないディレクトリは、置き換えることも消すこともできない。
+    let trusted = env.file("trusted", &peer.thumbprint);
+    std::fs::create_dir(&trusted).unwrap();
+    std::fs::write(trusted.join("keep"), "x").unwrap();
+
+    // 記録も残せない。
+    env.sql(REFUSE_RECORDS).await;
+    let generation = env.publisher.status().generation;
+    let (status, body) = env.import(peer.der()).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(body["error"], "certificate_files_failed", "{body}");
+    let message = body["message"].as_str().unwrap();
+    assert!(message.contains("残っているかもしれません"), "{message}");
+    assert!(message.contains("一覧で状態を確かめて"), "{message}");
+    assert!(!message.contains("信頼していません"), "{message}");
+    assert_eq!(env.denied_rows().await, 0);
+    assert_ne!(env.publisher.status().generation, generation);
+    assert!(is_cut(&client).await);
+    let (action, result, detail) = env.audited().await.pop().unwrap();
+    assert_eq!((action.as_str(), result.as_str()), ("import", "failed"));
+    assert!(
+        detail["reason"].as_str().unwrap().contains("信頼が残って"),
+        "{detail}"
+    );
+    env.sql("DROP TRIGGER refuse").await;
+
+    // 記録を残せれば、断った扱いになり、起動しない。
+    env.wait(OpcUaState::Running).await;
+    let client = other.connect(env.port).await.expect("trusted");
+    let (status, body) = env.import(peer.der()).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(body["error"], "certificate_change_incomplete", "{body}");
+    assert_eq!(body["restart"]["result"], "failed", "{body}");
+    assert!(is_cut(&client).await);
+    assert_eq!(env.denied_rows().await, 1);
+    assert_eq!(env.publisher.status().state, OpcUaState::Failed);
+    assert!(peer.connect(env.port).await.is_err());
+    assert_eq!(
+        env.state_of(&peer.thumbprint).await.as_deref(),
+        Some("rejected")
+    );
+    let (_, result, detail) = env.audited().await.pop().unwrap();
+    assert_eq!(result, "failed");
+    assert_eq!(detail["previousState"], json!(null), "{detail}");
+    assert_ne!(detail["subject"], "", "{detail}");
+
+    // 原因を除いて保存し直すと起動し、断ったまま。
+    std::fs::remove_dir_all(&trusted).unwrap();
+    env.save_settings(&secure_only(env.port)).await;
+    env.wait(OpcUaState::Running).await;
+    assert!(peer.is_refused(env.port).await);
+    assert_eq!(env.denied_rows().await, 1);
+    assert_eq!(
+        env.state_of(&peer.thumbprint).await.as_deref(),
+        Some("rejected")
+    );
+    drop(other.connect(env.port).await.expect("trusted"));
     env.publisher.shutdown().await;
 }
 
@@ -748,9 +828,7 @@ async fn an_unusable_record_changes_nothing_and_blocks_the_start() {
     let peer = Peer::new(&env.pki);
     assert_eq!(env.import(peer.der()).await.0, StatusCode::OK);
     let client = peer.connect(env.port).await.expect("trusted");
-    let refuse = "CREATE TRIGGER refuse BEFORE INSERT ON hub_opcua_denied_certificates \
-                  BEGIN SELECT RAISE(ABORT, 'refused'); END";
-    sqlx::query(refuse).execute(&env.hub.pool).await.unwrap();
+    env.sql(REFUSE_RECORDS).await;
     for (status, body) in [
         env.post(&peer.thumbprint, "reject").await,
         env.delete(&peer.thumbprint).await,
