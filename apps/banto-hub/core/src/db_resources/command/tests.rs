@@ -1301,6 +1301,11 @@ async fn a_startup_failure_clears_but_does_not_resume() {
             break_audit(&db).await;
         }
         assert_eq!(resume_commands_at_startup(&m).await, Err(Error::Storage));
+        // 読めない・書けない間は復旧できず、表示の印も変わらない。
+        let before = command_status(&m).await.unwrap()["autoResume"].clone();
+        assert_eq!(before, !unreadable);
+        assert_eq!(recover_acceptance(&m).await, Recovery::Failed);
+        assert_eq!(command_status(&m).await.unwrap()["autoResume"], before);
         if unreadable {
             rename("hidden", "hub_db_command_control").await.unwrap();
         } else {
@@ -1308,40 +1313,55 @@ async fn a_startup_failure_clears_but_does_not_resume() {
         }
         assert_eq!(recover_acceptance(&m).await, Recovery::Saved);
         assert!(matches!(begin(&m, &c, "refused").await, Err(Stopped)));
-        assert_eq!(command_status(&m).await.unwrap()["auditFailed"], false);
-        // 読めなかった印を消さない。
+        let state = command_status(&m).await.unwrap();
+        assert_eq!(state["auditFailed"], false);
+        assert_eq!(state["enabled"], false);
+        // 読めなかった印を消さず、読み直して表示する。
+        assert_eq!(state["autoResume"], true);
         assert!(saved_mark(&m).await);
-        assert_eq!(resume_with_mark(&m).await["enabled"], true);
+        let (_, resumed) = restart(&m).await;
+        assert_eq!(resumed, Ok(true));
     }
 }
 
 #[tokio::test]
 async fn a_failed_resume_does_not_leave_the_mark() {
-    let (m, c) = setup_automatic().await;
-    let db = m.pool();
-    set_command_acceptance(&m, "admin", acceptance(false))
-        .await
-        .unwrap();
-    break_audit(&db).await;
-    let mut input = acceptance(true);
-    input.auto_resume = true;
-    assert_eq!(
-        set_command_acceptance(&m, "admin", input).await,
-        Err(Error::Storage)
-    );
-    fix_audit(&db).await;
-    // COMMIT は成功していて、その応答だけが失われた場合の DB。
-    sqlx::query("UPDATE hub_db_command_control SET enabled=1,auto_resume=1")
-        .execute(&db)
-        .await
-        .unwrap();
-    assert_eq!(command_status(&m).await.unwrap()["stopUnsaved"], true);
-    assert_eq!(recover_acceptance(&m).await, Recovery::Saved);
-    expect_stopped_without_mark(&m, &c).await;
-    assert!(!saved_mark(&m).await);
-    let (m, resumed) = restart(&m).await;
-    assert_eq!(resumed, Ok(false));
-    resume_with_mark(&m).await;
+    for auto_resume in [false, true] {
+        let (m, c) = setup_automatic().await;
+        let db = m.pool();
+        // 起動時の失敗で、前の印が DB に残ったまま停止している状態。
+        break_audit(&db).await;
+        let (m, resumed) = restart(&m).await;
+        assert_eq!(resumed, Err(Error::Storage));
+        fix_audit(&db).await;
+        assert_eq!(recover_acceptance(&m).await, Recovery::Saved);
+        assert!(saved_mark(&m).await);
+        break_audit(&db).await;
+        let mut input = acceptance(true);
+        input.auto_resume = auto_resume;
+        assert_eq!(
+            set_command_acceptance(&m, "admin", input).await,
+            Err(Error::Storage)
+        );
+        fix_audit(&db).await;
+        if auto_resume {
+            // COMMIT は成功していて、その応答だけが失われた場合の DB。
+            sqlx::query("UPDATE hub_db_command_control SET enabled=1,auto_resume=1")
+                .execute(&db)
+                .await
+                .unwrap();
+        }
+        assert!(saved_mark(&m).await);
+        assert_eq!(command_status(&m).await.unwrap()["stopUnsaved"], true);
+        assert_eq!(recover_acceptance(&m).await, Recovery::Saved);
+        expect_stopped_without_mark(&m, &c).await;
+        assert!(!saved_mark(&m).await);
+        assert_eq!(command_status(&m).await.unwrap()["stopUnsaved"], false);
+        let (m, resumed) = restart(&m).await;
+        assert_eq!(resumed, Ok(false));
+        expect_stopped_without_mark(&m, &c).await;
+        resume_with_mark(&m).await;
+    }
 }
 
 #[test]

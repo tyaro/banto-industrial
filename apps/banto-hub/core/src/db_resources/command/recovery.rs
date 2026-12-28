@@ -72,7 +72,8 @@ pub(super) async fn recover_acceptance(manager: &CollectorManager) -> Recovery {
 }
 
 /// 1 つの取引で、溜めた監査・停止・再開を書く。メモリの受付は COMMIT の後に呼び出し側が変える
-/// （人の確認が要ると分かったときだけは、書く前に止めて印を外す）。
+/// （人の確認が要ると分かったときだけは、書く前に止めて印を外す）。停止を書かないときは
+/// DB の印を読み直し、COMMIT の後にメモリへ反映する。
 async fn write(manager: &CollectorManager, state: &mut CommandState) -> Result<Recovery, Error> {
     let mut tx = manager.pool().begin_with("BEGIN IMMEDIATE").await?;
     for event in &state.retry {
@@ -83,6 +84,16 @@ async fn write(manager: &CollectorManager, state: &mut CommandState) -> Result<R
     // 起動時の判定と同じく、調査を閉じただけで戻らないように印も外す。
     if resume && (unresolved != 0 || manager.command_halted.load(Ordering::SeqCst)) {
         state.stop_for_review()
+    }
+    // 停止を書き残していなければ、DB の印は最後に保存できた値。起動時に読めなかった場合に
+    // 備えて読み直す。今回戻すかどうか（`resume`）には使わない。
+    let mut stored = None;
+    if !state.stop_unsaved {
+        stored = Some(
+            sqlx::query_scalar("SELECT auto_resume FROM hub_db_command_control")
+                .fetch_one(&mut *tx)
+                .await?,
+        );
     }
     let outcome = if state.stop_unsaved {
         sqlx::query("UPDATE hub_db_command_control SET enabled=0,auto_resume=0")
@@ -97,7 +108,7 @@ async fn write(manager: &CollectorManager, state: &mut CommandState) -> Result<R
         audit(&mut tx, "hub", "command_resume", None, None, None, None).await?;
         Recovery::Resumed
     } else {
-        // `auto_resume` には触れない。起動時に印を読めなかった場合、メモリの値は DB と違う。
+        // DB の `auto_resume` は書き換えない。
         if state.audit_failed {
             // 直ったことは、監査の行を実際に足して COMMIT できることで確かめる。溜めた更新が
             // 無い（受付の INSERT が失敗した）ことがあり、更新は通っても追加が通らないことも、
@@ -113,6 +124,9 @@ async fn write(manager: &CollectorManager, state: &mut CommandState) -> Result<R
         }
     };
     tx.commit().await?;
+    if let Some(stored) = stored {
+        state.auto_resume = stored;
+    }
     Ok(outcome)
 }
 

@@ -351,9 +351,10 @@ pub(crate) async fn set_command_acceptance(
     .await;
     if let Err(e) = result {
         if e == Error::Storage {
-            // COMMIT だけが成功していると、DB には「自動で戻す」の印が付いている。人には失敗と
-            // 見せるので、再起動で戻らないように 0 を書き直させる。
-            if input.auto_resume {
+            // 再開の失敗では、DB に「自動で戻す」の印が残りうる（古い印が残っている、または
+            // COMMIT だけが成功している）。人には失敗と見せるので、今回の指定に関わらず、
+            // 再起動で戻らないように 0 を書き直させる。停止は先に `stop_for_review` 済み。
+            if input.enabled {
                 state.stop_for_review()
             }
             state.failure()
