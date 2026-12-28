@@ -57,9 +57,9 @@
 //! - attempts are at least 5 s apart, longer if the failure lasts.
 //!
 //! **Do not use unattended resending yet**: the Hub now keeps accepting
-//! registrations of such a command after an unknown result, but it does not yet
-//! resume by itself after an audit failure, and the operating procedures are
-//! not written.
+//! registrations of such a command after an unknown result and can resume by
+//! itself after a restart or an audit failure, but its admin UI and the
+//! operating procedures are not ready.
 //!
 //! # The confirmation
 //!

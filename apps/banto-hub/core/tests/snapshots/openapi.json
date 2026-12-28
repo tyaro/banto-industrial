@@ -5,7 +5,7 @@
         "additionalProperties": false,
         "properties": {
           "autoResume": {
-            "description": "Hub の再起動の後も受付を続ける（#1710）。`enabled: true` のときだけ指定でき、\n省略は false（起動のたびに停止）。",
+            "description": "Hub の再起動の後と、監査の障害が直った後に、受付を自動で戻す（#1710）。\n`enabled: true` のときだけ指定でき、省略は false（どちらも停止のまま）。",
             "type": "boolean"
           },
           "enabled": {
@@ -1272,7 +1272,7 @@
             "type": "boolean"
           },
           "autoResume": {
-            "description": "Hub の再起動の後も受付を続ける（#1710）。人の確認が要る停止で外れる。",
+            "description": "Hub の再起動の後と、監査の障害が直った後に、受付を自動で戻す（#1710）。\n人の確認が要る停止で外れる。",
             "type": "boolean"
           },
           "enabled": {
@@ -1318,7 +1318,7 @@
             "type": "array"
           },
           "stopUnsaved": {
-            "description": "停止を設定 DB に保存できていない。このまま Hub を再起動すると受付が戻ることがある。",
+            "description": "停止を設定 DB に保存できていない（Hub が保存し直す）。このまま Hub を再起動すると\n受付が戻ることがある。",
             "type": "boolean"
           },
           "unknownReplies": {

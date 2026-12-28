@@ -1,6 +1,7 @@
 //! DB 登録の受付・実行。再試行できるのは確定結果の監査更新だけ。
 mod control;
 mod input;
+mod recovery;
 #[cfg(test)]
 mod tests;
 
@@ -12,6 +13,7 @@ use super::{
 use crate::hub::CollectorManager;
 pub(crate) use control::*;
 use futures_util::FutureExt;
+pub(crate) use recovery::spawn_recovery;
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 use std::{
