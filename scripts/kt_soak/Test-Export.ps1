@@ -95,7 +95,7 @@ import sqlite3, sys
 from scripts.soak_report.__main__ import report
 from scripts.soak_report.sources import events, gaps, samples, save_until_stop
 from scripts.soak_report.test_sources import (AFTER_WINDOW, BAD_DETAILS, DROPPED_ROWS, DROPS,
-    TWO_GROUPS)
+    SAVE_LATE, TWO_GROUPS, WORST_WHY)
 p = Path(sys.argv[1])
 out = p/'out'
 assert len([f for f in out.rglob('*') if f.is_file()]) == 8
@@ -123,6 +123,7 @@ for product, original in (('hub', p/'settings.sqlite3'), ('chrono', p/'chrono/ev
     for path in (out/product/'events.sqlite3', original):
         saving = save_until_stop(path,0,3000)
         assert (saving['dropped_rows'], saving['dropped_rows_at_final_flush']) == DROPPED_ROWS, saving
+        assert {key: saving[key] for key in SAVE_LATE} == SAVE_LATE, saving
     # 期間の後の停止までの保存も、回収の前後で同じになる（期間の外の出来事も持ち出す）。
     for start, end, status, lost in ((4000,5000,'failed',7), (7000,8000,'confirmed',0),
                                      (10000,11000,'unconfirmed',0)):
@@ -134,6 +135,7 @@ for product, original in (('hub', p/'settings.sqlite3'), ('chrono', p/'chrono/ev
     good = lateness(2000)
     assert good['max_duration_ms'] == 200 and good['unclosed_since_ms'] == [], good
     assert (good['max_late_ms'], good['over_count'], good['skipped']) == (900, 6, 4), good
+    assert tuple(good['max_late_breakdown'].values()) == WORST_WHY, good
     assert not good['incomplete_reasons'], good
     broken = lateness(3000)
     assert broken['max_duration_ms'] is None and broken['max_late_ms'] is None, broken

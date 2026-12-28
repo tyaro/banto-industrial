@@ -15,7 +15,10 @@ const TIMING: CollectTiming = {
 	lastLateMs: 1,
 	maxLateMs: 2,
 	overCount: 0,
-	skipped: 0
+	skipped: 0,
+	maxLateBreakdown: null,
+	lastReadMs: null,
+	maxReadMs: null
 };
 
 describe('timingSeverity', () => {

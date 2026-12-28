@@ -237,6 +237,7 @@ use crate::save::{
     SaveBoard, SaveInput, SaveStatus, SaveStatusHandle, SaveWorker, MAX_QUEUED_CELLS,
 };
 use crate::schedule::GroupTiming;
+use crate::stall::StallWatch;
 use crate::task::{
     reset_timing, retain_status, retain_timing, run_connection, run_external_connection,
     BackoffConfig, ConnectionStatus, StatusMap, TaskContext, TimingMap,
@@ -333,12 +334,19 @@ pub struct ApplyReport {
 #[derive(Debug, Clone)]
 pub struct TimingHandle {
     map: TimingMap,
+    save: SaveStatusHandle,
 }
 
 impl TimingHandle {
     /// The counters by group key, at this moment.
     pub fn snapshot(&self) -> HashMap<String, GroupTiming> {
         self.map.read().expect("timing map lock poisoned").clone()
+    }
+
+    /// The other half of "is collection keeping up": how saving is going, for
+    /// the collector as a whole ([`Collector::save_status`]).
+    pub fn save_status(&self) -> SaveStatus {
+        self.save.snapshot()
     }
 }
 
@@ -362,6 +370,8 @@ pub struct Collector {
     current: CurrentValuesHandle,
     status: StatusMap,
     timing: TimingMap,
+    /// Ends by itself once this collector and its tasks are gone.
+    stall: Arc<StallWatch>,
     events: EventSink,
     clock: Arc<dyn Clock>,
     /// Needed by [`Collector::apply_config`] to reopen a rotated writer at
@@ -505,6 +515,7 @@ impl Collector {
         let current = CurrentValuesHandle::with_good_history(clock.clone(), good_history);
         let status: StatusMap = Arc::new(RwLock::new(HashMap::new()));
         let timing = TimingMap::default();
+        let stall = StallWatch::start();
 
         events
             .emit_and_wait(CollectEvent::lifecycle(
@@ -522,6 +533,7 @@ impl Collector {
                 events: events.clone(),
                 status: status.clone(),
                 timing: timing.clone(),
+                stall: stall.clone(),
                 backoff: options.backoff,
                 simulation: plan.simulation,
                 factory: factory.clone(),
@@ -538,6 +550,7 @@ impl Collector {
             current,
             status,
             timing,
+            stall,
             events,
             clock,
             place,
@@ -730,6 +743,7 @@ impl Collector {
                 events: self.events.clone(),
                 status: self.status.clone(),
                 timing: self.timing.clone(),
+                stall: self.stall.clone(),
                 backoff: self.options.backoff,
                 simulation: plan.simulation,
                 factory: factory.clone(),
@@ -840,6 +854,7 @@ impl Collector {
     pub fn timing_handle(&self) -> TimingHandle {
         TimingHandle {
             map: Arc::clone(&self.timing),
+            save: self.save_status_handle(),
         }
     }
 
@@ -1116,6 +1131,14 @@ mod tests {
         }
     }
 
+    /// Every row was saved: none left, none lost.
+    fn assert_all_saved(status: &SaveStatus) {
+        assert_eq!((status.queued_rows, status.unsaved_rows), (0, 0));
+        assert_eq!((status.dropped_rows, status.rejected_rows), (0, 0));
+        assert_eq!((status.oldest_wait(), status.current_wait()), (None, None));
+        assert!(status.last_save.is_some());
+    }
+
     /// The status handle answers without the writer: while another connection
     /// holds the day file's write lock, `oldest_wait` keeps growing and the
     /// current values keep moving. After `stop` nothing is left unsaved.
@@ -1186,7 +1209,7 @@ mod tests {
             .expect("unlock");
         other.close().await.expect("close");
         collector.stop().await.expect("stop");
-        assert_eq!(status.snapshot(), crate::SaveStatus::default());
+        assert_all_saved(&status.snapshot());
     }
 
     /// T2-2 (docs/hub/tag-server-design.md §6-5): a caller-supplied
@@ -1638,6 +1661,180 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
+    }
+
+    /// A fake [`CollectClient`] whose reads of the group with two requests take
+    /// `delay`; the other group is answered at once.
+    struct TwoGroupClient {
+        delay: Duration,
+    }
+
+    impl CollectClient for TwoGroupClient {
+        fn connect(&mut self) -> BoxFuture<'_, Result<(), FatalError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn read_batch<'a>(&'a mut self, specs: &'a [TagSpec]) -> BoxFuture<'a, ReadBatch> {
+            Box::pin(async move {
+                if specs.len() == 2 {
+                    tokio::time::sleep(self.delay).await;
+                }
+                Ok(specs.iter().map(|_| Ok(Value::F64(42.0))).collect())
+            })
+        }
+
+        fn disconnect(&mut self) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    /// `grp:1` (two tags, read first) and `grp:2` (one tag) on one connection,
+    /// both every `period_ms`.
+    fn two_group_config(period_ms: u32) -> CollectorConfig {
+        let mut config = one_tag_config();
+        let plan = &mut config.connections[0];
+        plan.groups[0].period_ms = period_ms;
+        plan.groups[0].period = Duration::from_millis(u64::from(period_ms));
+        config.store_config.groups[0].period_ms = period_ms;
+        let mut second = plan.groups[0].clone();
+        second.key = "grp:2".to_string();
+        second.tags[0].key = "tag:2".to_string();
+        let mut stored = config.store_config.groups[0].clone();
+        stored.key = "grp:2".to_string();
+        stored.tags[0].key = "tag:2".to_string();
+        plan.groups[0].requests.push(one_spec());
+        let mut extra = plan.groups[0].tags[0].clone();
+        extra.key = "tag:3".to_string();
+        plan.groups[0].tags.push(extra);
+        let mut extra = config.store_config.groups[0].tags[0].clone();
+        extra.key = "tag:3".to_string();
+        config.store_config.groups[0].tags.push(extra);
+        plan.groups.push(second);
+        config.store_config.groups.push(stored);
+        config
+    }
+
+    async fn start_two_groups(
+        dir: &TempDir,
+        period_ms: u32,
+        delay: Duration,
+    ) -> (Collector, broadcast::Receiver<CollectEvent>) {
+        let pool = banto_storage::connect_sqlite_memory().await.unwrap();
+        crate::migrate(&pool).await.unwrap();
+        let events = EventSink::new(pool);
+        let live = events.subscribe();
+        let collector = Collector::start_with_client_factory(
+            two_group_config(period_ms),
+            dir.path(),
+            Arc::new(SystemClock),
+            events,
+            CollectorOptions::default(),
+            Arc::new(move |_| Box::new(TwoGroupClient { delay })),
+        )
+        .await
+        .expect("start");
+        (collector, live)
+    }
+
+    async fn wait_late(collector: &Collector, group: &str) -> GroupTiming {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let timing = collector.timing()[group].clone();
+            if timing.over_count > 0 {
+                return timing;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "never late: {timing:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    fn assert_adds_up(timing: &GroupTiming) -> crate::LateBreakdown {
+        let why = timing.max_late_breakdown.expect("late");
+        assert_eq!(
+            why.plc_ms + why.wake_ms + why.other_ms,
+            timing.max_late_ms,
+            "{timing:?}"
+        );
+        why
+    }
+
+    /// One group's slow answer makes the next group of the connection late: the
+    /// time is put down to the PLC, and the watches were not late with it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn waiting_for_another_groups_answer_counts_as_the_plc() {
+        let dir = TempDir::new();
+        let (collector, mut live) = start_two_groups(&dir, 1_000, Duration::from_millis(900)).await;
+        let timing = wait_late(&collector, "grp:2").await;
+        let why = assert_adds_up(&timing);
+        assert!(why.plc_ms * 2 > timing.max_late_ms, "{timing:?}");
+        assert!(why.pc_stall_ms * 2 < why.plc_ms, "{timing:?}");
+        assert!(why.runtime_stall_ms * 2 < why.plc_ms, "{timing:?}");
+
+        let slow = collector.timing()["grp:1"].clone();
+        assert!(slow.last_read_ms >= Some(900), "{slow:?}");
+        assert!(slow.max_read_ms >= slow.last_read_ms, "{slow:?}");
+        let quick = &collector.timing()["grp:2"];
+        assert!(quick.max_read_ms < slow.max_read_ms, "{quick:?}");
+
+        collector.stop().await.expect("stop");
+        let details: Vec<String> = std::iter::from_fn(|| live.try_recv().ok())
+            .filter(|e| {
+                matches!(
+                    e.kind,
+                    EventKind::CollectionLateEntered | EventKind::CollectionLateCleared
+                )
+            })
+            .filter_map(|e| e.detail)
+            .filter(|detail| detail.contains("grp:2"))
+            .collect();
+        assert_eq!(details.len(), 2, "{details:?}");
+        for detail in details {
+            assert!(detail.contains("内訳: PLC の応答待ち "), "{detail}");
+        }
+    }
+
+    /// The runtime's only worker is blocked: the loop wakes up late, and the
+    /// watch on the runtime was late with it while the one on the PC was not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_blocked_runtime_counts_as_waking_up_late() {
+        let dir = TempDir::new();
+        let (collector, _live) = start_two_groups(&dir, 500, Duration::ZERO).await;
+        tokio::spawn(async { std::thread::sleep(Duration::from_millis(1_500)) })
+            .await
+            .unwrap();
+        let timing = wait_late(&collector, "grp:1").await;
+        let why = assert_adds_up(&timing);
+        assert!(why.wake_ms * 2 > timing.max_late_ms, "{timing:?}");
+        assert!(why.runtime_stall_ms * 2 > why.wake_ms, "{timing:?}");
+        assert!(why.pc_stall_ms < why.runtime_stall_ms, "{timing:?}");
+        collector.stop().await.expect("stop");
+    }
+
+    /// The watches end with the collector, stopped or just dropped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn no_watch_outlives_its_collector() {
+        for stopping in [true, false] {
+            let dir = TempDir::new();
+            let (collector, _live) = start_two_groups(&dir, 500, Duration::ZERO).await;
+            let running = collector.stall.running.clone();
+            assert!(Arc::strong_count(&running) >= 3);
+            if stopping {
+                collector.stop().await.expect("stop");
+            } else {
+                drop(collector);
+            }
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+            while Arc::strong_count(&running) > 1 {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "still running (stopping: {stopping})"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
     }
 
     // --- #383 段階3 P3: external (R2a-1b `"push"`) connections ----------------
@@ -2709,7 +2906,7 @@ mod tests {
                 let rows = counts.get(&format!("grp:{i}"));
                 assert_eq!(rows, Some(&1), "{case}: the last read of grp:{i}");
             }
-            assert_eq!(status.snapshot(), SaveStatus::default(), "{case}");
+            assert_all_saved(&status.snapshot());
         }
     }
 

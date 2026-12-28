@@ -187,12 +187,16 @@ def markdown(data):
                      "復帰は遅れの無い状態が約 1 分続くか収集を止めたときに記録されます。"
                      "継続時間は遅れの大きさではありません。超えた回数と飛ばした刻みは復帰の記録の合計で、"
                      "未復帰のぶんは入りません。"
-                     "この出来事を記録しない版の記録では 0 になり、遅れがなかったという意味ではありません。")
+                     "この出来事を記録しない版の記録では 0 になり、遅れがなかったという意味ではありません。"
+                     "内訳の 3 つの合計が最大の遅れです。見張りの遅れは合計に入らず、同じ時間帯に遅れて"
+                     "いれば PC かプロセスの側、遅れていなければ PLC・通信・ドライバーの側を疑う目印です"
+                     "（断定はできません）。")
         starts = late["unclosed_since_ms"]
         unclosed = None
         if starts is not None:
             unclosed = f"未復帰 {'、'.join(map(str, starts))}" if starts else "なし"
-        values = {**late, "unclosed": unclosed}
+        values = {**late, "unclosed": unclosed,
+                  **(late["max_late_breakdown"] or dict.fromkeys(sources.BREAKDOWN))}
         if missing:
             values = {key: missing if value is None else value for key, value in values.items()}
         table(title + "の回数・時間・大きさ", values, {
@@ -203,6 +207,11 @@ def markdown(data):
             "unmatched_cleared": "対応する開始のない復帰",
             "cleared_from_before": "開始前からの遅れの復帰（継続時間と下の値に期間前のぶんを含む）",
             "max_late_ms": "最大の遅れ (ms)",
+            "plc_ms": "最大の遅れのうち PLC の応答待ち (ms)",
+            "wake_ms": "最大の遅れのうち起きるのが遅れた分 (ms)",
+            "other_ms": "最大の遅れのうちそのほか (ms)",
+            "pc_stall_ms": "最大の遅れのときの見張りの遅れ PC (ms)",
+            "runtime_stall_ms": "最大の遅れのときの見張りの遅れ 収集の処理 (ms)",
             "over_count": "境界を超えた回数",
             "skipped": "飛ばした刻み",
         })
@@ -214,7 +223,9 @@ def markdown(data):
         lines.append(f"**{saving_text(saving)}**")
         lines.extend(f"- {reason}" for reason in saving["unconfirmed_reasons"])
         lines.extend(["", "集計期間の開始から、その運転の収集停止まで（期間の後の停止を含む）の記録です。"
-                      "行の破棄を記録しない版の記録では区別できず、確かめたことになりません。"])
+                      "行の破棄を記録しない版の記録では区別できず、確かめたことになりません。"
+                      "保存の遅れは記録が遅れただけで行は失われていないので、上の判定には使いません"
+                      "（記録しない版では 0）。"])
         table("停止までの保存の記録", saving, {
             "stopped_ms": "収集停止 (UTC epoch ms)",
             "dropped_rows": "記録された捨てた行",
@@ -222,6 +233,10 @@ def markdown(data):
             "append_failures_open_at_start": "集計開始の時点で続いていた書き込みの失敗",
             "append_failures": "書き込みの失敗の始まり",
             "append_recoveries": "書き込みの失敗からの復帰",
+            "save_late": "保存の遅れの回数",
+            "max_save_late_ms": "保存の遅れの最大 (ms)",
+            "max_save_late_rows": "保存の遅れの間の保存待ちの最大 (行)",
+            "save_late_unreadable": "数値を読み取れない保存の遅れの記録",
         })
     if data["warnings"]:
         lines.extend(["", "## 注意", ""])

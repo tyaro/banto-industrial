@@ -164,9 +164,10 @@ use crate::external::{
 };
 use crate::save::{SaveInput, SaveRow};
 use crate::schedule::{
-    ClockGrid, ClockRegressionTracker, ClockTransition, DueTick, GroupTiming, LatenessSummary,
-    LatenessTracker,
+    ClockGrid, ClockRegressionTracker, ClockTransition, DueTick, GroupTiming, LateBreakdown,
+    LatenessSummary, LatenessTracker, SpentOn, TimeSpent,
 };
+use crate::stall::StallWatch;
 
 /// Reconnect backoff bounds (recorder-requirements.md §3.1: "失敗時バックオフ
 /// 1s→2s→...上限30s、成功でリセット"). Parameterized so tests can shrink the
@@ -287,6 +288,8 @@ pub(crate) struct TaskContext {
     pub events: EventSink,
     pub status: StatusMap,
     pub timing: TimingMap,
+    /// The watches on the process itself, shared by the collector's tasks.
+    pub stall: Arc<StallWatch>,
     pub backoff: BackoffConfig,
     /// Effective per-connection simulation mode for this task. This is
     /// carried in the shared task context so record_group does not need an
@@ -392,6 +395,12 @@ struct GroupTimer<'a> {
     clock_tracker: ClockRegressionTracker,
     /// One per group.
     late: Vec<LatenessTracker>,
+    /// What this loop's time went to, to explain a late read.
+    spent: TimeSpent,
+    /// When the wait [`Self::next_wait`] announced should end.
+    wake_at: Option<Instant>,
+    /// Each group's latest tick: why its read started late.
+    breakdown: Vec<LateBreakdown>,
 }
 
 impl<'a> GroupTimer<'a> {
@@ -409,6 +418,9 @@ impl<'a> GroupTimer<'a> {
                 .iter()
                 .map(|g| LatenessTracker::new(g.period_ms))
                 .collect(),
+            spent: TimeSpent::default(),
+            wake_at: None,
+            breakdown: vec![LateBreakdown::default(); groups.len()],
         }
     }
 
@@ -436,22 +448,67 @@ impl<'a> GroupTimer<'a> {
                 self.emit_late_cleared(i, summary, false);
             }
         }
-        let (wall_ms, _) = self.read_clocks();
-        self.grid.next_wait(wall_ms)
+        let (wall_ms, mono) = self.read_clocks();
+        if let Some(earliest) = (0..self.groups.len()).map(|i| self.grid.deadline(i)).min() {
+            self.spent.forget_until(earliest);
+        }
+        let wait = self.grid.next_wait(wall_ms);
+        self.wake_at = Some(mono + wait);
+        wait
+    }
+
+    /// The wait [`Self::next_wait`] announced is over, or something else woke
+    /// the loop. What passed since it should have ended was a late wake-up
+    /// either way.
+    fn woke(&mut self) {
+        if let Some(planned) = self.wake_at.take() {
+            self.spent.add(SpentOn::Wake, planned, Instant::now());
+        }
+    }
+
+    /// Something that waited for the data source from `started` until now, and
+    /// so may have held up the next group's read.
+    fn note_source(&mut self, started: Instant) -> Duration {
+        let now = Instant::now();
+        self.spent.add(SpentOn::Plc, started, now);
+        now.saturating_duration_since(started)
+    }
+
+    /// Group `i`'s PLC read, begun at `started`, was answered (or failed) now.
+    fn note_read(&mut self, i: usize, started: Instant) {
+        let took = self.note_source(started);
+        if let Some(timing) = self
+            .ctx
+            .timing
+            .write()
+            .expect("timing map lock poisoned")
+            .get_mut(&self.groups[i].key)
+        {
+            timing.record_read(took);
+        }
     }
 
     /// The tick group `i` has to record now, if any. Call it right before
     /// reading the group: the time from here on is the read's own.
     fn take_due(&mut self, i: usize) -> Option<DueTick> {
         let (wall_ms, mono) = self.read_clocks();
+        // `take_due` moves the group on to its next tick.
+        let deadline = self.grid.deadline(i);
         let due = self.grid.take_due(i, wall_ms, mono)?;
+        let (mut breakdown, since) = self.spent.split(deadline, mono, due.late_ms);
+        if due.late_ms > 0 {
+            let (pc, runtime) = self.ctx.stall.longest(since.into_std(), mono.into_std());
+            breakdown.pc_stall_ms = u64::try_from(pc.as_millis()).unwrap_or(u64::MAX);
+            breakdown.runtime_stall_ms = u64::try_from(runtime.as_millis()).unwrap_or(u64::MAX);
+        }
+        self.breakdown[i] = breakdown;
         self.ctx
             .timing
             .write()
             .expect("timing map lock poisoned")
             .entry(self.groups[i].key.clone())
             .or_default()
-            .record(&due, self.late[i].is_over(&due));
+            .record(&due, breakdown, self.late[i].is_over(&due));
         Some(due)
     }
 
@@ -459,7 +516,8 @@ impl<'a> GroupTimer<'a> {
     /// [`Self::take_due`] and called after the group was recorded, so that
     /// reporting a late read does not delay that read further.
     fn note_lateness(&mut self, i: usize, due: &DueTick) {
-        if !self.late[i].record(due, Instant::now()) {
+        let breakdown = self.breakdown[i];
+        if !self.late[i].record(due, breakdown, Instant::now()) {
             return;
         }
         self.ctx.events.emit(CollectEvent::connection(
@@ -467,7 +525,8 @@ impl<'a> GroupTimer<'a> {
             EventKind::CollectionLateEntered,
             self.conn_key,
             Some(format!(
-                "グループ {} の読み始めが予定より {}ms 遅れました（境界 {}ms）",
+                "グループ {} の読み始めが予定より {}ms 遅れました（境界 {}ms）。\
+                 内訳: {breakdown}",
                 self.groups[i].key,
                 due.late_ms,
                 self.late[i].limit_ms()
@@ -497,8 +556,9 @@ impl<'a> GroupTimer<'a> {
             self.conn_key,
             Some(format!(
                 "グループ {key} の読み始めの遅れ{how}\
-                     （超えた回数 {}、最大 {}ms、飛ばした刻み {}）",
-                summary.over_count, summary.max_late_ms, summary.skipped
+                     （超えた回数 {}、最大 {}ms、飛ばした刻み {}）。\
+                     最大のときの内訳: {}",
+                summary.over_count, summary.max_late_ms, summary.skipped, summary.worst
             )),
         ));
     }
@@ -550,6 +610,7 @@ pub(crate) async fn run_connection(
             }
 
             conn_event = next_conn_event(&mut state) => {
+                timer.woke();
                 match conn_event {
                     ConnEvent::Due => {
                         // Spawn the connect off-task so a slow connect() never
@@ -611,6 +672,7 @@ pub(crate) async fn run_connection(
             }
 
             _ = precise_sleep(wait) => {
+                timer.woke();
                 for (i, thresholds) in threshold_state.iter_mut().enumerate() {
                     let Some(due) = timer.take_due(i) else {
                         continue;
@@ -624,7 +686,11 @@ pub(crate) async fn run_connection(
                     let read_outcome: Option<ReadBatchDetailed> =
                         match &mut state {
                             ConnState::Connected(client) => {
-                                Some(client.read_batch_detailed(&plan.groups[i].requests).await)
+                                let started = Instant::now();
+                                let outcome =
+                                    client.read_batch_detailed(&plan.groups[i].requests).await;
+                                timer.note_read(i, started);
+                                Some(outcome)
                             }
                             _ => None,
                         };
@@ -980,6 +1046,7 @@ pub(crate) async fn run_external_connection(
             }
 
             _ = precise_sleep(wait) => {
+                timer.woke();
                 // One snapshot per tick, taken when the first group turns out
                 // to be due: groups firing for the same tick see the same link
                 // state and values (`crate::external`'s module doc). An earlier
@@ -1002,7 +1069,9 @@ pub(crate) async fn run_external_connection(
                             snapshot
                         }
                         _ => {
+                            let started = Instant::now();
                             let snapshot = source.snapshot(&conn_key);
+                            timer.note_source(started);
                             observe_link(&ctx, &conn_key, &snapshot, &mut link, due.tick_ms);
                             &mut taken.insert((generation, due.tick_ms, snapshot)).2
                         }
@@ -1272,6 +1341,7 @@ mod tests {
             events,
             status: Arc::new(RwLock::new(HashMap::new())),
             timing: TimingMap::default(),
+            stall: StallWatch::start(),
             backoff: BackoffConfig::default(),
             simulation: false,
             factory: crate::client::broker_client_factory(Arc::new(HashMap::new())),
@@ -1413,6 +1483,7 @@ mod tests {
             events: events.clone(),
             status: Arc::new(RwLock::new(HashMap::new())),
             timing: TimingMap::default(),
+            stall: StallWatch::start(),
             backoff: BackoffConfig::default(),
             simulation: false,
             factory: crate::client::broker_client_factory(Arc::new(HashMap::new())),
@@ -1584,6 +1655,7 @@ mod tests {
             events,
             status: Arc::new(RwLock::new(HashMap::new())),
             timing: TimingMap::default(),
+            stall: StallWatch::start(),
             backoff: BackoffConfig::default(),
             simulation: false,
             factory: crate::client::broker_client_factory(Arc::new(HashMap::new())),
@@ -1781,6 +1853,7 @@ mod tests {
             events,
             status: status.clone(),
             timing: timing.clone(),
+            stall: StallWatch::start(),
             backoff: BackoffConfig::default(),
             simulation: false,
             factory: crate::client::broker_client_factory(Arc::new(HashMap::new())),
@@ -2008,6 +2081,7 @@ mod tests {
             events,
             status: Arc::new(RwLock::new(HashMap::new())),
             timing: TimingMap::default(),
+            stall: StallWatch::start(),
             backoff: BackoffConfig::default(),
             simulation: false,
             factory: crate::client::broker_client_factory(Arc::new(HashMap::new())),
@@ -2150,6 +2224,7 @@ mod tests {
             events,
             status: Arc::new(RwLock::new(HashMap::new())),
             timing: TimingMap::default(),
+            stall: StallWatch::start(),
             backoff: BackoffConfig::default(),
             simulation: false,
             factory: crate::client::broker_client_factory(Arc::new(HashMap::new())),

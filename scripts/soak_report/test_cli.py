@@ -171,6 +171,8 @@ class CliTest(unittest.TestCase):
                                  (900, 6, 4))
                 output = self.cli("--events", path).stdout
                 self.assertIn("最大の遅れ (ms) | 900", output)
+                self.assertIn("最大の遅れのうち起きるのが遅れた分 (ms) | 850", output)
+                self.assertIn("最大の遅れのときの見張りの遅れ PC (ms) | 840", output)
                 self.assertNotIn("未測定", output.split("## 収集の遅れ", 1)[1])
 
     def test_gap_before_the_window_makes_lateness_incomplete(self):

@@ -1537,15 +1537,41 @@
             "minimum": 0,
             "type": "integer"
           },
+          "lastReadMs": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "lateThresholdMs": {
             "format": "int64",
             "minimum": 0,
             "type": "integer"
           },
+          "maxLateBreakdown": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LateBreakdownView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "maxLateMs": {
             "format": "int64",
             "minimum": 0,
             "type": "integer"
+          },
+          "maxReadMs": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "overCount": {
             "format": "int64",
@@ -1689,6 +1715,43 @@
         "required": [
           "fromMs",
           "toMs"
+        ],
+        "type": "object"
+      },
+      "LateBreakdownView": {
+        "properties": {
+          "otherMs": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "pcStallMs": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "plcMs": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "runtimeStallMs": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "wakeMs": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "plcMs",
+          "wakeMs",
+          "otherMs",
+          "pcStallMs",
+          "runtimeStallMs"
         ],
         "type": "object"
       },
@@ -2639,15 +2702,41 @@
                       "minimum": 0,
                       "type": "integer"
                     },
+                    "lastReadMs": {
+                      "format": "int64",
+                      "minimum": 0,
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
                     "lateThresholdMs": {
                       "format": "int64",
                       "minimum": 0,
                       "type": "integer"
                     },
+                    "maxLateBreakdown": {
+                      "oneOf": [
+                        {
+                          "$ref": "#/components/schemas/LateBreakdownView"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
                     "maxLateMs": {
                       "format": "int64",
                       "minimum": 0,
                       "type": "integer"
+                    },
+                    "maxReadMs": {
+                      "format": "int64",
+                      "minimum": 0,
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
                     },
                     "overCount": {
                       "format": "int64",
@@ -3395,6 +3484,71 @@
         },
         "type": "object"
       },
+      "SaveStatusView": {
+        "properties": {
+          "currentWaitMs": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "droppedRows": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "lastSaveMs": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "lateCount": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "lateThresholdMs": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxSaveMs": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "queuedRows": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rejectedRows": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unsavedRows": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "queuedRows",
+          "unsavedRows",
+          "droppedRows",
+          "rejectedRows",
+          "lateThresholdMs",
+          "maxSaveMs",
+          "lateCount"
+        ],
+        "type": "object"
+      },
       "StateInterval": {
         "properties": {
           "durationMs": {
@@ -3874,6 +4028,28 @@
           "incomplete"
         ],
         "type": "object"
+      },
+      "TimingResponse": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Readout_HashMap_String_GroupTimingView"
+          },
+          {
+            "properties": {
+              "save": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/SaveStatusView"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "type": "object"
+          }
+        ]
       },
       "ValuesResponse": {
         "allOf": [
@@ -4509,14 +4685,14 @@
     },
     "/api/collect/timing": {
       "get": {
-        "description": "グループごとの収集の周期・遅れの境界・遅れの回数など。接続の収集を始めてからの値。読み取り（`read` キーで足りる）。",
+        "description": "グループごとの収集の周期・遅れの境界・遅れの回数・最大の遅れの内訳など（接続の収集を始めてからの値）と、収集全体の値の保存の状態（`save`、収集を始めてからの値。収集していなければ `null`）。読み取り（`read` キーで足りる）。",
         "operationId": "collect_timing",
         "responses": {
           "200": {
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Readout_HashMap_String_GroupTimingView"
+                  "$ref": "#/components/schemas/TimingResponse"
                 }
               }
             },

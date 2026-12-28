@@ -296,6 +296,61 @@ async fn a_write_stalled_for_three_seconds_costs_no_tick() {
     assert!(during >= 2, "ロックの間も読む: {during}");
 }
 
+/// 保存が止まると、終わる前に `save_late_entered` が出る。読取りは遅れないので、
+/// `collection_late_*` は出ない（出たら、試験機そのものが止まっていた印が付いている）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stalled_write_is_reported_as_late_before_it_ends() {
+    let _serial = TEST_SERIAL.lock().await;
+    let env = Env::new().await;
+    let collector = env.start().await;
+    let mut live = collector.subscribe_events();
+    env.wait_reads(2).await;
+    let status = collector.save_status_handle();
+
+    let lock = hold_write_lock(&env.data_dir()).await;
+    // SQLite の待ち（5 秒）より前に出る。
+    let entered = tokio::time::timeout(Duration::from_millis(4_500), async {
+        loop {
+            let event = live.recv().await.expect("live");
+            if event.kind.as_str() == "save_late_entered" {
+                return event;
+            }
+        }
+    })
+    .await
+    .expect("止まっている間に始まりが出ない");
+    assert_eq!(entered.connection_key, None);
+    let during = status.snapshot();
+    assert!(during
+        .current_wait()
+        .is_some_and(|wait| wait > Duration::from_millis(1_500)));
+    assert_eq!(during.late_count, 1);
+    release(lock).await;
+
+    env.wait_reads(env.reads() + 1).await;
+    let timing = collector.timing()["grp:1"].clone();
+    collector.stop().await.expect("stop");
+    assert_nothing_missing(&env).await;
+    assert_eq!(status.snapshot().current_wait(), None);
+    let after: Vec<&str> = std::iter::from_fn(|| live.try_recv().ok())
+        .map(|event| event.kind.as_str())
+        .collect();
+    assert_eq!(
+        after
+            .iter()
+            .filter(|k| k.starts_with("save_"))
+            .collect::<Vec<_>>(),
+        vec![&"save_late_cleared"]
+    );
+    if timing.over_count > 0 {
+        let why = timing.max_late_breakdown.expect("内訳");
+        assert!(
+            why.pc_stall_ms.max(why.runtime_stall_ms) > 100,
+            "{timing:?}"
+        );
+    }
+}
+
 /// 保存が止まっている間に止めても、読んだ行は全部入ってから返る。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stopping_during_a_stall_saves_every_row_before_returning() {

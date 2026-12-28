@@ -1436,7 +1436,10 @@ async fn collection_timing_reports_the_running_groups() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     let (status, body) = admin_get(&env.router, path, &env.viewer_token).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body, json!({ "running": false, "groups": [] }));
+    assert_eq!(
+        body,
+        json!({ "running": false, "groups": [], "save": null })
+    );
 
     let (status, conn) = admin_post(
         &env.router,
@@ -1494,6 +1497,42 @@ async fn collection_timing_reports_the_running_groups() {
     for field in ["lastLateMs", "maxLateMs", "overCount", "skipped"] {
         assert!(row[field].is_u64(), "{field}: {body}");
     }
+    for field in ["lastReadMs", "maxReadMs"] {
+        assert!(
+            row[field].is_u64() || row[field].is_null(),
+            "{field}: {body}"
+        );
+    }
+    let why = &row["maxLateBreakdown"];
+    if row["maxLateMs"] == 0 {
+        assert!(why.is_null(), "{body}");
+    } else {
+        let sum: u64 = ["plcMs", "wakeMs", "otherMs"]
+            .iter()
+            .map(|part| why[part].as_u64().expect("ms"))
+            .sum();
+        assert_eq!(Some(sum), row["maxLateMs"].as_u64(), "{body}");
+        assert!(why["pcStallMs"].is_u64() && why["runtimeStallMs"].is_u64());
+    }
+    let save = &body["save"];
+    assert_eq!(save["lateThresholdMs"], 1500, "{body}");
+    for field in [
+        "queuedRows",
+        "unsavedRows",
+        "droppedRows",
+        "rejectedRows",
+        "maxSaveMs",
+        "lateCount",
+    ] {
+        assert!(save[field].is_u64(), "{field}: {body}");
+    }
+    // 読んだ瞬間に保存の途中か、終えた行があるかで変わる。
+    for field in ["lastSaveMs", "currentWaitMs"] {
+        assert!(
+            save[field].is_u64() || save[field].is_null(),
+            "{field}: {body}"
+        );
+    }
 
     // レジストリだけを直接消す（収集へは適用しない）。
     for sql in ["DELETE FROM tags", "DELETE FROM collection_groups"] {
@@ -1519,7 +1558,10 @@ async fn collection_timing_reports_the_running_groups() {
 
     env.manager.shutdown().await;
     let (_, body) = admin_get(&env.router, path, &env.admin_token).await;
-    assert_eq!(body, json!({ "running": false, "groups": [] }));
+    assert_eq!(
+        body,
+        json!({ "running": false, "groups": [], "save": null })
+    );
 }
 
 /// `GET /api/collection/timing` の接続は動いている構成のもの: グループを A→B へ

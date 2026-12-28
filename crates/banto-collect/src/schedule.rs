@@ -275,6 +275,107 @@ impl ClockRegressionTracker {
     }
 }
 
+/// Where the time between a tick and the start of its read went
+/// (docs/crates/banto-collect-save-queue-design.md §4). `plc_ms`, `wake_ms` and
+/// `other_ms` do not overlap and add up to exactly how late the read was.
+///
+/// `pc_stall_ms` and `runtime_stall_ms` are *not* part of that sum: they say
+/// whether an idle watch in the same process was late at the same time
+/// (`crate::stall`), which is the case when the PC or the process stood still
+/// while the PLC's answer was being waited for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LateBreakdown {
+    /// Waiting for the answer to an earlier read on the same connection, any
+    /// group's; only the part after this tick was due.
+    pub plc_ms: u64,
+    /// Waking up later than planned.
+    pub wake_ms: u64,
+    /// The rest, including what rounding to ms leaves over.
+    pub other_ms: u64,
+    /// The longest time an ordinary OS thread overslept, from the start of the
+    /// read that ran past the tick (or from the tick) to the start of this one.
+    pub pc_stall_ms: u64,
+    /// The same for a task on the collection's `tokio` runtime.
+    pub runtime_stall_ms: u64,
+}
+
+impl std::fmt::Display for LateBreakdown {
+    /// The fixed text in the `collection_late_*` details, which
+    /// `scripts/soak_report` and `scripts/kt_soak` read back.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "PLC の応答待ち {}ms、起きるのが遅れた {}ms、そのほか {}ms。\
+             同じ時間帯の見張りの遅れ: PC {}ms、収集の処理 {}ms",
+            self.plc_ms, self.wake_ms, self.other_ms, self.pc_stall_ms, self.runtime_stall_ms
+        )
+    }
+}
+
+/// What a connection's loop spent time on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpentOn {
+    Plc,
+    Wake,
+}
+
+/// What a connection's loop spent its time on lately: consecutive stretches
+/// that do not overlap, from which [`Self::split`] explains a late read.
+#[derive(Debug, Default)]
+pub(crate) struct TimeSpent {
+    spans: Vec<(SpentOn, Instant, Instant)>,
+}
+
+impl TimeSpent {
+    pub fn add(&mut self, on: SpentOn, from: Instant, to: Instant) {
+        if from < to {
+            self.spans.push((on, from, to));
+        }
+    }
+
+    /// Forget what ended by `deadline`, the earliest one still to come: it can
+    /// no longer explain anything. Keeps the list to about one round of reads.
+    pub fn forget_until(&mut self, deadline: Instant) {
+        self.spans.retain(|(_, _, to)| *to > deadline);
+    }
+
+    /// Split the time from `deadline` to `start` (`late_ms` of it). Also
+    /// returns the moment from which the watches' delays matter: the start of
+    /// the read that ran past the deadline, else the deadline.
+    pub fn split(
+        &self,
+        deadline: Instant,
+        start: Instant,
+        late_ms: u64,
+    ) -> (LateBreakdown, Instant) {
+        let (mut plc, mut wake) = (Duration::ZERO, Duration::ZERO);
+        let mut since = deadline;
+        for &(on, from, to) in &self.spans {
+            let part = to.min(start).saturating_duration_since(from.max(deadline));
+            if part.is_zero() {
+                continue;
+            }
+            match on {
+                SpentOn::Plc => {
+                    plc += part;
+                    since = since.min(from);
+                }
+                SpentOn::Wake => wake += part,
+            }
+        }
+        let ms = |time: Duration| u64::try_from(time.as_millis()).unwrap_or(u64::MAX);
+        let plc_ms = ms(plc).min(late_ms);
+        let wake_ms = ms(wake).min(late_ms - plc_ms);
+        let breakdown = LateBreakdown {
+            plc_ms,
+            wake_ms,
+            other_ms: late_ms - plc_ms - wake_ms,
+            ..LateBreakdown::default()
+        };
+        (breakdown, since)
+    }
+}
+
 /// What a closed lateness episode amounted to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LatenessSummary {
@@ -282,11 +383,15 @@ pub(crate) struct LatenessSummary {
     pub over_count: u64,
     pub max_late_ms: u64,
     pub skipped: u64,
+    /// Of the latest read (`max_late_ms`).
+    pub worst: LateBreakdown,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct LatenessEpisode {
     summary: LatenessSummary,
+    /// Ticks the latest read skipped.
+    worst_skipped: u64,
     last_over: Instant,
     /// A read within the limit has been seen since `last_over`.
     on_time_since: bool,
@@ -325,7 +430,7 @@ impl LatenessTracker {
     }
 
     /// Record one read. `true` when it opened an episode.
-    pub fn record(&mut self, due: &DueTick, mono: Instant) -> bool {
+    pub fn record(&mut self, due: &DueTick, breakdown: LateBreakdown, mono: Instant) -> bool {
         if !self.is_over(due) {
             if let Some(episode) = &mut self.episode {
                 episode.on_time_since = true;
@@ -338,12 +443,22 @@ impl LatenessTracker {
                 over_count: 0,
                 max_late_ms: 0,
                 skipped: 0,
+                worst: LateBreakdown::default(),
             },
+            worst_skipped: 0,
             last_over: mono,
             on_time_since: false,
         });
         episode.summary.over_count += 1;
-        episode.summary.max_late_ms = episode.summary.max_late_ms.max(due.late_ms);
+        // Ticks are skipped only by a read late by about a period or more, so
+        // the latest read is one that skipped ticks if any did. Rounding can
+        // make a read that skipped one and a read that did not equally late:
+        // then the one that skipped counts.
+        if (due.late_ms, due.skipped) > (episode.summary.max_late_ms, episode.worst_skipped) {
+            episode.summary.max_late_ms = due.late_ms;
+            episode.summary.worst = breakdown;
+            episode.worst_skipped = due.skipped;
+        }
         episode.summary.skipped += due.skipped;
         episode.last_over = mono;
         episode.on_time_since = false;
@@ -391,6 +506,14 @@ pub struct GroupTiming {
     pub over_count: u64,
     /// Ticks nobody recorded because an earlier read or the wake-up was late.
     pub skipped: u64,
+    /// Why the latest start (`max_late_ms`) was late. `None` while no read has
+    /// been late at all.
+    pub max_late_breakdown: Option<LateBreakdown>,
+    /// How long the PLC took to answer the latest read (or to fail), in ms.
+    /// `None` before the first read and for a push connection, which has none.
+    pub last_read_ms: Option<u64>,
+    /// The longest of those, in ms.
+    pub max_read_ms: Option<u64>,
 }
 
 impl GroupTiming {
@@ -399,10 +522,20 @@ impl GroupTiming {
         late_limit_ms(self.period_ms)
     }
 
-    pub(crate) fn record(&mut self, due: &DueTick, over: bool) {
+    /// The latest read took `took` to be answered.
+    pub(crate) fn record_read(&mut self, took: Duration) {
+        let took_ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX);
+        self.last_read_ms = Some(took_ms);
+        self.max_read_ms = self.max_read_ms.max(Some(took_ms));
+    }
+
+    pub(crate) fn record(&mut self, due: &DueTick, breakdown: LateBreakdown, over: bool) {
         self.recorded += 1;
         self.last_late_ms = due.late_ms;
-        self.max_late_ms = self.max_late_ms.max(due.late_ms);
+        if due.late_ms > self.max_late_ms {
+            self.max_late_ms = due.late_ms;
+            self.max_late_breakdown = Some(breakdown);
+        }
         self.over_count += u64::from(over);
         self.skipped += due.skipped;
     }
@@ -895,6 +1028,15 @@ mod tests {
         }
     }
 
+    /// Any breakdown that is not the default.
+    const WHY: LateBreakdown = LateBreakdown {
+        plc_ms: 1,
+        wake_ms: 2,
+        other_ms: 3,
+        pc_stall_ms: 4,
+        runtime_stall_ms: 5,
+    };
+
     fn after(start: Instant, ms: u64) -> Instant {
         start + Duration::from_millis(ms)
     }
@@ -912,39 +1054,40 @@ mod tests {
     fn an_episode_is_one_entry_and_one_summary() {
         let start = Instant::now();
         let mut tracker = LatenessTracker::new(1_000);
-        assert!(!tracker.record(&late(0, 0), start));
+        assert!(!tracker.record(&late(0, 0), WHY, start));
         assert_eq!(tracker.poll(after(start, 100_000)), None, "nothing open");
 
-        assert!(tracker.record(&late(600, 0), start));
-        assert!(!tracker.record(&late(2_300, 2), after(start, 3_000)));
-        assert!(!tracker.record(&late(10, 0), after(start, 4_000)));
-        assert!(!tracker.record(&late(700, 0), after(start, 30_000)));
-        assert!(!tracker.record(&late(0, 0), after(start, 31_000)));
+        assert!(tracker.record(&late(600, 0), WHY, start));
+        assert!(!tracker.record(&late(2_300, 2), WHY, after(start, 3_000)));
+        assert!(!tracker.record(&late(10, 0), WHY, after(start, 4_000)));
+        assert!(!tracker.record(&late(700, 0), WHY, after(start, 30_000)));
+        assert!(!tracker.record(&late(0, 0), WHY, after(start, 31_000)));
         assert_eq!(tracker.poll(after(start, 89_999)), None);
         assert_eq!(
             tracker.poll(after(start, 90_000)),
             Some(LatenessSummary {
                 over_count: 3,
                 max_late_ms: 2_300,
-                skipped: 2
+                skipped: 2,
+                worst: WHY,
             })
         );
         assert_eq!(tracker.poll(after(start, 90_001)), None, "closed once");
         assert_eq!(tracker.finish(), None);
-        assert!(tracker.record(&late(501, 0), after(start, 91_000)));
+        assert!(tracker.record(&late(501, 0), WHY, after(start, 91_000)));
     }
 
     #[test]
     fn a_60_second_group_that_is_always_late_stays_in_one_episode() {
         let start = Instant::now();
         let mut tracker = LatenessTracker::new(60_000);
-        assert!(tracker.record(&late(600, 0), start));
+        assert!(tracker.record(&late(600, 0), WHY, start));
         for minute in 1..5 {
             let now = after(start, minute * 60_000 + minute);
             assert_eq!(tracker.poll(now), None);
-            assert!(!tracker.record(&late(600 + minute, 0), now));
+            assert!(!tracker.record(&late(600 + minute, 0), WHY, now));
         }
-        assert!(!tracker.record(&late(0, 0), after(start, 300_000)));
+        assert!(!tracker.record(&late(0, 0), WHY, after(start, 300_000)));
         assert_eq!(
             tracker.poll(after(start, 300_005)).map(|s| s.over_count),
             Some(5)
@@ -954,13 +1097,14 @@ mod tests {
     #[test]
     fn stopping_closes_an_open_episode() {
         let mut tracker = LatenessTracker::new(100);
-        tracker.record(&late(51, 0), Instant::now());
+        tracker.record(&late(51, 0), WHY, Instant::now());
         assert_eq!(
             tracker.finish(),
             Some(LatenessSummary {
                 over_count: 1,
                 max_late_ms: 51,
-                skipped: 0
+                skipped: 0,
+                worst: WHY,
             })
         );
         assert_eq!(tracker.finish(), None);
@@ -980,9 +1124,11 @@ mod tests {
     #[test]
     fn timing_accumulates_every_tick() {
         let mut timing = GroupTiming::default();
-        timing.record(&late(3, 0), false);
-        timing.record(&late(1_600, 1), true);
-        timing.record(&late(2, 0), false);
+        timing.record(&late(3, 0), LateBreakdown::default(), false);
+        timing.record(&late(1_600, 1), WHY, true);
+        timing.record(&late(2, 0), LateBreakdown::default(), false);
+        timing.record_read(Duration::from_millis(900));
+        timing.record_read(Duration::from_millis(20));
         assert_eq!(
             timing,
             GroupTiming {
@@ -992,8 +1138,124 @@ mod tests {
                 last_late_ms: 2,
                 max_late_ms: 1_600,
                 over_count: 1,
-                skipped: 1
+                skipped: 1,
+                max_late_breakdown: Some(WHY),
+                last_read_ms: Some(20),
+                max_read_ms: Some(900),
             }
+        );
+    }
+
+    /// The summary explains the read it calls the latest, and that one skipped
+    /// ticks if any read did, even when rounding makes two equally late.
+    #[test]
+    fn the_worst_read_is_the_one_that_skipped() {
+        let why = |plc_ms| LateBreakdown {
+            plc_ms,
+            ..LateBreakdown::default()
+        };
+        let now = Instant::now();
+        for reads in [
+            [(600, 0), (999, 1), (999, 0), (800, 0)],
+            [(999, 0), (999, 1), (600, 0), (999, 0)],
+            [(600, 0), (700, 0), (2_300, 2), (1_100, 1)],
+        ] {
+            let mut tracker = LatenessTracker::new(1_000);
+            for (n, &(late_ms, skipped)) in reads.iter().enumerate() {
+                tracker.record(&late(late_ms, skipped), why(n as u64), now);
+            }
+            let summary = tracker.finish().expect("open");
+            let (worst_ms, worst_skipped) = reads[summary.worst.plc_ms as usize];
+            assert_eq!(worst_ms, summary.max_late_ms, "{reads:?}");
+            assert!(worst_skipped > 0, "{reads:?}");
+        }
+    }
+
+    // --- TimeSpent ----------------------------------------------------------
+
+    /// `at` in ms after `start`; what the loop did, and what the split of the
+    /// read due at `due` and started at `read` is: (plc, wake, other), and from
+    /// when on the watches matter.
+    fn split(did: &[(SpentOn, u64, u64)], due: u64, read: u64) -> ((u64, u64, u64), u64) {
+        let start = Instant::now();
+        let mut spent = TimeSpent::default();
+        for &(on, from, to) in did {
+            spent.add(on, after(start, from), after(start, to));
+        }
+        let (got, since) = spent.split(after(start, due), after(start, read), read - due);
+        assert_eq!(got.plc_ms + got.wake_ms + got.other_ms, read - due);
+        (
+            (got.plc_ms, got.wake_ms, got.other_ms),
+            (since - start).as_millis() as u64,
+        )
+    }
+
+    #[test]
+    fn a_late_read_is_split_without_overlap() {
+        use SpentOn::{Plc, Wake};
+        // The previous answer came 700 ms after the tick was due.
+        assert_eq!(
+            split(&[(Plc, 100, 1_700), (Wake, 1_700, 1_705)], 1_000, 1_710),
+            ((700, 5, 5), 100)
+        );
+        // Answers from before the tick do not count, nor does waking late then.
+        assert_eq!(
+            split(
+                &[(Wake, 0, 50), (Plc, 50, 900), (Wake, 1_000, 1_600)],
+                1_000,
+                1_602
+            ),
+            ((0, 600, 2), 1_000)
+        );
+        // The wait ended (capped at 1 s) before the tick was due.
+        assert_eq!(
+            split(&[(Wake, 900, 1_300)], 1_000, 1_300),
+            ((0, 300, 0), 1_000)
+        );
+        // Several reads of other groups, one begun before the tick.
+        assert_eq!(
+            split(&[(Plc, 800, 1_200), (Plc, 1_210, 1_500)], 1_000, 1_520),
+            ((490, 0, 30), 800)
+        );
+        assert_eq!(split(&[], 1_000, 1_400), ((0, 0, 400), 1_000));
+        assert_eq!(split(&[(Plc, 0, 990)], 1_000, 1_000), ((0, 0, 0), 1_000));
+    }
+
+    /// The parts are rounded down; what that loses goes to `other_ms`.
+    #[test]
+    fn the_parts_add_up_to_the_lateness_despite_rounding() {
+        let start = Instant::now();
+        let at = |us: u64| start + Duration::from_micros(us);
+        for (us, late_ms) in [(3_000, 3), (3_999, 3), (2_100, 2)] {
+            let mut spent = TimeSpent::default();
+            spent.add(SpentOn::Wake, at(0), at(us / 3));
+            spent.add(SpentOn::Plc, at(us / 3), at(us));
+            let (got, _) = spent.split(start, at(us), late_ms);
+            assert_eq!(got.plc_ms + got.wake_ms + got.other_ms, late_ms, "{got:?}");
+        }
+    }
+
+    #[test]
+    fn what_ended_before_every_deadline_is_forgotten() {
+        let start = Instant::now();
+        let mut spent = TimeSpent::default();
+        for n in 0..10 {
+            spent.add(
+                SpentOn::Plc,
+                after(start, n * 100),
+                after(start, n * 100 + 50),
+            );
+        }
+        spent.forget_until(after(start, 850));
+        assert_eq!(spent.spans.len(), 1);
+    }
+
+    #[test]
+    fn the_text_of_a_breakdown_is_fixed() {
+        assert_eq!(
+            WHY.to_string(),
+            "PLC の応答待ち 1ms、起きるのが遅れた 2ms、そのほか 3ms。\
+             同じ時間帯の見張りの遅れ: PC 4ms、収集の処理 5ms"
         );
     }
 }

@@ -163,7 +163,10 @@ foreach ($role in 'hub','chrono') {
 }
 
 # 収集の遅れの 2 種類は、詳細文が固定書式（banto-collect の task.rs）と全文一致するときだけ、
-# グループのキーと数値を列にして持ち出す。合わなければ NULL。詳細文そのものは持ち出さない。
+# グループのキーと数値（あれば内訳も）を列にして持ち出す。合わなければ NULL。詳細文そのものは
+# 持ち出さない。内訳（banto-collect の schedule.rs の LateBreakdown）の無い前の版の文も読む。
+# 保存の遅れ（save.rs の LateReport）は数だけの固定書式なので、全文一致した文を save_late_detail
+# 列に入れる。
 # 行の破棄の終わりは、捨てた行の数（と最後の書き出しの失敗の数）だけを取り出し、決まった文に
 # 組み立て直して dropped_detail 列に入れる。理由の文は持ち出さない。
 # 出来事の保存の欠け（Hub の events_dropped）は、件数と時刻の範囲だけを取り出し、同じように
@@ -179,11 +182,23 @@ function Test-Digits([string]$Value) {
 function Get-LateSql([string]$Columns, [string]$Detail, [string]$From) {
     $group = "substr(g,1,4)='grp:' AND $(Test-Digits 'substr(g,5)')"
     $entered = "kind='collection_late_entered' AND d='グループ '||g||' の読み始めが予定より '||a||
-        'ms 遅れました（境界 '||b||'ms）' AND $group AND $(Test-Digits 'a') AND $(Test-Digits 'b')"
-    $cleared = "kind='collection_late_cleared' AND d IN (
+        'ms 遅れました（境界 '||b||'ms）'||CASE WHEN why_ok THEN '。内訳: '||w ELSE '' END
+        AND $group AND $(Test-Digits 'a') AND $(Test-Digits 'b')"
+    $why = "w='PLC の応答待ち '||w1||'ms、起きるのが遅れた '||w2||'ms、そのほか '||w3||
+        'ms。同じ時間帯の見張りの遅れ: PC '||w4||'ms、収集の処理 '||w5||'ms' AND $(Test-Digits 'w1')
+        AND $(Test-Digits 'w2') AND $(Test-Digits 'w3') AND $(Test-Digits 'w4') AND $(Test-Digits 'w5')"
+    $cleared = "kind='collection_late_cleared' AND
+        substr(d,1,length(d)-CASE WHEN why_ok THEN length('。最大のときの内訳: '||w) ELSE 0 END) IN (
         'グループ '||g||' の読み始めの遅れが収まりました（超えた回数 '||n||'、最大 '||m||'ms、飛ばした刻み '||s||'）',
         'グループ '||g||' の読み始めの遅れが続いたまま収集を止めました（超えた回数 '||n||'、最大 '||m||'ms、飛ばした刻み '||s||'）')
+        AND (NOT why_ok OR substr(d,-length('。最大のときの内訳: '||w))='。最大のときの内訳: '||w)
         AND $group AND $(Test-Digits 'n') AND $(Test-Digits 'm') AND $(Test-Digits 's')"
+    $saveEntered = "kind='save_late_entered' AND d='値の保存が遅れ始めました（待ち '||la||'ms、境界 '||lb||
+        'ms、保存待ち '||lc||' 行）' AND $(Test-Digits 'la') AND $(Test-Digits 'lb') AND $(Test-Digits 'lc')"
+    $saveCleared = "kind='save_late_cleared' AND d IN (
+        '値の保存の遅れが収まりました（最大 '||lm||'ms、保存待ちの最大 '||ln||' 行、捨てた行 '||ld||'）',
+        '値の保存の遅れが続いたまま収集を止めました（最大 '||lm||'ms、保存待ちの最大 '||ln||' 行、捨てた行 '||ld||'）')
+        AND $(Test-Digits 'lm') AND $(Test-Digits 'ln') AND $(Test-Digits 'ld')"
     $head = '行を捨てる状態が終わりました（捨てた行 '
     $failed = '。うち最後の書き出しの失敗で '
     $alone = "kind='save_dropped_cleared' AND d='$head'||r||'）' AND $(Test-Digits 'r')"
@@ -197,12 +212,32 @@ function Get-LateSql([string]$Columns, [string]$Detail, [string]$From) {
                 AND $(Test-Digits 'ef') AND $(Test-Digits 'et') THEN
             '保存できなかった出来事があります（件数 '||ec||'、最初 '||ef||'ms、最後 '||et||'ms）'
         END AS lost_detail,
+        CASE WHEN ($saveEntered) OR ($saveCleared) THEN d END AS save_late_detail,
         CASE WHEN e_ok OR c_ok THEN g END AS group_key,
         CASE WHEN e_ok THEN CAST(a AS INTEGER) END AS late_ms,
         CASE WHEN c_ok THEN CAST(n AS INTEGER) END AS over_count,
         CASE WHEN c_ok THEN CAST(m AS INTEGER) END AS max_late_ms,
-        CASE WHEN c_ok THEN CAST(s AS INTEGER) END AS skipped
-      FROM (SELECT *, $entered AS e_ok, $cleared AS c_ok FROM (SELECT $Columns, $Detail AS d,
+        CASE WHEN c_ok THEN CAST(s AS INTEGER) END AS skipped,
+        CASE WHEN why_ok AND (e_ok OR c_ok) THEN CAST(w1 AS INTEGER) END AS plc_ms,
+        CASE WHEN why_ok AND (e_ok OR c_ok) THEN CAST(w2 AS INTEGER) END AS wake_ms,
+        CASE WHEN why_ok AND (e_ok OR c_ok) THEN CAST(w3 AS INTEGER) END AS other_ms,
+        CASE WHEN why_ok AND (e_ok OR c_ok) THEN CAST(w4 AS INTEGER) END AS pc_stall_ms,
+        CASE WHEN why_ok AND (e_ok OR c_ok) THEN CAST(w5 AS INTEGER) END AS runtime_stall_ms
+      FROM (SELECT *, $entered AS e_ok, $cleared AS c_ok
+      FROM (SELECT *, COALESCE($why, 0) AS why_ok
+      FROM (SELECT *, $(Get-Between 'w' 'PLC の応答待ち ' 'ms、起きる') AS w1,
+        $(Get-Between 'w' '起きるのが遅れた ' 'ms、そのほか') AS w2,
+        $(Get-Between 'w' 'そのほか ' 'ms。同じ') AS w3,
+        $(Get-Between 'w' '見張りの遅れ: PC ' 'ms、収集の処理') AS w4,
+        rtrim(substr(w,instr(w,'収集の処理 ')+6),'ms') AS w5
+      FROM (SELECT $Columns, $Detail AS d,
+        CASE WHEN instr($Detail,'内訳: ')>0 THEN substr($Detail,instr($Detail,'内訳: ')+4) END AS w,
+        $(Get-Between $Detail '（待ち ' 'ms、境界 ') AS la,
+        $(Get-Between $Detail '、境界 ' 'ms、保存待ち ') AS lb,
+        $(Get-Between $Detail '、保存待ち ' ' 行）') AS lc,
+        $(Get-Between $Detail '（最大 ' 'ms、保存待ちの') AS lm,
+        $(Get-Between $Detail '保存待ちの最大 ' ' 行、捨てた') AS ln,
+        $(Get-Between $Detail '、捨てた行 ' '）') AS ld,
         substr($Detail,6,instr($Detail,' の読み始め')-6) AS g,
         $(Get-Between $Detail '予定より ' 'ms 遅れました') AS a,
         $(Get-Between $Detail '（境界 ' 'ms）') AS b,
@@ -215,7 +250,7 @@ function Get-LateSql([string]$Columns, [string]$Detail, [string]$From) {
         $(Get-Between $Detail '（件数 ' '、最初 ') AS ec,
         $(Get-Between $Detail '、最初 ' 'ms、最後 ') AS ef,
         $(Get-Between $Detail '、最後 ' 'ms）') AS et
-        FROM $From))"
+        FROM $From))))"
 }
 
 # 自由記述・名前・詳細・設定は転送しない。集計用の抜粋であり、復元用 DB ではない。
@@ -223,7 +258,7 @@ $kinds = "('plc_connected','plc_disconnected','plc_reconnected','collection_star
            'collection_stopped','clock_regression_entered','clock_regression_cleared',
            'append_failure_entered','append_failure_cleared','collection_late_entered',
            'collection_late_cleared','save_dropped_entered','save_dropped_cleared','events_dropped',
-           'abnormal_end')"
+           'save_late_entered','save_late_cleared','abnormal_end')"
 $null = [KtSoakSqlite]::Run("$out\hub\events.sqlite3", "$hubSql
     CREATE TABLE collect_events AS $(Get-LateSql 'id,ts,kind,connection_key' 'detail' `
         "src.collect_events WHERE kind IN $kinds");")

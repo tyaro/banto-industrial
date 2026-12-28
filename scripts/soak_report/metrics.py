@@ -218,7 +218,7 @@ def summarize_lateness(rows: Iterable[tuple], start_ms: int,
     unclosed = []
     entered = unmatched = carried = 0
     unknown_group = False
-    open_at_start = longest = max_late = over = skipped = None
+    open_at_start = longest = max_late = over = skipped = worst = None
 
     def still_open():
         return sorted(since for values in pending.values() for since in values)
@@ -248,6 +248,9 @@ def summarize_lateness(rows: Iterable[tuple], start_ms: int,
         pair = key, values["group"]
         if inside:
             late = values["late_ms"] if entering else values["max_late_ms"]
+            # 始まりと復帰が同じ刻みを指すときは、内訳のある方を採る。
+            if max_late is None or late > max_late or (late == max_late and worst is None):
+                worst = values.get("breakdown")
             max_late = late if max_late is None else max(max_late, late)
         if entering:
             pending.setdefault(pair, []).append(ts)
@@ -280,6 +283,7 @@ def summarize_lateness(rows: Iterable[tuple], start_ms: int,
         "unmatched_cleared": unmatched if paired else None,
         "cleared_from_before": carried if paired else None,
         "max_late_ms": None if unknown_group else max_late,
+        "max_late_breakdown": None if unknown_group else worst,
         "over_count": None if unknown_group else over,
         "skipped": None if unknown_group else skipped,
         "incomplete_reasons": reasons,

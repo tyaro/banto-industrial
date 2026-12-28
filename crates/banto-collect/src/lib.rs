@@ -104,6 +104,8 @@ pub mod external;
 mod save;
 mod schedule;
 pub mod sessions;
+// The watches that tell a slow PLC from a process that stood still.
+mod stall;
 mod task;
 
 pub use broker_sim::{dial_fingerprint, BrokerSimRegistry, DialTarget};
@@ -130,7 +132,7 @@ pub use external::{
     ExternalLink, ExternalQuality, ExternalReading, ExternalSnapshot, ExternalSource,
 };
 pub use save::{SaveStatus, SaveStatusHandle};
-pub use schedule::GroupTiming;
+pub use schedule::{GroupTiming, LateBreakdown};
 pub use sessions::{BrokerSessions, SessionSync};
 pub use task::{BackoffConfig, ConnectionStatus, EXTERNAL_RECONNECT_ATTEMPT};
 
