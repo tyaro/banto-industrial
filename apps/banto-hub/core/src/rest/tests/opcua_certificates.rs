@@ -159,6 +159,24 @@ impl Env {
             .join(format!("{}.der", thumbprint.to_ascii_lowercase()))
     }
 
+    /// 大文字の混じる名前。サーバーは、大文字・小文字を区別しない置き場でだけ見つける。
+    #[cfg(windows)]
+    fn upper_file(&self, folder: &str, thumbprint: &str) -> PathBuf {
+        self.pki.join(folder).join(format!("{thumbprint}.DER"))
+    }
+
+    async fn stop(&self) {
+        self.save_settings(&OpcUaSettings {
+            enabled: false,
+            ..secure_only(self.port)
+        })
+        .await;
+    }
+
+    async fn sql(&self, sql: &'static str) {
+        sqlx::query(sql).execute(&self.hub.pool).await.unwrap();
+    }
+
     async fn denied_rows(&self) -> i64 {
         sqlx::query_scalar("SELECT count(*) FROM hub_opcua_denied_certificates")
             .fetch_one(&self.hub.pool)
@@ -215,6 +233,22 @@ fn make_certificate(dir: &Path) -> String {
     )
     .unwrap()
     .thumbprint
+}
+
+/// 断った記録を消せなくする（`DROP TRIGGER keep` で戻す）。
+const KEEP_RECORDS: &str = "CREATE TRIGGER keep BEFORE DELETE ON hub_opcua_denied_certificates \
+                            BEGIN SELECT RAISE(ABORT, 'refused'); END";
+
+/// ファイルを、読む・書くは許し、消すことだけを断って開く。
+#[cfg(windows)]
+fn lock_against_deletion(path: PathBuf) -> std::fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0x3)
+        .open(path)
+        .unwrap()
 }
 
 /// つながっていた接続が、サーバーの側から切られているか。
@@ -453,32 +487,209 @@ async fn a_dropped_rejection_still_cuts_and_audits() {
     env.publisher.shutdown().await;
 }
 
-/// 信頼の側のファイルを消せなくても、拒否の側に置けていれば、切れて戻れない。
+/// 信頼の側のファイルを消せない間は、拒否の側に置けていても、サーバーを動かさない。その間に
+/// 信頼の操作まで失敗しても、信頼に倒れない。
 #[cfg(windows)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rejection_holds_while_the_trusted_file_is_locked() {
-    use std::os::windows::fs::OpenOptionsExt;
-
     let env = Env::running("opcua-cert-locked").await;
     let peer = Peer::new(&env.pki);
     assert_eq!(env.import(peer.der()).await.0, StatusCode::OK);
     let client = peer.connect(env.port).await.expect("trusted");
-    // 読む・書くは許し、消すことだけを断る。
-    let lock = std::fs::OpenOptions::new()
-        .read(true)
-        .share_mode(0x3)
-        .open(env.file("trusted", &peer.thumbprint))
-        .unwrap();
+    let trusted = env.file("trusted", &peer.thumbprint);
+    let lock = lock_against_deletion(trusted.clone());
     let (status, body) = env.post(&peer.thumbprint, "reject").await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["restart"]["result"], "running", "{body}");
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(body["error"], "certificate_change_incomplete", "{body}");
+    assert_eq!(body["restart"]["result"], "failed", "{body}");
     assert!(is_cut(&client).await);
+    assert!(env.file("rejected", &peer.thumbprint).exists());
+    assert_eq!(
+        env.state_of(&peer.thumbprint).await.as_deref(),
+        Some("rejected")
+    );
+
+    // 拒否の側だけが消え、記録を消せず、信頼の側から外すこともできない。
+    env.sql(KEEP_RECORDS).await;
+    let (status, body) = env.post(&peer.thumbprint, "trust").await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(body["error"], "certificate_change_incomplete", "{body}");
+    assert_eq!(body["restart"]["result"], "not_running", "{body}");
+    assert!(trusted.exists());
+    env.save_settings(&secure_only(env.port)).await;
+    env.wait(OpcUaState::Failed).await;
+    // 消す操作も、信頼の側が残る間は記録を消さない。
+    env.sql("DROP TRIGGER keep").await;
+    let (status, body) = env.delete(&peer.thumbprint).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(env.denied_rows().await, 1);
+
+    drop(lock);
+    env.save_settings(&secure_only(env.port)).await;
+    env.wait(OpcUaState::Running).await;
+    assert!(!trusted.exists());
     assert!(peer.is_refused(env.port).await);
     assert_eq!(
         env.state_of(&peer.thumbprint).await.as_deref(),
         Some("rejected")
     );
-    drop(lock);
+    env.publisher.shutdown().await;
+}
+
+/// 断った記録があれば、信頼の側にファイルがどう残っていても（両方の側にある・信頼の途中で
+/// 止まった・証明書として読めない・名前に大文字が混じる）、起動の前に外して断る。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recorded_rejection_removes_every_trusted_file_before_the_start() {
+    let env = Env::running("opcua-cert-enforce").await;
+    let peer = Peer::new(&env.pki);
+    assert_eq!(env.import(peer.der()).await.0, StatusCode::OK);
+    assert_eq!(env.post(&peer.thumbprint, "reject").await.0, StatusCode::OK);
+    let trusted = env.file("trusted", &peer.thumbprint);
+    let rejected = env.file("rejected", &peer.thumbprint);
+    let both = || std::fs::write(&trusted, peer.der()).unwrap();
+    let interrupted = || {
+        TrustList::new(&env.pki).trust(&peer.thumbprint).unwrap();
+        assert!(!rejected.exists());
+    };
+    let broken = || std::fs::write(&trusted, "broken").unwrap();
+    #[cfg(windows)]
+    let upper = || {
+        let path = env.upper_file("trusted", &peer.thumbprint);
+        std::fs::write(path, peer.der()).unwrap();
+    };
+    #[cfg(windows)]
+    let upper_only = || {
+        upper();
+        std::fs::remove_file(&rejected).unwrap();
+    };
+    let cases: &[(&str, &dyn Fn())] = &[
+        ("both", &both),
+        ("interrupted", &interrupted),
+        ("broken", &broken),
+        #[cfg(windows)]
+        ("upper", &upper),
+        #[cfg(windows)]
+        ("upper only", &upper_only),
+    ];
+    for (case, leave) in cases {
+        env.stop().await;
+        leave();
+        assert!(trusted.exists(), "{case}");
+        env.save_settings(&secure_only(env.port)).await;
+        env.wait(OpcUaState::Running).await;
+        assert!(!trusted.exists(), "{case}");
+        assert!(peer.is_refused(env.port).await, "{case}");
+        // 拒否の側が上限などで消えても、信頼に変わらない。
+        std::fs::remove_file(&rejected).unwrap();
+        assert!(peer.is_refused(env.port).await, "{case}");
+        assert_eq!(
+            env.state_of(&peer.thumbprint).await.as_deref(),
+            Some("rejected"),
+            "{case}"
+        );
+        // 自動の保存は 1 秒に 1 枚まで。次の場面の前に、拒否の側へ戻す。
+        std::fs::write(&rejected, peer.der()).unwrap();
+    }
+
+    // 動いている間に両方の側にあるものを断る・消すときも、信頼の側から外して起動し直す。
+    for action in ["reject", "delete"] {
+        both();
+        let (status, body) = match action {
+            "reject" => env.post(&peer.thumbprint, action).await,
+            _ => env.delete(&peer.thumbprint).await,
+        };
+        assert_eq!(status, StatusCode::OK, "{action}: {body}");
+        assert_eq!(body["restart"]["result"], "running", "{action}: {body}");
+        assert!(!trusted.exists(), "{action}");
+        assert!(peer.is_refused(env.port).await, "{action}");
+    }
+    assert_eq!(env.denied_rows().await, 0);
+    env.publisher.shutdown().await;
+}
+
+/// 名前に大文字の混じる信頼のファイルは、サーバーが使うので、一覧にも信頼として出て、断れる。
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_trusted_file_with_an_uppercase_name_is_listed_and_rejected() {
+    let env = Env::running("opcua-cert-upper").await;
+    let peers = [Peer::new(&env.pki), Peer::new(&env.pki)];
+    for (peer, listed_first) in peers.iter().zip([true, false]) {
+        let upper = env.upper_file("trusted", &peer.thumbprint);
+        std::fs::write(upper, peer.der()).unwrap();
+        let client = peer.connect(env.port).await.expect("サーバーは信頼に使う");
+        if listed_first {
+            assert_eq!(
+                env.state_of(&peer.thumbprint).await.as_deref(),
+                Some("trusted")
+            );
+        }
+        let (status, body) = env.post(&peer.thumbprint, "reject").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["previousState"], "trusted", "{body}");
+        assert_eq!(body["restart"]["result"], "running", "{body}");
+        assert!(is_cut(&client).await);
+        assert!(!env.file("trusted", &peer.thumbprint).exists());
+        assert!(peer.is_refused(env.port).await);
+    }
+    env.publisher.shutdown().await;
+}
+
+/// 断った相手を信頼する途中で失敗したら、信頼の側から外し、起動し直して切る。記録は残る。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_grant_falls_back_to_the_rejection() {
+    let env = Env::running("opcua-cert-grant-fails").await;
+    let peer = Peer::new(&env.pki);
+    assert!(peer.is_refused(env.port).await);
+    assert_eq!(env.post(&peer.thumbprint, "reject").await.0, StatusCode::OK);
+    let trusted = env.file("trusted", &peer.thumbprint);
+    env.sql(KEEP_RECORDS).await;
+    for import in [false, true] {
+        let (status, body) = if import {
+            env.import(peer.der()).await
+        } else {
+            env.post(&peer.thumbprint, "trust").await
+        };
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(body["error"], "certificate_change_incomplete", "{body}");
+        assert_eq!(body["restart"]["result"], "running", "{body}");
+        assert!(!trusted.exists());
+        assert_eq!(env.denied_rows().await, 1);
+        assert!(peer.is_refused(env.port).await);
+        let (_, result, detail) = env.audited().await.pop().unwrap();
+        assert_eq!(result, "failed");
+        assert_eq!(detail["previousState"], "rejected", "{detail}");
+    }
+    env.sql("DROP TRIGGER keep").await;
+
+    // ファイルの操作の失敗（拒否の側を消せない）でも同じ。記録の無いものは確認待ちに戻る。
+    #[cfg(windows)]
+    {
+        let rejected = env.file("rejected", &peer.thumbprint);
+        let lock = lock_against_deletion(rejected.clone());
+        let (status, body) = env.post(&peer.thumbprint, "trust").await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(body["error"], "certificate_change_incomplete", "{body}");
+        assert!(!trusted.exists());
+        assert_eq!(env.denied_rows().await, 1);
+        drop(lock);
+
+        assert_eq!(env.delete(&peer.thumbprint).await.0, StatusCode::OK);
+        std::fs::write(&rejected, peer.der()).unwrap();
+        let lock = lock_against_deletion(rejected);
+        let generation = env.publisher.status().generation;
+        let (status, body) = env.post(&peer.thumbprint, "trust").await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(body["error"], "certificate_files_failed", "{body}");
+        assert!(!trusted.exists());
+        assert_eq!(env.publisher.status().generation, generation);
+        assert_eq!(
+            env.state_of(&peer.thumbprint).await.as_deref(),
+            Some("pending")
+        );
+        drop(lock);
+    }
+    assert_eq!(env.post(&peer.thumbprint, "trust").await.0, StatusCode::OK);
+    drop(peer.connect(env.port).await.expect("trusted"));
     env.publisher.shutdown().await;
 }
 

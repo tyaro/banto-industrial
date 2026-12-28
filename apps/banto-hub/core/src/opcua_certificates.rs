@@ -9,13 +9,22 @@
 //! - DB の `hub_opcua_denied_certificates`: 管理者が明示して断った拇印。上限で消えない。
 //!
 //! **DB に断った記録があれば、ファイルがどうであっても断る。** サーバーの起動のたびに、開く前に
-//! [`CertificateGate::enforce`] がファイルを DB に合わせ、合わせられなければ起動しない。そこで、
-//! 途中で落ちても信頼に倒れない順で書く:
+//! [`CertificateGate::enforce`] が、記録のある拇印を全部、信頼の側から外す（[`revoke`]）。
+//! `trusted/<小文字の拇印>.der` が 1 つでも残るなら、拒否の側に写しがあっても起動しない（拒否の側は
+//! 上限や手の操作で消えることがあり、消えると信頼に変わるため）。そこで、記録がある間は断ることを
+//! 頼りに、途中で失敗しても落ちても信頼に倒れない順で書く:
 //!
 //! - 信頼をやめる: DB に断った記録 → ファイル → サーバーを起動し直して接続を切る。
-//! - 信頼する・取り込む: DB の記録を消す → ファイル。ファイルに失敗したら DB の記録を戻す
-//!   （戻す前に落ちても、信頼していない「確認待ち」になるだけ）。
-//! - 一覧から消す: 信頼していたものは、DB に断った記録 → ファイル → DB の記録を消す → 起動し直し。
+//! - 信頼する・取り込む: ファイル → **最後に** DB の記録を消す。記録があったものの途中で失敗したら、
+//!   ファイルを信頼の側から外し、起動し直して接続を切る。外せなくても、記録が残っているので次の
+//!   起動が断る。
+//! - 一覧から消す: 信頼の側にファイルがあれば、DB に断った記録 → 両方の側のファイル → DB の記録を
+//!   消す → 起動し直し。
+//!
+//! 信頼の側にあるかは、一覧（[`TrustList`]）の状態でなく、サーバーが見るのと同じパスで確かめる。
+//! 一覧は、両方の側にあるものを拒否として 1 回だけ返し、中身の壊れたファイルや、大文字の混じる名前の
+//! ファイルを載せないため。大文字の混じる名前は、置き場を使う入口で小文字にそろえる
+//! （[`settle_names`]）。
 //!
 //! 画面に出す状態は、`rejected/` にあって DB に記録が無いものを「確認待ち」、記録があるものを
 //! （ファイルが消えていても）「拒否」とする。
@@ -32,7 +41,7 @@
 //! 止まっているときも動いているときも、操作のたびに行う。
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -160,34 +169,41 @@ impl CertificateGate {
     }
 
     /// サーバーを開く前に、断った証明書を信頼の一覧から外す（途中で落ちた操作の残り、控えから
-    /// 戻したファイルなど）。記録を読めない・外せないなら、起動しない理由を返す。`dir` は
+    /// 戻したファイルなど）。記録を読めない・1 つでも外せないなら、起動しない理由を返す。`dir` は
     /// [`crate::opcua_pki::open`] で確かめた置き場。blocking 用のスレッドから `block_on` で呼ぶ。
     pub(crate) async fn enforce(&self, dir: &Path) -> Result<(), String> {
+        const RETRY: &str = "原因を直してから、同じ設定でもう一度保存すると再試行します";
         let _guard = self.lock().await;
         let denied = self.denied().await.map_err(|err| {
             format!("断った証明書の記録を読めないため、OPC UA を起動しません: {err}")
         })?;
+        settle_names(dir).map_err(|err| {
+            format!(
+                "証明書のファイルの名前を小文字にそろえられないため、OPC UA を起動しません: {}。{RETRY}",
+                io_reason(&err)
+            )
+        })?;
         if denied.is_empty() {
             return Ok(());
         }
-        let list = TrustList::new(dir);
-        let enforced = list.certificates().and_then(|listed| {
-            for cert in listed {
-                if cert.state == TrustState::Trusted
-                    && denied.iter().any(|d| d.thumbprint == cert.info.thumbprint)
-                {
-                    list.reject(&cert.info.thumbprint)?;
-                    log_err_line(&format!(
+        // 旧い名前のファイルは、この後の起動で正規の名前に移る。先に移して、下で外す。
+        let mut enforced = TrustList::new(dir).migrate().map(drop);
+        if enforced.is_ok() {
+            // 1 つに失敗しても、残りは外しておく。
+            for denied in &denied {
+                match revoke(dir, &denied.thumbprint) {
+                    Ok(false) => {}
+                    Ok(true) => log_err_line(&format!(
                         "[WARN] banto-hub: 断った OPC UA の証明書 {} が信頼の一覧に残っていたので外しました",
-                        cert.info.thumbprint
-                    ));
+                        denied.thumbprint
+                    )),
+                    Err(err) => enforced = enforced.and(Err(err)),
                 }
             }
-            Ok(())
-        });
+        }
         enforced.map_err(|err| {
             format!(
-                "断った証明書を信頼の一覧から外せないため、OPC UA を起動しません: {}。原因を直してから、同じ設定でもう一度保存すると再試行します",
+                "断った証明書を信頼の一覧から外せないため、OPC UA を起動しません: {}。{RETRY}",
                 io_reason(&err)
             )
         })
@@ -308,7 +324,7 @@ pub(crate) enum ChangeError {
     Database(String),
     /// 証明書のファイルを読み書きできない。
     Files(String),
-    /// 途中まで進んで失敗した。証明書は信頼していない側にある。
+    /// 途中まで進んで失敗した。断った記録があるか、確認待ちのままで、信頼はしていない。
     Incomplete {
         reason: String,
         previous_state: Option<OpcUaPeerState>,
@@ -361,7 +377,10 @@ impl OpcUaCertificates {
         let _guard = self.publisher.gate().lock().await;
         let denied = self.publisher.gate().denied().await.map_err(database)?;
         let (own, listed) = self
-            .read_files(|dir| Ok((read_own(dir)?, TrustList::new(dir).certificates()?)))
+            .read_files(|dir| {
+                settle_names(dir)?;
+                Ok((read_own(dir)?, TrustList::new(dir).certificates()?))
+            })
             .await?
             .unwrap_or_default();
         let now = SystemTime::now();
@@ -408,8 +427,8 @@ impl OpcUaCertificates {
         &self,
         thumbprint: &str,
     ) -> Result<OpcUaCertificateChange, ChangeError> {
-        let _write = self.write_lock.lock().await;
-        let _guard = self.publisher.gate().lock().await;
+        let write = self.write_lock.lock().await;
+        let guard = self.publisher.gate().lock().await;
         let (listed, denied) = self.find(thumbprint).await?;
         if listed.is_none() {
             return Err(if denied.is_some() {
@@ -418,10 +437,12 @@ impl OpcUaCertificates {
                 ChangeError::NotFound
             });
         }
-        let thumbprint = thumbprint.to_owned();
+        let wanted = thumbprint.to_owned();
         let previous = previous_state(listed.as_ref(), denied.as_ref());
-        self.grant(denied, previous, move |list| list.trust(&thumbprint))
-            .await
+        self.grant((write, guard), thumbprint, denied, previous, move |list| {
+            list.trust(&wanted)
+        })
+        .await
     }
 
     /// 証明書のファイル（`der`、拇印は `thumbprint`）を取り込んで信頼する。断った証明書でも、
@@ -431,54 +452,78 @@ impl OpcUaCertificates {
         thumbprint: &str,
         der: Vec<u8>,
     ) -> Result<OpcUaCertificateChange, ChangeError> {
-        let _write = self.write_lock.lock().await;
-        let _guard = self.publisher.gate().lock().await;
+        let write = self.write_lock.lock().await;
+        let guard = self.publisher.gate().lock().await;
         let (listed, denied) = self.find(thumbprint).await?;
         let previous = previous_state(listed.as_ref(), denied.as_ref());
-        self.grant(denied, previous, move |list| list.add_trusted(&der))
-            .await
+        self.grant((write, guard), thumbprint, denied, previous, move |list| {
+            list.add_trusted(&der)
+        })
+        .await
     }
 
-    /// 断った記録を消してから、`place` で信頼の一覧に置く。失敗したら記録を戻す。
-    /// 書込みの鍵と [`CertificateGate`] の鍵を持って呼ぶ。
+    /// `place` で信頼の一覧に置き終えてから、最後に断った記録を消す。途中で失敗したら、置きかけた
+    /// 信頼を外す。最初の引数は、書込みの鍵と [`CertificateGate`] の鍵（起動し直す前に離す）。
     async fn grant(
         &self,
+        (write, guard): (MutexGuard<'_, ()>, MutexGuard<'_, ()>),
+        thumbprint: &str,
         denied: Option<Denied>,
         previous_state: Option<OpcUaPeerState>,
         place: impl FnOnce(&TrustList) -> io::Result<CertificateInfo> + Send + 'static,
     ) -> Result<OpcUaCertificateChange, ChangeError> {
-        let gate = self.publisher.gate();
-        if let Some(denied) = &denied {
-            gate.forget(&denied.thumbprint).await.map_err(database)?;
-        }
-        match self.files(move |dir| place(&TrustList::new(dir))).await {
-            Ok(info) => Ok(OpcUaCertificateChange {
-                certificate: Some(OpcUaPeerCertificate {
-                    certificate: summary(&info, SystemTime::now()),
-                    state: OpcUaPeerState::Trusted,
-                    stored: true,
-                    denied_at: None,
-                }),
-                previous_state,
-                restart: None,
-                subject: shown_subject(&info.subject),
-            }),
-            Err(err) => {
-                if let Some(denied) = &denied {
-                    if let Err(err) = gate.deny(denied).await {
-                        log_err_line(&format!(
-                            "banto-hub: 断った OPC UA の証明書 {} の記録を戻せませんでした（信頼はしていません。一覧では確認待ちになります）: {err}",
-                            denied.thumbprint
-                        ));
-                    }
-                }
-                Err(match err {
-                    // 確かめた後に、一覧の上限で消えた。
-                    FilesError::NotFound => ChangeError::NotStored,
-                    FilesError::Failed(reason) => ChangeError::Files(reason),
-                })
+        let mut granted = self.files(move |dir| place(&TrustList::new(dir))).await;
+        if let (Ok(_), Some(denied)) = (&granted, &denied) {
+            if let Err(err) = self.publisher.gate().forget(&denied.thumbprint).await {
+                granted = Err(FilesError::Failed(format!("断った記録を消せません: {err}")));
             }
         }
+        let err = match granted {
+            Ok(info) => {
+                return Ok(OpcUaCertificateChange {
+                    certificate: Some(OpcUaPeerCertificate {
+                        certificate: summary(&info, SystemTime::now()),
+                        state: OpcUaPeerState::Trusted,
+                        stored: true,
+                        denied_at: None,
+                    }),
+                    previous_state,
+                    restart: None,
+                    subject: shown_subject(&info.subject),
+                })
+            }
+            Err(err) => err,
+        };
+        // 元から信頼していたものは、前のまま信頼している。
+        let revoked = if previous_state == Some(OpcUaPeerState::Trusted) {
+            Ok(false)
+        } else {
+            self.revoke_files(thumbprint).await
+        };
+        if let Err(reason) = &revoked {
+            log_err_line(&format!(
+                "banto-hub: 信頼の途中で失敗した OPC UA の証明書 {thumbprint} を、信頼の一覧から外せませんでした: {reason}"
+            ));
+        }
+        let reason = match (err, &denied) {
+            // 確かめた後に、一覧の上限で消えた。信頼の側には何も置いていない。
+            (FilesError::NotFound, _) if revoked == Ok(false) => {
+                return Err(ChangeError::NotStored)
+            }
+            (FilesError::NotFound, None) => return Err(ChangeError::NotStored),
+            (FilesError::Failed(reason), None) => return Err(ChangeError::Files(reason)),
+            (FilesError::NotFound, Some(_)) => io_reason(&io::Error::from(io::ErrorKind::NotFound)),
+            (FilesError::Failed(reason), Some(_)) => reason,
+        };
+        drop(guard);
+        // 信頼の側に置いた間に、つながったかもしれない。
+        let restart = self.cut(write, revoked != Ok(false)).await;
+        Err(ChangeError::Incomplete {
+            reason,
+            previous_state,
+            subject: denied.map(|denied| denied.subject).unwrap_or_default(),
+            restart,
+        })
     }
 
     /// 断る（信頼をやめる）。信頼していたなら、保存した後にサーバーを起動し直して全部の接続を
@@ -499,22 +544,13 @@ impl OpcUaCertificates {
         };
         // ここで失敗したら何も変わっていない。成功したら、この後で何が起きても信頼に戻らない。
         gate.deny(&record).await.map_err(database)?;
-        let moved = match &listed {
-            Some(_) => {
-                let thumbprint = thumbprint.to_owned();
-                self.files(move |dir| TrustList::new(dir).reject(&thumbprint).map(drop))
-                    .await
-            }
-            None => Ok(()),
-        };
+        let revoked = self.revoke_files(thumbprint).await;
         drop(guard);
-        let failed = match moved {
-            // 上限で消えたなら、断った記録だけで足りる。
-            Ok(()) | Err(FilesError::NotFound) => None,
-            Err(FilesError::Failed(reason)) => Some(reason),
-        };
         let stored = listed.is_some();
-        let trusted = listed.is_some_and(|cert| cert.state == TrustState::Trusted);
+        // 一覧では拒否でも、信頼の側にファイルがあった（あるか分からない）なら切る。
+        let trusted =
+            listed.is_some_and(|cert| cert.state == TrustState::Trusted) || revoked != Ok(false);
+        let failed = revoked.err();
         let restart = self.cut(write, trusted).await;
         // ファイルを移せなくても、起動し直しが通ったなら、起動の前の確かめが外している。
         let enforced = restart
@@ -556,31 +592,28 @@ impl OpcUaCertificates {
             (None, Some(denied)) => denied.subject.clone(),
             (None, None) => return Err(ChangeError::NotFound),
         };
+        let wanted = thumbprint.to_owned();
         let trusted = listed
             .as_ref()
-            .filter(|cert| cert.state == TrustState::Trusted);
+            .is_some_and(|cert| cert.state == TrustState::Trusted)
+            || self
+                .read_files(move |dir| exists(&server_path(dir, TRUSTED_DIR, &wanted)))
+                .await?
+                .unwrap_or(false);
         // 途中で落ちても信頼に戻らないように、消し終えるまで断った記録を置く。
-        if let Some(cert) = trusted {
+        if let (true, Some(cert)) = (trusted, &listed) {
             gate.deny(&Denied::new(&cert.info))
                 .await
                 .map_err(database)?;
         }
-        let trusted = trusted.is_some();
-        let removed = match &listed {
-            Some(_) => {
-                let thumbprint = thumbprint.to_owned();
-                self.files(move |dir| TrustList::new(dir).remove(&thumbprint))
-                    .await
-            }
-            None => Ok(()),
-        };
-        let failed = match removed {
-            Ok(()) | Err(FilesError::NotFound) => gate
+        let wanted = thumbprint.to_owned();
+        let failed = match self.change_files(move |dir| erase(dir, &wanted)).await {
+            Ok(()) => gate
                 .forget(thumbprint)
                 .await
                 .err()
                 .map(|err| format!("断った記録を消せません: {err}")),
-            Err(FilesError::Failed(reason)) => Some(reason),
+            Err(reason) => Some(reason),
         };
         drop(guard);
         let restart = self.cut(write, trusted).await;
@@ -676,6 +709,7 @@ impl OpcUaCertificates {
         let wanted = thumbprint.to_owned();
         let listed = self
             .read_files(move |dir| {
+                settle_names(dir)?;
                 Ok(TrustList::new(dir)
                     .certificates()?
                     .into_iter()
@@ -684,6 +718,24 @@ impl OpcUaCertificates {
             .await?
             .flatten();
         Ok((listed, denied))
+    }
+
+    /// 信頼の側から外す（[`revoke`]）。失敗は理由だけを返す。
+    async fn revoke_files(&self, thumbprint: &str) -> Result<bool, String> {
+        let thumbprint = thumbprint.to_owned();
+        self.change_files(move |dir| revoke(dir, &thumbprint)).await
+    }
+
+    /// [`Self::read_files`] で、ファイルを外す・消す。置き場がまだ無ければ、することは無い。
+    async fn change_files<T: Default + Send + 'static>(
+        &self,
+        work: impl FnOnce(&Path) -> io::Result<T> + Send + 'static,
+    ) -> Result<T, String> {
+        match self.read_files(work).await {
+            Ok(done) => Ok(done.unwrap_or_default()),
+            Err(ChangeError::Files(reason)) => Err(reason),
+            Err(_) => Err(io_reason(&io::Error::from(io::ErrorKind::NotFound))),
+        }
     }
 
     /// [`Self::files`] と同じ。置き場がまだ無ければ、作らずに `None`。
@@ -753,6 +805,138 @@ fn use_place<T>(
         io::ErrorKind::NotFound => FilesError::NotFound,
         _ => FilesError::Failed(io_reason(&err)),
     })
+}
+
+const TRUSTED_DIR: &str = "trusted";
+const REJECTED_DIR: &str = "rejected";
+
+/// サーバーが接続のときに見る、証明書のファイルのパス。
+fn server_path(dir: &Path, folder: &str, thumbprint: &str) -> PathBuf {
+    dir.join(folder)
+        .join(format!("{}.der", thumbprint.to_ascii_lowercase()))
+}
+
+/// 証明書を信頼の側から外し（写しを拒否の側に残す）、サーバーが見るパスに無いことを確かめる。
+/// 返すのは、信頼の側にファイルがあったか。旧い名前のファイルは先に移しておく（一覧を読めば移る）。
+fn revoke(dir: &Path, thumbprint: &str) -> io::Result<bool> {
+    let trusted = server_path(dir, TRUSTED_DIR, thumbprint);
+    if !exists(&trusted)? {
+        return Ok(false);
+    }
+    match TrustList::new(dir).reject(thumbprint) {
+        // 証明書として読めないファイルは、一覧に無い。下で消す。
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        other => drop(other?),
+    }
+    discard(&trusted)?;
+    Ok(true)
+}
+
+/// 両方の側から消す。信頼の側が先。
+fn erase(dir: &Path, thumbprint: &str) -> io::Result<()> {
+    match TrustList::new(dir).remove(thumbprint) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        other => other?,
+    }
+    // 証明書として読めず、一覧に無かったもの。
+    discard(&server_path(dir, TRUSTED_DIR, thumbprint))?;
+    discard(&server_path(dir, REJECTED_DIR, thumbprint))
+}
+
+/// ファイルがあれば消し、無くなったことを確かめる。
+fn discard(path: &Path) -> io::Result<()> {
+    if !exists(path)? {
+        return Ok(());
+    }
+    match retry_shared(|| std::fs::remove_file(path)) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        other => other?,
+    }
+    if exists(path)? {
+        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+    }
+    Ok(())
+}
+
+/// `path` に何かあるか（切れたリンクも「ある」とする）。確かめられなければ `Err`。
+fn exists(path: &Path) -> io::Result<bool> {
+    match retry_shared(|| std::fs::symlink_metadata(path)) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+/// `trusted/`・`rejected/` の、大文字の混じる名前の証明書のファイルを、正規の名前（小文字）に
+/// 改名する。
+///
+/// Windows のように大文字・小文字を区別しない置き場では、サーバーは小文字のパスで大文字の名前の
+/// ファイルも見つけて信頼に使うのに、一覧（[`TrustList`]）には出ない。区別する置き場ではサーバーも
+/// 見ないので、触らない（改名すると信頼が増える）。どちらかは、小文字のパスが同じファイルを
+/// 指すかで決める。
+fn settle_names(dir: &Path) -> io::Result<()> {
+    for folder in [TRUSTED_DIR, REJECTED_DIR] {
+        let folder = dir.join(folder);
+        let entries = match std::fs::read_dir(&folder) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        let mut found = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let lower = name.to_ascii_lowercase();
+            let is_certificate = lower
+                .strip_suffix(".der")
+                .is_some_and(|thumbprint| normalize_thumbprint(thumbprint).is_some());
+            if lower != name && is_certificate && entry.file_type()?.is_file() {
+                found.push((entry.path(), folder.join(lower)));
+            }
+        }
+        for (from, to) in found {
+            if !same_file(&from, &to)? {
+                continue;
+            }
+            match retry_shared(|| std::fs::rename(&from, &to)) {
+                // 並行する保存・削除が先に消した。
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                other => other?,
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 2 つのパスが同じファイルを指すか。片方が無ければ違うとする。
+fn same_file(a: &Path, b: &Path) -> io::Result<bool> {
+    let canonical = |path: &Path| match retry_shared(|| std::fs::canonicalize(path)) {
+        Ok(path) => Ok(Some(path)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    };
+    Ok(match (canonical(a)?, canonical(b)?) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    })
+}
+
+/// Windows では、接続を確かめるサーバーなどが開いている間の改名・削除が、一時的に
+/// `PermissionDenied` になる。その間だけ試し直す（banto-opcua の一覧の操作と同じ）。
+fn retry_shared<T>(mut operation: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    const ATTEMPTS: u32 = if cfg!(windows) { 50 } else { 1 };
+    let mut attempt = 1;
+    loop {
+        match operation() {
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied && attempt < ATTEMPTS => {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            other => return other,
+        }
+    }
 }
 
 /// 自分の証明書のファイル。秘密鍵は読まない。

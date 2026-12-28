@@ -96,3 +96,47 @@ fn reasons_lose_absolute_paths() {
     let shown = place.redact(&format!("{} を読めません", elsewhere.display()));
     assert!(!shown.contains("elsewhere"), "{shown}");
 }
+
+/// 大文字の混じる名前は、小文字のパスが同じファイルを指す置き場でだけ改名する。区別する置き場で
+/// 改名すると、サーバーが見ていなかったファイルが信頼に変わる。
+#[test]
+fn uppercase_names_are_settled_only_where_the_server_sees_them() {
+    for case_sensitive in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        settle_names(dir.path()).expect("置き場がまだ無い");
+        let trusted = dir.path().join(TRUSTED_DIR);
+        std::fs::create_dir_all(&trusted).unwrap();
+        if case_sensitive && cfg!(windows) {
+            // NTFS はフォルダごとに区別させられる。できない環境では、区別しない側だけを見る。
+            let _ = std::process::Command::new("fsutil")
+                .args(["file", "setCaseSensitiveInfo"])
+                .arg(&trusted)
+                .arg("enable")
+                .output();
+        }
+        let upper = format!("{}.DER", "AB".repeat(20));
+        let other = format!("{}.DER", "AB".repeat(19));
+        for name in [&upper, &other] {
+            std::fs::write(trusted.join(name), name).unwrap();
+        }
+        let seen = server_path(dir.path(), TRUSTED_DIR, &"AB".repeat(20)).exists();
+        if cfg!(windows) && !case_sensitive {
+            assert!(seen);
+        }
+        if cfg!(target_os = "linux") {
+            assert!(!seen);
+        }
+        println!("case_sensitive={case_sensitive} seen={seen}");
+        settle_names(dir.path()).unwrap();
+        let names: std::collections::BTreeSet<_> = std::fs::read_dir(&trusted)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        let settled = if seen {
+            upper.to_ascii_lowercase()
+        } else {
+            upper
+        };
+        assert_eq!(names, [settled, other].into(), "拇印でない名前は触らない");
+    }
+}

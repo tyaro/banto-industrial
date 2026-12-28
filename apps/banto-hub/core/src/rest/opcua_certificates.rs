@@ -168,7 +168,8 @@ async fn own(State(state): State<CertificatesState>) -> Response {
 #[utoipa::path(post, path = "/api/opcua-certificates", tag = "opcua-certificates",
     request_body(content = [u8], content_type = "application/octet-stream", description = "証明書 1 枚（DER）。16 KiB まで"),
     responses((status = 200, body = OpcUaCertificateChange, description = "信頼した"),
-        (status = 413, description = "大きすぎる"), (status = 422, description = "DER の証明書として読めない")))]
+        (status = 413, description = "大きすぎる"), (status = 422, description = "DER の証明書として読めない"),
+        (status = 500, description = "失敗。`certificate_change_incomplete` なら、断った相手のまま（信頼はしていない）")))]
 async fn import(
     State(state): State<CertificatesState>,
     Extension(actor): Extension<AuditActor>,
@@ -211,7 +212,8 @@ async fn import(
     params(("thumbprint" = String, Path, description = "拇印（16 進 40 桁）")),
     responses((status = 200, body = OpcUaCertificateChange, description = "信頼した"),
         (status = 404, description = "一覧に無い"), (status = 409, description = "断った記録だけがあり、証明書のファイルが無い"),
-        (status = 422, description = "拇印の形が違う")))]
+        (status = 422, description = "拇印の形が違う"),
+        (status = 500, description = "失敗。`certificate_change_incomplete` なら、断った相手のまま（信頼はしていない）")))]
 async fn trust(
     State(state): State<CertificatesState>,
     Extension(actor): Extension<AuditActor>,

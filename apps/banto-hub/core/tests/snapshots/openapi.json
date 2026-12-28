@@ -4920,6 +4920,9 @@
           },
           "422": {
             "description": "DER の証明書として読めない"
+          },
+          "500": {
+            "description": "失敗。`certificate_change_incomplete` なら、断った相手のまま（信頼はしていない）"
           }
         },
         "summary": "証明書のファイルを取り込んで信頼する。",
@@ -5102,6 +5105,9 @@
           },
           "422": {
             "description": "拇印の形が違う"
+          },
+          "500": {
+            "description": "失敗。`certificate_change_incomplete` なら、断った相手のまま（信頼はしていない）"
           }
         },
         "summary": "一覧にある証明書を信頼する。次の接続から通る。",
