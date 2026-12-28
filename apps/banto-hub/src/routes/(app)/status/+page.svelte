@@ -83,9 +83,13 @@
 	import { onMount } from 'svelte';
 	import { getCollectionTiming, type CollectionTimingResponse } from '#lib/banto/hubStatus.js';
 	import {
+		SAVE_EXPLANATION,
 		TIMING_EXPLANATION,
+		saveView,
+		timingBreakdownText,
 		timingConnectionLabel,
 		timingGroupLabel,
+		timingReadText,
 		timingSeverity,
 		timingSeverityLabel,
 		timingStaleNote,
@@ -261,6 +265,7 @@
 	let timingReadAt = $state<number | null>(null);
 	let timingFailed = $state(false);
 	const timingState = $derived(timingView(timing, timingFailed));
+	const timingSave = $derived(timing?.running ? saveView(timing.save) : null);
 
 	onMount(() => {
 		const poller = createSerialPoller({
@@ -644,35 +649,62 @@
 		{:else if timingState === 'empty'}
 			<p class="note">収集中ですが、収集グループは 0 件です。</p>
 		{:else if timing}
-			<table class="timing-table">
-				<thead>
-					<tr>
-						<th>接続</th>
-						<th>グループ</th>
-						<th>周期</th>
-						<th>最後の遅れ</th>
-						<th>最大の遅れ</th>
-						<th>遅れた回数</th>
-						<th>記録できなかった回数</th>
-						<th>判定</th>
-					</tr>
-				</thead>
-				<tbody>
-					{#each timing.groups as group (group.groupId)}
-						{@const severity = timingSeverity(group)}
-						<tr class={`timing-${severity}`}>
-							<td>{timingConnectionLabel(group)}</td>
-							<td>{timingGroupLabel(group)}</td>
-							<td>{group.periodMs} ms</td>
-							<td>{group.lastLateMs} ms</td>
-							<td>{group.maxLateMs} ms</td>
-							<td>{group.overCount} 回（{group.lateThresholdMs} ms 超）</td>
-							<td>{group.skipped} 回</td>
-							<td>{timingSeverityLabel(severity)}</td>
+			<div class="timing-scroll">
+				<table class="timing-table">
+					<thead>
+						<tr>
+							<th>接続</th>
+							<th>グループ</th>
+							<th>周期</th>
+							<th>最後の遅れ</th>
+							<th>最大の遅れ</th>
+							<th>遅れた回数</th>
+							<th>記録できなかった回数</th>
+							<th>最大の応答時間</th>
+							<th>判定</th>
 						</tr>
+					</thead>
+					<tbody>
+						{#each timing.groups as group (group.groupId)}
+							{@const severity = timingSeverity(group)}
+							{@const breakdown = timingBreakdownText(group)}
+							<tr class={`timing-${severity}`}>
+								<td>{timingConnectionLabel(group)}</td>
+								<td>{timingGroupLabel(group)}</td>
+								<td>{group.periodMs} ms</td>
+								<td>{group.lastLateMs} ms</td>
+								<td>{group.maxLateMs} ms</td>
+								<td>{group.overCount} 回（{group.lateThresholdMs} ms 超）</td>
+								<td>{group.skipped} 回</td>
+								<td>{timingReadText(group.maxReadMs)}</td>
+								<td>{timingSeverityLabel(severity)}</td>
+							</tr>
+							{#if breakdown}
+								<tr class="timing-breakdown">
+									<td colspan="9"><div class="breakdown-text">{breakdown}</div></td>
+								</tr>
+							{/if}
+						{/each}
+					</tbody>
+				</table>
+			</div>
+		{/if}
+		{#if timingSave}
+			<div class="timing-save" data-testid="collection-save">
+				<h3>値の保存</h3>
+				<p class="note">{SAVE_EXPLANATION}</p>
+				{#if timingSave.notice}
+					<p class={`save-notice save-${timingSave.severity}`} role="status">
+						{timingSave.notice}
+					</p>
+				{/if}
+				<dl class="summary">
+					{#each timingSave.items as item (item.label)}
+						<dt>{item.label}</dt>
+						<dd>{item.value}</dd>
 					{/each}
-				</tbody>
-			</table>
+				</dl>
+			</div>
 		{/if}
 	</section>
 
@@ -1302,6 +1334,61 @@
 	tr.timing-late td:last-child {
 		color: var(--banto-text);
 		font-weight: 600;
+	}
+
+	/* 列が多いので、幅が足りないときは表だけを横にスクロールする。内訳の文はスクロール
+	しても見えている幅で折り返す。 */
+	.timing-scroll {
+		overflow-x: auto;
+		container-type: inline-size;
+	}
+
+	@container (max-width: 26rem) {
+		.timing-table th,
+		.timing-table tr:not(.timing-breakdown) td {
+			white-space: nowrap;
+		}
+	}
+
+	.timing-table tr.timing-breakdown td {
+		padding: 0;
+	}
+
+	.breakdown-text {
+		position: sticky;
+		left: 0;
+		box-sizing: border-box;
+		width: 100cqw;
+		padding: 0.4rem 0.6rem;
+	}
+
+	/* 内訳の行は、上のグループの行とつながって見せる。 */
+	tr:has(+ tr.timing-breakdown) td {
+		border-bottom: none;
+	}
+
+	tr.timing-breakdown td {
+		font-size: 0.8rem;
+		color: var(--banto-text);
+	}
+
+	.timing-save h3 {
+		margin: 1rem 0 0;
+		font-size: 0.95rem;
+	}
+
+	.save-notice {
+		margin: 0.5rem 0;
+		font-size: 0.85rem;
+		color: var(--banto-text);
+		font-weight: 600;
+	}
+
+	/* 「記録できなかった」の行と同じ強さ。 */
+	.save-lost {
+		padding: 0.4rem 0.6rem;
+		background: var(--banto-warning-tint);
+		color: var(--banto-warning-tint-text);
 	}
 
 	.poll-stale {

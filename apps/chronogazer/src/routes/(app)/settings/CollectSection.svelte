@@ -79,7 +79,7 @@
 		toCollectStateView,
 		type CollectAction,
 		type CollectorStateView,
-		type CollectTiming,
+		type CollectTimingResponse,
 		type ConnectionView,
 		type Readout
 	} from '#lib/banto/collectAdmin.js';
@@ -89,8 +89,12 @@
 		type KeyNames
 	} from '#lib/banto/collectNames.js';
 	import {
+		SAVE_EXPLANATION,
 		TIMING_EXPLANATION,
 		collectTimingNote,
+		saveView,
+		timingBreakdownText,
+		timingReadText,
 		timingRows,
 		timingSeverityLabel
 	} from '#lib/banto/collectTimingView.js';
@@ -112,7 +116,7 @@
 	let status = $state<CollectorStateView | null>(null);
 	let connections = $state<Readout<Record<string, ConnectionView>> | null>(null);
 
-	let timing = $state<Readout<Record<string, CollectTiming>> | null>(null);
+	let timing = $state<CollectTimingResponse | null>(null);
 
 	/** 連続失敗回数（成功で 0 に戻る）と、最後に取得できた時刻。表示ごとに別。 */
 	let statusFailures = $state(0);
@@ -150,6 +154,7 @@
 	});
 
 	const timingList = $derived(timing?.state === 'ready' ? timingRows(timing.data, keyNames) : []);
+	const timingSave = $derived(timing ? saveView(timing.save) : null);
 
 	let busy = $state(false);
 	/** 明示操作の結果（受付・完了・打ち切り）。エラーとは別の行に出す。 */
@@ -454,37 +459,61 @@
 	{#if timing}
 		<p class="note">{collectTimingNote(timing.state, timingList.length)}</p>
 		{#if timingList.length > 0}
-			<table class="collect-timing">
-				<thead>
-					<tr>
-						<th scope="col">接続</th>
-						<th scope="col">グループ</th>
-						<th scope="col">周期</th>
-						<th scope="col">最後の遅れ</th>
-						<th scope="col">最大の遅れ</th>
-						<th scope="col">遅れた回数</th>
-						<th scope="col">記録できなかった回数</th>
-						<th scope="col">判定</th>
-					</tr>
-				</thead>
-				<tbody>
-					{#each timingList as row (row.key)}
-						<tr class={`timing-${row.severity}`}>
-							<td>{row.connection}</td>
-							<td title={row.key}>{row.group}</td>
-							<td>{row.timing.periodMs} ms</td>
-							<td>{row.timing.lastLateMs} ms</td>
-							<td>{row.timing.maxLateMs} ms</td>
-							<td>{row.timing.overCount} 回（{row.timing.lateThresholdMs} ms 超）</td>
-							<td>{row.timing.skipped} 回</td>
-							<td>{timingSeverityLabel(row.severity)}</td>
+			<div class="timing-scroll">
+				<table class="collect-timing">
+					<thead>
+						<tr>
+							<th scope="col">接続</th>
+							<th scope="col">グループ</th>
+							<th scope="col">周期</th>
+							<th scope="col">最後の遅れ</th>
+							<th scope="col">最大の遅れ</th>
+							<th scope="col">遅れた回数</th>
+							<th scope="col">記録できなかった回数</th>
+							<th scope="col">最大の応答時間</th>
+							<th scope="col">判定</th>
 						</tr>
-					{/each}
-				</tbody>
-			</table>
+					</thead>
+					<tbody>
+						{#each timingList as row (row.key)}
+							{@const breakdown = timingBreakdownText(row.timing)}
+							<tr class={`timing-${row.severity}`}>
+								<td>{row.connection}</td>
+								<td title={row.key}>{row.group}</td>
+								<td>{row.timing.periodMs} ms</td>
+								<td>{row.timing.lastLateMs} ms</td>
+								<td>{row.timing.maxLateMs} ms</td>
+								<td>{row.timing.overCount} 回（{row.timing.lateThresholdMs} ms 超）</td>
+								<td>{row.timing.skipped} 回</td>
+								<td>{timingReadText(row.timing.maxReadMs)}</td>
+								<td>{timingSeverityLabel(row.severity)}</td>
+							</tr>
+							{#if breakdown}
+								<tr class="timing-breakdown">
+									<td colspan="9"><div class="breakdown-text">{breakdown}</div></td>
+								</tr>
+							{/if}
+						{/each}
+					</tbody>
+				</table>
+			</div>
 		{/if}
 	{:else}
 		<p class="note">収集の遅れはまだ取得できていません。</p>
+	{/if}
+
+	{#if timingSave}
+		<h3 class="collect-subheading">値の保存</h3>
+		<p class="note">{SAVE_EXPLANATION}</p>
+		{#if timingSave.notice}
+			<p class={`save-notice save-${timingSave.severity}`} role="status">{timingSave.notice}</p>
+		{/if}
+		<dl class="save-summary">
+			{#each timingSave.items as item (item.label)}
+				<dt>{item.label}</dt>
+				<dd>{item.value}</dd>
+			{/each}
+		</dl>
 	{/if}
 
 	<p class="note">
@@ -559,7 +588,7 @@
 	}
 
 	/* 周期・遅れ・判定は途中で折り返さない（遅れた回数の列だけ折り返してよい）。 */
-	.collect-timing td:nth-child(n + 3):not(:nth-child(6)) {
+	.collect-timing tr:not(.timing-breakdown) td:nth-child(n + 3):not(:nth-child(6)) {
 		white-space: nowrap;
 	}
 
@@ -572,5 +601,62 @@
 
 	.timing-late td:last-child {
 		font-weight: 600;
+	}
+
+	/* 列が多いので、幅が足りないときは表だけを横にスクロールする。内訳の文はスクロール
+	しても見えている幅で折り返す。 */
+	.timing-scroll {
+		overflow-x: auto;
+		container-type: inline-size;
+	}
+
+	@container (max-width: 26rem) {
+		.collect-timing th,
+		.collect-timing tr:not(.timing-breakdown) td {
+			white-space: nowrap;
+		}
+	}
+
+	.collect-timing tr.timing-breakdown td {
+		padding: 0;
+	}
+
+	.breakdown-text {
+		position: sticky;
+		left: 0;
+		box-sizing: border-box;
+		width: 100cqw;
+		padding: 0.25rem 0.5rem;
+	}
+
+	/* 内訳の行は、上のグループの行とつながって見せる。 */
+	.collect-timing tr:has(+ tr.timing-breakdown) td {
+		border-bottom: none;
+	}
+
+	.save-summary {
+		display: grid;
+		grid-template-columns: max-content 1fr;
+		gap: 0.25rem 1rem;
+		margin: 0.5rem 0 0;
+		font-size: 0.8rem;
+	}
+
+	.save-summary dd {
+		margin: 0;
+	}
+
+	.save-notice {
+		margin: 0.5rem 0 0;
+		font-size: 0.85rem;
+		color: var(--banto-text);
+		font-weight: 600;
+	}
+
+	/* 「記録できなかった」の行と同じ強さ。 */
+	.save-lost {
+		padding: 0.4rem 0.6rem;
+		background: var(--banto-warning-tint);
+		color: var(--banto-warning-tint-text);
 	}
 </style>
