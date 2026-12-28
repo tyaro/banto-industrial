@@ -62,6 +62,16 @@ export interface DbKey extends IssueKey {
 	revoked: boolean;
 }
 
+/** Hub が断った操作。`status` で、何も変わっていないかを呼び出し側が区別する。 */
+export class DbRequestError extends Error {
+	constructor(
+		message: string,
+		readonly status: number
+	) {
+		super(message);
+	}
+}
+
 async function request<T>(
 	path: string,
 	method = 'GET',
@@ -82,7 +92,10 @@ async function request<T>(
 	});
 	if (!response.ok) {
 		const error = await response.json().catch(() => null);
-		throw new Error(error?.message ?? 'DB連携の操作に失敗しました（' + response.status + '）');
+		throw new DbRequestError(
+			error?.message ?? 'DB連携の操作に失敗しました（' + response.status + '）',
+			response.status
+		);
 	}
 	return response.status === 204 ? (undefined as T) : await response.json();
 }
@@ -130,7 +143,13 @@ export function readCommandStatus() {
 }
 export function setCommandAcceptance(
 	input:
-		{ enabled: false } | { enabled: true; transactionsEnded: boolean; replayPrevented: boolean }
+		| { enabled: false }
+		| {
+				enabled: true;
+				transactionsEnded: boolean;
+				replayPrevented: boolean;
+				autoResume: boolean;
+		  }
 ) {
 	return request<CommandStatus>(acceptance, 'PUT', input);
 }

@@ -12,6 +12,7 @@
 		typesFor,
 		newColumn,
 		newDefinition,
+		resendValue,
 		forSave
 	} from '#lib/banto/dbResourceForm.js';
 
@@ -109,6 +110,25 @@
 			</label>
 		{/if}
 	</div>
+	{#if kind === 'command'}
+		<label>
+			無人の送り直し<select
+				aria-describedby="resend-help"
+				value={draft.resend === 'automatic'}
+				onchange={(e) =>
+					(draft.resend = resendValue(e.currentTarget.value === 'true', original?.draft.resend))}
+			>
+				<option value={false}>認めない（既定）</option>
+				<option value={true}>認める</option>
+			</select>
+		</label>
+		<p id="resend-help">
+			認めると、登録の結果が不明になっても受付を止めず、重複のときは保存済みの行と中身を比べます。対応する全列に
+			SELECT
+			権限が必要です。利用側が同じ内容を送り直す作りであることを確かめてから選んでください。設定を変えて有効化すると版が変わるので、先に利用側の未送信の控えを送り終えてください。認める定義と認めない定義を混ぜると、認めない定義の結果不明で
+			Hub 全体の受付が止まります。
+		</p>
+	{/if}
 	<label>
 		<input type="checkbox" bind:checked={draft.allowInsecureLoopback} /> 開発用にループバック IP の平文接続を許可（通常は
 		TLS verify-full）

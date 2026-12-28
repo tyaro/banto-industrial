@@ -20,7 +20,7 @@ test('DB 登録受付を停止し、調査を閉じてから確認付きで再�
 			enabled = body.enabled;
 			expect(body).toEqual(
 				enabled
-					? { enabled: true, transactionsEnded: true, replayPrevented: true }
+					? { enabled: true, transactionsEnded: true, replayPrevented: true, autoResume: false }
 					: { enabled: false }
 			);
 			mutations.push(enabled ? 'resume' : 'stop');
@@ -44,6 +44,10 @@ test('DB 登録受付を停止し、調査を閉じてから確認付きで再�
 		await route.fulfill({
 			json: {
 				enabled,
+				autoResume: false,
+				stopUnsaved: false,
+				resumesAfterRecovery: false,
+				unknownReplies: [],
 				inFlight: 0,
 				pending: 0,
 				unresolved: investigating ? 1 : 0,

@@ -682,7 +682,8 @@ pub(crate) async fn command_status(manager: &CollectorManager) -> Result<Value, 
     // manual の結果不明は、完了の処理より先に `command_halted` で止まる。
     let halted = manager.command_halted.load(Ordering::SeqCst);
     Ok(
-        json!({"enabled":state.enabled&&!halted,"autoResume":state.auto_resume&&!halted,"stopUnsaved":state.stop_unsaved,"inFlight":state.in_flight,"pending":pending,"unresolved":unresolved,
+        json!({"enabled":state.enabled&&!halted,"autoResume":state.auto_resume&&!halted,"stopUnsaved":state.stop_unsaved,
+        "resumesAfterRecovery":state.resume_after_failure&&state.auto_resume&&!halted,"inFlight":state.in_flight,"pending":pending,"unresolved":unresolved,
         "auditFailed":state.audit_failed,"lastAuditFailureAt":state.last_audit_failure_at,
         "slots":crate::db_resources::postgres::slot_status(),
         "investigations":investigations,"recent":recent,"unknownReplies":unknown_replies,"retention":retention}),

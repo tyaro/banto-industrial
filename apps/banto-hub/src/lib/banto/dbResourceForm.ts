@@ -182,6 +182,18 @@ export function newDefinition(kind: DbKind): DbDefinition {
 	};
 }
 
+/**
+ * 「無人の送り直し」の選択を定義の値にする。省略と `manual` は同じ意味だが JSON は違うので、
+ * 「認めない」は元の書き方を保ち、開いて保存しただけで定義が変わらないようにする。
+ */
+export function resendValue(
+	automatic: boolean,
+	original: DbDefinition['resend']
+): DbDefinition['resend'] {
+	if (automatic) return 'automatic';
+	return original === 'manual' ? 'manual' : undefined;
+}
+
 // 型変更前の設定を送らない。
 export function forSave(d: DbDefinition): DbDefinition {
 	return {

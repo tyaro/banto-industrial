@@ -1103,7 +1103,9 @@ async fn a_recovered_audit_resumes_only_with_the_mark() {
             assert!(matches!(begin(&m, &c, "refused").await, Err(Stopped)));
         }
         assert_eq!(m.command_state.lock().await.epoch, epoch);
-        assert_eq!(command_status(&m).await.unwrap()["auditFailed"], true);
+        let state = command_status(&m).await.unwrap();
+        assert_eq!(state["auditFailed"], true);
+        assert_eq!(state["resumesAfterRecovery"], mark);
         fix_audit(&db).await;
 
         let expected = if mark {
@@ -1138,6 +1140,7 @@ async fn a_recovered_audit_resumes_only_with_the_mark() {
         let state = command_status(&m).await.unwrap();
         assert_eq!(state["enabled"], mark);
         assert_eq!(state["autoResume"], mark);
+        assert_eq!(state["resumesAfterRecovery"], false);
         assert_eq!(state["auditFailed"], false);
         assert_eq!(state["stopUnsaved"], false);
         assert!(state["lastAuditFailureAt"].is_string());
@@ -1181,6 +1184,7 @@ async fn a_stop_during_an_audit_failure_is_saved_and_never_undone() {
         finish(&m, waiting, result, Duration::ZERO, unknown).await;
         let state = command_status(&m).await.unwrap();
         assert_eq!(state["stopUnsaved"], true, "{cause}");
+        assert_eq!(state["resumesAfterRecovery"], false, "{cause}");
         assert!(saved_mark(&m).await);
         assert_eq!(recover_acceptance(&m).await, Recovery::Failed);
         assert_eq!(command_status(&m).await.unwrap()["stopUnsaved"], true);
@@ -1301,6 +1305,11 @@ async fn a_startup_failure_clears_but_does_not_resume() {
             break_audit(&db).await;
         }
         assert_eq!(resume_commands_at_startup(&m).await, Err(Error::Storage));
+        // 起動時の失敗は、直っても自動では戻さない。
+        assert_eq!(
+            command_status(&m).await.unwrap()["resumesAfterRecovery"],
+            false
+        );
         // 読めない・書けない間は復旧できず、表示の印も変わらない。
         let before = command_status(&m).await.unwrap()["autoResume"].clone();
         assert_eq!(before, !unreadable);
