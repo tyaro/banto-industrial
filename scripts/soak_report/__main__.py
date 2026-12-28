@@ -56,6 +56,17 @@ def arguments():
     return args, groups, exclusions
 
 
+def saving_text(saving):
+    if saving["status"] == "confirmed":
+        return "確認済み: 捨てた行 0"
+    if saving["status"] == "failed":
+        return (f"不合格の扱い: 捨てた行 {saving['dropped_rows']}"
+                f"（うち最後の書き出しの失敗で {saving['dropped_rows_at_final_flush']}）、"
+                f"書き込みの失敗 {saving['append_failures_open_at_start'] + saving['append_failures']} 回"
+                f"・復帰 {saving['append_recoveries']} 回")
+    return "未確認: 捨てた行が 0 とは確かめられません（合格でも不合格でもない）"
+
+
 def report(args, groups, exclusions):
     start, end = args.start_ms, args.end_ms
     results = {}
@@ -64,7 +75,7 @@ def report(args, groups, exclusions):
         summary = metrics.summarize_group(rows, start, end, period, exclusions, args.late_ms)
         results[key] = {"period_ms": period, **summary}
 
-    source = connections = lateness = None
+    source = connections = lateness = saving = None
     connection_status = "unmeasured"
     warnings = []
     if args.events is not None:
@@ -77,6 +88,9 @@ def report(args, groups, exclusions):
         warnings.extend(f"収集の遅れの欄は不完全。{reason}" for reason in lateness["incomplete_reasons"])
         if lateness["open_at_start"]:
             warnings.append("集計開始の時点で収集の遅れが続いていました")
+        saving = sources.save_until_stop(args.events, start, end)
+        if saving["status"] != "confirmed":
+            warnings.append(f"停止までの保存。{saving_text(saving)}")
     return {
         "start_ms": start,
         "end_ms": end,
@@ -86,6 +100,7 @@ def report(args, groups, exclusions):
         "connections": connections,
         "connection_status": connection_status,
         "lateness": lateness,
+        "save_until_stop": saving,
         "event_source": source,
         "warnings": warnings,
     }
@@ -190,6 +205,23 @@ def markdown(data):
             "max_late_ms": "最大の遅れ (ms)",
             "over_count": "境界を超えた回数",
             "skipped": "飛ばした刻み",
+        })
+    lines.extend(["", "## 停止までの保存", ""])
+    saving = data["save_until_stop"]
+    if saving is None:
+        lines.append("未測定（イベント DB の指定なし）")
+    else:
+        lines.append(f"**{saving_text(saving)}**")
+        lines.extend(f"- {reason}" for reason in saving["unconfirmed_reasons"])
+        lines.extend(["", "集計期間の開始から、その運転の収集停止まで（期間の後の停止を含む）の記録です。"
+                      "行の破棄を記録しない版の記録では区別できず、確かめたことになりません。"])
+        table("停止までの保存の記録", saving, {
+            "stopped_ms": "収集停止 (UTC epoch ms)",
+            "dropped_rows": "記録された捨てた行",
+            "dropped_rows_at_final_flush": "うち最後の書き出しの失敗",
+            "append_failures_open_at_start": "集計開始の時点で続いていた書き込みの失敗",
+            "append_failures": "書き込みの失敗の始まり",
+            "append_recoveries": "書き込みの失敗からの復帰",
         })
     if data["warnings"]:
         lines.extend(["", "## 注意", ""])

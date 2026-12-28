@@ -162,7 +162,7 @@ use crate::event::{CollectEvent, EventKind, EventSink, ThresholdLevel};
 use crate::external::{
     classify_external, ExternalLink, ExternalSnapshot, ExternalSource, LinkEdge, LinkTracker,
 };
-use crate::save::{SaveQueue, SaveRow};
+use crate::save::{SaveInput, SaveRow};
 use crate::schedule::{
     ClockGrid, ClockRegressionTracker, ClockTransition, DueTick, GroupTiming, LatenessSummary,
     LatenessTracker,
@@ -278,7 +278,10 @@ pub(crate) struct TaskContext {
     /// (not a `Mutex`) because the update is a simple
     /// broadcast-the-latest-value, not a read-modify-write. See
     /// `collector.rs`'s module doc for the full picture.
-    pub queue_rx: watch::Receiver<Arc<SaveQueue>>,
+    ///
+    /// Never keep a clone of the `Arc` outside the borrow: the queue closes
+    /// when the last one is gone (`crate::save`).
+    pub queue_rx: watch::Receiver<Arc<SaveInput>>,
     pub clock: Arc<dyn Clock>,
     pub current: CurrentValuesHandle,
     pub events: EventSink,
@@ -1282,9 +1285,9 @@ mod tests {
         crate::migrate(&pool).await.expect("collect_events");
         let events = EventSink::new(pool.clone());
         let mut live = events.subscribe();
-        let saver = SaveWorker::for_test(writer, clock.clone(), events.clone());
+        let (_saver, input) = SaveWorker::for_test(writer, clock.clone(), events.clone());
         let ctx = TaskContext {
-            queue_rx: watch::channel(saver.queue()).1,
+            queue_rx: watch::channel(input).1,
             clock: clock.clone(),
             current: CurrentValuesHandle::new(clock.clone()),
             events,
@@ -1421,8 +1424,8 @@ mod tests {
         let board = SaveBoard::new(MAX_QUEUED_CELLS);
         let start =
             |writer| SaveWorker::start(Arc::new(writer), &board, clock.clone(), events.clone());
-        let saver1 = start(writer1);
-        let (queue_tx, queue_rx) = watch::channel(saver1.queue());
+        let (saver1, input1) = start(writer1);
+        let (queue_tx, queue_rx) = watch::channel(input1);
 
         let mut ctx = TaskContext {
             queue_rx,
@@ -1515,8 +1518,8 @@ mod tests {
         let writer2 = TsWriter::open(dir.path(), target_group_config, clock.clone())
             .await
             .expect("writer2 should open");
-        let saver2 = start(writer2);
-        queue_tx.send_replace(saver2.queue());
+        let (saver2, input2) = start(writer2);
+        queue_tx.send_replace(input2);
         saver1.close().await.expect("nothing was buffered");
         assert!(
             live.try_recv().is_err(),
@@ -1598,9 +1601,10 @@ mod tests {
         let events = EventSink::new(pool);
         let mut live = events.subscribe();
         let board = SaveBoard::new(MAX_QUEUED_CELLS);
-        let saver = SaveWorker::start(writer.clone(), &board, clock.clone(), events.clone());
+        let (saver, input) =
+            SaveWorker::start(writer.clone(), &board, clock.clone(), events.clone());
         let ctx = TaskContext {
-            queue_rx: watch::channel(saver.queue()).1,
+            queue_rx: watch::channel(input).1,
             clock: clock.clone(),
             current: CurrentValuesHandle::new(clock.clone()),
             events,
@@ -1799,9 +1803,9 @@ mod tests {
             written: written.clone(),
             meanwhile: Box::new(meanwhile),
         }));
-        let saver = SaveWorker::for_test(writer, clock.clone(), events.clone());
+        let (saver, input) = SaveWorker::for_test(writer, clock.clone(), events.clone());
         let ctx = TaskContext {
-            queue_rx: watch::channel(saver.queue()).1,
+            queue_rx: watch::channel(input).1,
             clock: clock.clone(),
             current: CurrentValuesHandle::new(clock.clone()),
             events,
@@ -2026,9 +2030,9 @@ mod tests {
         crate::migrate(&pool).await.expect("collect_events");
         let events = EventSink::new(pool);
         let mut live = events.subscribe();
-        let saver = SaveWorker::for_test(writer, clock.clone(), events.clone());
+        let (saver, input) = SaveWorker::for_test(writer, clock.clone(), events.clone());
         let ctx = TaskContext {
-            queue_rx: watch::channel(saver.queue()).1,
+            queue_rx: watch::channel(input).1,
             clock: clock.clone(),
             current: CurrentValuesHandle::new(clock.clone()),
             events,
@@ -2170,9 +2174,9 @@ mod tests {
             .expect("sqlite memory pool");
         crate::migrate(&pool).await.expect("collect_events");
         let events = EventSink::new(pool);
-        let saver = SaveWorker::for_test(writer, clock.clone(), events.clone());
+        let (saver, input) = SaveWorker::for_test(writer, clock.clone(), events.clone());
         let ctx = TaskContext {
-            queue_rx: watch::channel(saver.queue()).1,
+            queue_rx: watch::channel(input).1,
             clock: clock.clone(),
             current: CurrentValuesHandle::new(clock.clone()),
             events,

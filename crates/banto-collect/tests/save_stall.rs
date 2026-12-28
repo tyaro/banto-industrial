@@ -27,7 +27,7 @@ use banto_tags::{
 };
 use banto_tstore::{
     list_data_files, Clock, GroupConfig, LocalDate, ManualClock, StoreConfig, SystemClock,
-    TagColumn, TsReader, TsWriter, WriterOptions,
+    TagColumn, TsReader, TsWriter, TstoreError, WriterOptions,
 };
 use sqlx::{Connection, SqliteConnection, SqlitePool};
 
@@ -204,17 +204,31 @@ impl Env {
 }
 
 /// `path` のファイルの (ptime, 値)。`grp:1` だけ。
-async fn rows_in(path: &Path) -> Vec<(i64, f64)> {
-    let reader = TsReader::open(path).await.expect("reader");
-    let rows = reader
-        .read_range("grp:1", 0, i64::MAX)
-        .await
-        .expect("read_range")
+async fn try_rows_in(path: &Path) -> Result<Vec<(i64, f64)>, TstoreError> {
+    let reader = TsReader::open(path).await?;
+    let samples = reader.read_range("grp:1", 0, i64::MAX).await;
+    reader.close().await;
+    Ok(samples?
         .into_iter()
         .map(|sample| (sample.ptime_ms, sample.values[0].expect("欠測の行")))
-        .collect();
-    reader.close().await;
-    rows
+        .collect())
+}
+
+/// 書き手が閉じた後のファイルを読む。
+async fn rows_in(path: &Path) -> Vec<(i64, f64)> {
+    try_rows_in(path).await.expect("read")
+}
+
+/// 書き手がファイルを作っている・書いている間だけ起きうる読取りの失敗か（表がまだ無い、
+/// ファイルをまだ開けない、busy）。待ちのループの中だけで「まだ」として扱う。
+fn is_not_yet(error: &TstoreError) -> bool {
+    match error {
+        TstoreError::Uninitialized(_) => true,
+        TstoreError::Storage(message) => ["unable to open database file", "is locked"]
+            .iter()
+            .any(|text| message.contains(text)),
+        _ => false,
+    }
 }
 
 /// 保存した行が、1 刻みも欠けず、返した値と全部合うこと。
@@ -314,12 +328,21 @@ async fn applying_a_config_during_a_stall_keeps_reading_and_saving_to_the_new_fi
 
     // 新しいファイルに、続ける接続の行が入る。
     let deadline = Instant::now() + Duration::from_millis(4_500);
+    let mut last_error = None;
     loop {
         let files = list_data_files(&env.data_dir()).expect("list");
-        if files.len() == 2 && !rows_in(&files[1].path).await.is_empty() {
-            break;
+        if files.len() == 2 {
+            match try_rows_in(&files[1].path).await {
+                Ok(rows) if !rows.is_empty() => break,
+                Ok(_) => last_error = None,
+                Err(error) if is_not_yet(&error) => last_error = Some(error),
+                Err(error) => panic!("新しいファイルを読めない: {error:?}"),
+            }
         }
-        assert!(Instant::now() < deadline, "新しい書き手の保存が進まない");
+        assert!(
+            Instant::now() < deadline,
+            "新しい書き手の保存が進まない（最後の読取りの失敗: {last_error:?}）"
+        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(!applying.is_finished(), "前の書き手を閉じる前に返った");

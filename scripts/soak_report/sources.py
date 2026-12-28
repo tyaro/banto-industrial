@@ -141,22 +141,6 @@ _DROPPED = re.compile(
     f"(?:。うち最後の書き出しの失敗で {_NUM}(?:: .*)?)?）", re.DOTALL)
 
 
-def _drop_warnings(entered: int, cleared: list) -> list[str]:
-    """捨てた行の合計。cleared は終わりの記録の詳細文。"""
-    matches = [_DROPPED.fullmatch(v) if isinstance(v, str) else None for v in cleared]
-    found = [m for m in matches if m]
-    out = []
-    if found:
-        total = sum(int(m[1]) for m in found)
-        final = sum(int(m[2] or 0) for m in found)
-        out.append(f"期間中に捨てた行は {total} 行です（うち最後の書き出しの失敗で {final} 行）")
-    if len(found) < len(matches):
-        out.append("捨てた行の数を読み取れない記録があります")
-    if entered > len(cleared):
-        out.append("期間内に終わりの記録がない行の破棄があります（捨てた行の数は不明）")
-    return out
-
-
 def _late_info(kind: str, values: tuple) -> dict | None:
     """回収で取り出した列、または詳細文 1 列から、遅れのグループと数値を作る。"""
     pattern, names = _DETAIL[kind]
@@ -201,37 +185,44 @@ _WARN = {
 }
 
 
+def _layout(conn: sqlite3.Connection) -> tuple[str, str, bool]:
+    """製品名、出来事を時刻順に読む SQL、行の破棄の記録を読めるか（旧い回収は持ち出していない）。"""
+    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+    if "events" in tables and "collect_events" not in tables:
+        source, query, table, detail = "chronogazer", _HISTORIAN, "events", "internal_detail"
+        if conn.execute("PRAGMA user_version").fetchone()[0] != 2:
+            raise ValueError("未対応の historian の形式です")
+    elif "collect_events" in tables and "events" not in tables:
+        source, query, table, detail = "hub", _HUB, "collect_events", "detail"
+    else:
+        raise ValueError("出来事の DB の種類を特定できません")
+    columns = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+    has_drops = True
+    if "group_key" in columns:
+        has_drops = "dropped_detail" in columns
+        extra = ", ".join(_EXPORTED) + (", dropped_detail" if has_drops else ", NULL")
+    else:
+        extra = detail if detail in columns else "NULL"
+    return source, query.format(extra=extra), has_drops
+
+
 def events(db: Path, start_ms: int,
            end_ms: int) -> tuple[str, list[tuple[int, str | None, str]], list[str], bool]:
     """初回接続・切断・復帰、収集の遅れと収集の境界を同じ順序で返す。欠けの有無は警告文と分離する。
 
     収集の遅れの行だけは 4 列目にグループと数値を持つ。取り出せなければ None。
+    捨てた行の数は save_until_stop で見る。
     """
     rows = []
     warnings = []
     has_gaps = False
-    drops_entered = 0
-    drops_cleared = []
     with _open(db) as conn:
-        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
-        if "events" in tables and "collect_events" not in tables:
-            source, query, table, detail = "chronogazer", _HISTORIAN, "events", "internal_detail"
-            if conn.execute("PRAGMA user_version").fetchone()[0] != 2:
-                raise ValueError("未対応の historian の形式です")
+        source, query, _ = _layout(conn)
+        if source == "chronogazer":
             has_gaps = any(hi >= start_ms for _, hi in _gap_ranges(conn, end_ms))
             if has_gaps:
                 warnings.append("期間に重なる可能性のあるローカルの出来事の欠けがあります")
-        elif "collect_events" in tables and "events" not in tables:
-            source, query, table, detail = "hub", _HUB, "collect_events", "detail"
-        else:
-            raise ValueError("出来事の DB の種類を特定できません")
-        columns = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
-        if "group_key" in columns:
-            extra = ", ".join(_EXPORTED)
-            extra += ", dropped_detail" if "dropped_detail" in columns else ", NULL"
-        else:
-            extra = detail if detail in columns else "NULL"
-        for timestamp, key, kind, *values in conn.execute(query.format(extra=extra), (start_ms, end_ms)):
+        for timestamp, key, kind, *values in conn.execute(query, (start_ms, end_ms)):
             if not isinstance(timestamp, int):
                 raise ValueError("出来事の時刻が整数ではありません")
             if kind in ("plc_connected", "plc_disconnected", "plc_reconnected"):
@@ -244,11 +235,90 @@ def events(db: Path, start_ms: int,
                 rows.append((timestamp, key, kind, _late_info(kind, tuple(values[:len(_EXPORTED)]))))
             elif kind in ("collection_started", "collection_stopped", "abnormal_end"):
                 rows.append((timestamp, None, kind))
-            elif kind == "save_dropped_entered":
-                drops_entered += 1
-            elif kind == "save_dropped_cleared":
-                drops_cleared.append(values[-1])
             if kind in _WARN and _WARN[kind] not in warnings:
                 warnings.append(_WARN[kind])
-    warnings.extend(_drop_warnings(drops_entered, drops_cleared))
     return source, rows, warnings, has_gaps
+
+
+def save_until_stop(db: Path, start_ms: int, end_ms: int) -> dict:
+    """start_ms から、その運転が止まるまでに捨てた行と書き込みの失敗を数える。
+
+    止まった所は end_ms 以後の最初の収集停止。end_ms の時点で止まっていれば、期間内の最後の
+    停止。止まった後に始まった別の運転は含めない。`Collector::stop` は最後の書き出しに成功した
+    ときだけ収集停止を記録する（banto-collect の collector.rs）ので、停止の記録は、その時点で
+    未確定の行が無いことの証拠になる。停止の記録なしに次の収集が始まった所があれば確かめられない。
+    """
+    running = None  # 記録が無ければ None（分からない）
+    stopped_ms = None
+    unclean = entered = cleared = rows = final = unreadable = failures = recoveries = 0
+    carried = 0  # 期間の開始の時点で続いている書き込みの失敗
+    with _open(db) as conn:
+        source, query, has_drops = _layout(conn)
+        for ts, _, kind, *values in conn.execute(query, (-(2**62), 2**62)):
+            if not isinstance(ts, int):
+                raise ValueError("出来事の時刻が整数ではありません")
+            if ts < start_ms:
+                if kind in ("collection_started", "collection_stopped", "abnormal_end"):
+                    running = kind == "collection_started"
+                    carried = 0
+                elif kind == "append_failure_entered":
+                    carried += 1
+                elif kind == "append_failure_cleared":
+                    carried = max(carried - 1, 0)
+                continue
+            if ts >= end_ms and running is False:
+                break
+            if kind == "collection_stopped":
+                running, stopped_ms = False, ts
+            elif kind in ("collection_started", "abnormal_end"):
+                # どちらも次の起動の側の記録。前の運転に停止の記録が無かったことが分かる。
+                if running or (running is None and (ts >= end_ms or kind == "abnormal_end")):
+                    unclean += 1
+                running, stopped_ms = kind == "collection_started", None
+                if ts >= end_ms:
+                    break
+            elif kind == "save_dropped_entered":
+                entered += 1
+            elif kind == "save_dropped_cleared":
+                cleared += 1
+                match = _DROPPED.fullmatch(values[-1]) if isinstance(values[-1], str) else None
+                if match:
+                    rows += int(match[1])
+                    final += int(match[2] or 0)
+                else:
+                    unreadable += 1
+            elif kind == "append_failure_entered":
+                failures += 1
+            elif kind == "append_failure_cleared":
+                recoveries += 1
+        until = 2**62 if stopped_ms is None else stopped_ms + 1
+        has_gaps = source == "chronogazer" and any(
+            hi >= start_ms for _, hi in _gap_ranges(conn, until))
+
+    reasons = []
+    if unclean:
+        reasons.append("収集停止の記録がないまま、次の収集が始まっています")
+    elif stopped_ms is None:
+        reasons.append("収集停止の記録がありません")
+    if entered > cleared:
+        reasons.append("終わりの記録がない行の破棄があります（捨てた行の数は不明）")
+    if unreadable:
+        reasons.append("捨てた行の数を読み取れない記録があります")
+    if not has_drops:
+        reasons.append("行の破棄を持ち出さない旧い回収の記録です")
+    if has_gaps:
+        reasons.append("出来事の欠けがあり、行の破棄や失敗の記録が失われている可能性があります")
+    if rows or failures or recoveries or carried:
+        status = "failed"
+    else:
+        status = "unconfirmed" if reasons else "confirmed"
+    return {
+        "status": status,
+        "stopped_ms": stopped_ms,
+        "dropped_rows": rows,
+        "dropped_rows_at_final_flush": final,
+        "append_failures_open_at_start": carried,
+        "append_failures": failures,
+        "append_recoveries": recoveries,
+        "unconfirmed_reasons": reasons,
+    }

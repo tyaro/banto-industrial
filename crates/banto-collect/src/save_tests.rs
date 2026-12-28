@@ -81,12 +81,12 @@ impl Rig {
         Arc::new(writer)
     }
 
-    async fn worker(&self) -> SaveWorker {
+    async fn worker(&self) -> (SaveWorker, Arc<SaveInput>) {
         let writer = self.writer(self.clock.clone()).await;
         self.worker_on(writer)
     }
 
-    fn worker_on(&self, writer: Arc<TsWriter>) -> SaveWorker {
+    fn worker_on(&self, writer: Arc<TsWriter>) -> (SaveWorker, Arc<SaveInput>) {
         SaveWorker::start(writer, &self.board, self.clock.clone(), self.events.clone())
     }
 
@@ -149,11 +149,10 @@ const REPAIR: &str = "DROP TRIGGER fail_insert";
 async fn a_stalled_write_grows_the_wait_and_the_cap_drops_the_oldest_rows() {
     // 1 行 = 2 セルなので、列には 10 行まで。
     let mut rig = Rig::new(20).await;
-    let worker = rig.worker().await;
+    let (worker, queue) = rig.worker().await;
     let mut other = other_connection(rig.dir.path()).await;
     sql(&mut other, "BEGIN IMMEDIATE").await;
 
-    let queue = worker.queue();
     queue.push(row(T0_MS, 0.0));
     // 1 行目は書き手へ移り、その書き出しで止まる。
     rig.wait_status("移る", |s| s.queued_rows == 0 && s.unsaved_rows == 1)
@@ -196,10 +195,9 @@ async fn a_stalled_write_grows_the_wait_and_the_cap_drops_the_oldest_rows() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rows_that_keep_failing_are_all_written_after_recovery() {
     let mut rig = Rig::new(MAX_QUEUED_CELLS).await;
-    let worker = rig.worker().await;
+    let (worker, queue) = rig.worker().await;
     let mut other = other_connection(rig.dir.path()).await;
     sql(&mut other, BREAK).await;
-    let queue = worker.queue();
     for i in 0..3 {
         queue.push(row(T0_MS + i * 100, i as f64));
     }
@@ -231,12 +229,12 @@ async fn a_failed_final_write_counts_every_lost_row() {
         let mut rig = Rig::new(MAX_QUEUED_CELLS).await;
         let writer = rig.writer(rig.clock.clone()).await;
         let held = shared.then(|| writer.clone());
-        let worker = rig.worker_on(writer);
+        let (worker, queue) = rig.worker_on(writer);
         let mut other = other_connection(rig.dir.path()).await;
         sql(&mut other, BREAK).await;
         other.close().await.unwrap();
         for i in 0..3 {
-            worker.queue().push(row(T0_MS + i * 100, i as f64));
+            queue.push(row(T0_MS + i * 100, i as f64));
         }
         worker.close().await.expect_err("最後の書き出しの失敗");
         let status = rig.board.status();
@@ -256,10 +254,9 @@ async fn a_failed_final_write_counts_every_lost_row() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn queued_rows_keep_their_date_and_hold_it_against_pruning() {
     let rig = Rig::new(MAX_QUEUED_CELLS).await;
-    let old = rig.worker().await;
+    let (old, queue) = rig.worker().await;
     let mut other = other_connection(rig.dir.path()).await;
     sql(&mut other, "BEGIN IMMEDIATE").await;
-    let queue = old.queue();
     // 0 日目 → 1 日目 → 2 日目 → 時計が戻って 0 日目。
     for (i, offset) in [0, 1, 2, 0].into_iter().enumerate() {
         rig.clock
@@ -333,8 +330,7 @@ async fn a_panic_while_saving_does_not_stop_the_saver() {
             inner: rig.clock.clone(),
             panics: AtomicUsize::new(0),
         });
-        let worker = rig.worker_on(rig.writer(clock.clone()).await);
-        let queue = worker.queue();
+        let (worker, queue) = rig.worker_on(rig.writer(clock.clone()).await);
         queue.push(row(T0_MS, 0.0));
         rig.wait_status("1 行目", |s| s.unsaved_rows == 0).await;
 
@@ -359,23 +355,27 @@ async fn a_panic_while_saving_does_not_stop_the_saver() {
     }
 }
 
-/// 止めずに手放しても、溜まった行を書いて書き手を閉じ、処理は残らない。
+/// 止めずに手放しても、入れる側が残っている間の行まで書いて書き手を閉じ、処理は残らない。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dropping_the_worker_saves_what_is_queued_and_ends() {
     let rig = Rig::new(MAX_QUEUED_CELLS).await;
     let writer = rig.writer(rig.clock.clone()).await;
     let weak = Arc::downgrade(&writer);
-    let worker = rig.worker_on(writer);
+    let (worker, queue) = rig.worker_on(writer);
     for i in 0..50 {
-        worker.queue().push(row(T0_MS + i * 100, i as f64));
+        queue.push(row(T0_MS + i * 100, i as f64));
     }
     drop(worker);
+    rig.wait_status("溜まった行", |s| s.unsaved_rows == 0).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    queue.push(row(T0_MS + 5000, 50.0));
+    drop(queue);
     let deadline = Instant::now() + Duration::from_secs(20);
     while weak.strong_count() > 0 || !lock(&rig.board.state).live.is_empty() {
         assert!(Instant::now() < deadline, "保存の処理が残っている");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    assert_eq!(rig.stored().await.len(), 50);
+    assert_eq!(rig.stored().await.len(), 51);
     assert_eq!(rig.board.status(), SaveStatus::default());
 }
 
@@ -383,8 +383,7 @@ async fn dropping_the_worker_saves_what_is_queued_and_ends() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_row_pushed_right_after_the_queue_emptied_is_never_left_behind() {
     let rig = Rig::new(MAX_QUEUED_CELLS).await;
-    let worker = rig.worker().await;
-    let queue = worker.queue();
+    let (worker, queue) = rig.worker().await;
     for i in 0..300 {
         queue.push(row(T0_MS + i * 100, i as f64));
         tokio::time::timeout(Duration::from_secs(10), worker.wait_empty())
@@ -400,12 +399,11 @@ async fn a_row_pushed_right_after_the_queue_emptied_is_never_left_behind() {
 #[tokio::test]
 async fn rows_left_in_the_queue_at_retire_are_counted_as_dropped() {
     let rig = Rig::new(MAX_QUEUED_CELLS).await;
-    let worker = rig.worker().await;
-    let queue = worker.queue();
+    let (worker, queue) = rig.worker().await;
     for i in 0..3 {
         queue.push(row(T0_MS + i * 100, i as f64));
     }
-    rig.board.retire(&queue);
+    rig.board.retire(&worker.queue);
     let status = rig.board.status();
     assert_eq!(status.dropped_rows, 3);
     assert_eq!(status.unsaved_rows, 0);

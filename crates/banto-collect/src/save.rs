@@ -1,7 +1,7 @@
 //! 保存待ちの列と、書き手（[`TsWriter`]）ごとに 1 本の保存の処理
 //! （docs/crates/banto-collect-save-queue-design.md §3）。
 //!
-//! 接続ごとの処理は、読んだ行を [`SaveQueue::push`] で列に入れたら次の刻みへ戻る。
+//! 接続ごとの処理は、読んだ行を [`SaveInput::push`] で列に入れたら次の刻みへ戻る。
 //! [`SaveWorker`] が列から 1 行ずつ [`TsWriter::append_queued`] へ渡す。ディスクが止まって
 //! いる間も採取は続き、行は列に溜まる。
 //!
@@ -24,10 +24,17 @@
 //!
 //! ## 終わり方
 //!
-//! [`SaveWorker::close`]（または `SaveWorker` の drop）で列を閉じると、残った行を全部渡し、
-//! 書き手を閉じて（最後の書き出し）から終わる。閉じる前に、接続の処理がもう列に入れない
-//! ことを呼び手が保証する（止めて join した、または `watch` を差し替えた。接続の処理は `watch`
-//! を借りている間に同期に入れるので、差し替えが返った後に前の列へ入る行は無い）。
+//! 列を閉じると、保存の処理は残った行を全部渡し、書き手を閉じて（最後の書き出し）から
+//! 終わる。列が閉じるのは次のどちらか早い方で、二重に閉じても何も起きない。
+//!
+//! - [`SaveWorker::close`]。その場で閉じ、終わるまで待つ。呼ぶ前に、接続の処理がもう列に
+//!   入れないことを呼び手が保証する（止めて join した、または `watch` を差し替えた。接続の
+//!   処理は `watch` を借りている間に同期に入れるので、差し替えが返った後に前の列へ入る行は
+//!   無い）。
+//! - 入れる側（[`SaveInput`]）がいなくなったとき。`SaveInput` は `watch` の値としてだけ
+//!   持つので、差し替えたとき、または `Collector` が手放されて接続の処理も全部終わったときに
+//!   落ちる。読取りの途中で手放されても、その行が入ってから閉じる。`SaveWorker` の drop では
+//!   閉じない（まだ入れる側がいるかもしれない）。
 //!
 //! ## 記録
 //!
@@ -149,7 +156,7 @@ enum Taken {
     Closed,
 }
 
-/// 1 つの書き手の保存待ちの列。
+/// 1 つの書き手の保存待ちの列。行を入れるのは [`SaveInput`] だけ。
 pub(crate) struct SaveQueue {
     clock: Arc<dyn Clock>,
     writer: WriterStatusHandle,
@@ -165,7 +172,7 @@ pub(crate) struct SaveQueue {
 
 impl SaveQueue {
     /// 1 行を列に入れる。待つのは列の短いロックだけ。行き先の日付は今の時計で決める。
-    pub fn push(&self, row: SaveRow) {
+    fn push(&self, row: SaveRow) {
         let mut evicted = Vec::new();
         let refused = {
             let mut state = lock(&self.state);
@@ -204,7 +211,7 @@ impl SaveQueue {
         };
         self.wake.notify_one();
         if refused {
-            // 接続の処理を止めてから列を閉じるので、通常は来ない。
+            // 入れる側がいなくなってから列を閉じるので、通常は来ない。
             eprintln!("banto-collect: 保存の処理が終わった後の 1 行を捨てました");
         }
     }
@@ -366,6 +373,25 @@ impl SaveQueue {
     }
 }
 
+/// 列に行を入れる側の印。最後の `Arc` が落ちると列を閉じる（モジュール doc「終わり方」）。
+/// `watch` の値のほかに握ると、手放された `Collector` の保存の処理が終わらなくなる。
+pub(crate) struct SaveInput {
+    queue: Arc<SaveQueue>,
+}
+
+impl SaveInput {
+    /// 1 行を列に入れる（[`SaveQueue::push`]）。
+    pub fn push(&self, row: SaveRow) {
+        self.queue.push(row);
+    }
+}
+
+impl Drop for SaveInput {
+    fn drop(&mut self) {
+        self.queue.close();
+    }
+}
+
 fn earlier(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
     match (a, b) {
         (Some(a), Some(b)) => Some(a.min(b)),
@@ -427,6 +453,12 @@ impl SaveStatusHandle {
     pub fn snapshot(&self) -> SaveStatus {
         self.board.status()
     }
+
+    /// 書き手を閉じ終えていない保存の処理の数（試験用）。
+    #[cfg(test)]
+    pub(crate) fn live_savers(&self) -> usize {
+        lock(&self.board.state).live.len()
+    }
 }
 
 #[derive(Default)]
@@ -485,8 +517,9 @@ impl SaveBoard {
     fn retire(&self, queue: &Arc<SaveQueue>) {
         let mut state = lock(&self.state);
         let left = {
-            // 閉じた後に入った行（`Collector` を止めずに手放したとき）はもう書かれないので、
-            // `finished` を立てるのと同じロックの中で、捨てた行に数える。
+            // 閉じた後に入った行があれば（入れる側がいなくなってから閉じるので、通常は
+            // 無い）もう書かれないので、`finished` を立てるのと同じロックの中で、捨てた行に
+            // 数える。
             let mut queued = lock(&queue.state);
             queued.finished = true;
             let left = queued.rows.len() + usize::from(queued.in_flight.is_some());
@@ -507,20 +540,22 @@ impl SaveBoard {
     }
 }
 
-/// 1 つの書き手の保存の処理。drop すると列を閉じ、処理は残りを保存して自分で終わる。
+/// 1 つの書き手の保存の処理。[`Self::close`] を呼ばずに手放すと、処理は [`SaveInput`] が
+/// 落ちるまで続き、残りを保存して自分で終わる。
 pub(crate) struct SaveWorker {
     queue: Arc<SaveQueue>,
-    handle: Option<JoinHandle<Result<(), TstoreError>>>,
+    handle: JoinHandle<Result<(), TstoreError>>,
 }
 
 impl SaveWorker {
-    /// `writer` には [`SaveBoard::held_dates`] を登録しておくこと。
+    /// `writer` には [`SaveBoard::held_dates`] を登録しておくこと。返す [`SaveInput`] は、
+    /// 接続の処理へ配る `watch` にだけ渡す。
     pub fn start(
         writer: Arc<TsWriter>,
         board: &Arc<SaveBoard>,
         clock: Arc<dyn Clock>,
         events: EventSink,
-    ) -> Self {
+    ) -> (Self, Arc<SaveInput>) {
         let (reports, report_rx) = mpsc::unbounded_channel();
         let queue = Arc::new(SaveQueue {
             clock,
@@ -553,22 +588,22 @@ impl SaveWorker {
             let (result, ()) = tokio::join!(saver.run(), report_loop(report_rx, events));
             result
         });
-        Self {
-            queue,
-            handle: Some(handle),
-        }
+        let input = Arc::new(SaveInput {
+            queue: Arc::clone(&queue),
+        });
+        (Self { queue, handle }, input)
     }
 
     /// 1 つだけの書き手で動かす（ほかのモジュールの試験用）。
     #[cfg(test)]
-    pub fn for_test(writer: TsWriter, clock: Arc<dyn Clock>, events: EventSink) -> Self {
+    pub fn for_test(
+        writer: TsWriter,
+        clock: Arc<dyn Clock>,
+        events: EventSink,
+    ) -> (Self, Arc<SaveInput>) {
         let board = SaveBoard::new(MAX_QUEUED_CELLS);
         let writer = Arc::new(writer.with_held_dates(board.held_dates()));
         Self::start(writer, &board, clock, events)
-    }
-
-    pub fn queue(&self) -> Arc<SaveQueue> {
-        Arc::clone(&self.queue)
     }
 
     /// 今ある行が全部書き手へ移るまで待つ（書き手の中の行は確定していないことがある）。
@@ -577,22 +612,13 @@ impl SaveWorker {
     }
 
     /// 列を閉じ、残りを保存し、書き手を閉じ終えるまで待つ。エラーは最後の書き出しの失敗。
-    pub async fn close(mut self) -> Result<(), TstoreError> {
+    pub async fn close(self) -> Result<(), TstoreError> {
         self.queue.close();
-        match self.handle.take() {
-            Some(handle) => handle.await.unwrap_or_else(|err| {
-                Err(TstoreError::Storage(format!(
-                    "保存の処理が異常終了しました: {err}"
-                )))
-            }),
-            None => Ok(()),
-        }
-    }
-}
-
-impl Drop for SaveWorker {
-    fn drop(&mut self) {
-        self.queue.close();
+        self.handle.await.unwrap_or_else(|err| {
+            Err(TstoreError::Storage(format!(
+                "保存の処理が異常終了しました: {err}"
+            )))
+        })
     }
 }
 

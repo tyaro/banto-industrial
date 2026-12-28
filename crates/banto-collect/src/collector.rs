@@ -66,8 +66,11 @@
 //!   ([`TsWriter::with_held_dates`]), so whoever prunes through
 //!   [`Collector::writer_handle`] cannot miss them.
 //! - **Dropping the collector without `stop`**: the connection tasks notice
-//!   their stop channel closing and end, the saver saves what is queued, closes
-//!   the writer and ends too (nothing waits for it).
+//!   their stop channel closing and end - after the read they are in, whose
+//!   row is still queued. When the last of them is gone, so is the `watch`
+//!   value (`crate::save::SaveInput`), which closes the queue: the saver saves
+//!   what is queued, closes the writer and ends too (nothing waits for it, and
+//!   there is no `collection_stopped`).
 //!
 //! What is on disk is answered by [`Collector::save_status`], never by the
 //! outcome of an append.
@@ -231,7 +234,7 @@ use crate::error::CollectError;
 use crate::event::{CollectEvent, EventKind, EventSink};
 use crate::external::ExternalSource;
 use crate::save::{
-    SaveBoard, SaveQueue, SaveStatus, SaveStatusHandle, SaveWorker, MAX_QUEUED_CELLS,
+    SaveBoard, SaveInput, SaveStatus, SaveStatusHandle, SaveWorker, MAX_QUEUED_CELLS,
 };
 use crate::schedule::GroupTiming;
 use crate::task::{
@@ -349,8 +352,9 @@ pub struct Collector {
     writer_tx: watch::Sender<Arc<TsWriter>>,
     /// The live writer's save queue, broadcast to every connection task (T7-1:
     /// see this module's doc comment for why a `watch` channel rather than a
-    /// bare `Arc` field).
-    queue_tx: watch::Sender<Arc<SaveQueue>>,
+    /// bare `Arc` field). The channel holds the only [`SaveInput`]: dropping
+    /// it closes the queue, so it is never stored anywhere else.
+    queue_tx: watch::Sender<Arc<SaveInput>>,
     /// The live writer's saver.
     saver: SaveWorker,
     /// Every queue of this collector, for the status and the held dates.
@@ -493,8 +497,9 @@ impl Collector {
             .await?
             .with_held_dates(board.held_dates()),
         );
-        let saver = SaveWorker::start(writer.clone(), &board, clock.clone(), events.clone());
-        let (queue_tx, _queue_rx) = watch::channel(saver.queue());
+        let (saver, input) =
+            SaveWorker::start(writer.clone(), &board, clock.clone(), events.clone());
+        let (queue_tx, _queue_rx) = watch::channel(input);
         let (writer_tx, _writer_rx) = watch::channel(writer);
 
         let current = CurrentValuesHandle::with_good_history(clock.clone(), good_history);
@@ -694,13 +699,15 @@ impl Collector {
         // タグ追加という、#341 で初めて本番から到達可能になった形でしか
         // 踏めなかった。
         let retired_saver = new_writer.map(|new_writer| {
-            let new_saver = SaveWorker::start(
+            let (new_saver, new_input) = SaveWorker::start(
                 new_writer.clone(),
                 &self.board,
                 self.clock.clone(),
                 self.events.clone(),
             );
-            self.queue_tx.send_replace(new_saver.queue());
+            // 返る前の入れる側の印はここで落ち、旧い列はこの時点で閉じる（5b の `close` と
+            // 重なってもよい）。
+            self.queue_tx.send_replace(new_input);
             // 返る旧い writer の参照はここで手放す（閉じるのは保存の処理）。
             self.writer_tx.send_replace(new_writer);
             std::mem::replace(&mut self.saver, new_saver)
@@ -861,6 +868,12 @@ impl Collector {
     /// buffered row is lost (recorder-requirements.md: "stop() で writer が
     /// flush され行が失われない"). Emits `collection_stopped` last. Consumes
     /// `self`.
+    ///
+    /// **`collection_stopped` is emitted only when the final flush
+    /// succeeded**: it is the record that no row was left unsaved at the stop
+    /// (`scripts/soak_report`, "停止までの保存", relies on it). When it failed,
+    /// `save_dropped_*` tells how many rows were lost, the error is returned
+    /// and there is no `collection_stopped`.
     pub async fn stop(mut self) -> Result<(), CollectError> {
         // Signal every task, then drain them all (#588: all signals go out
         // before the first join - this module's doc comment, "Stopping
@@ -873,6 +886,7 @@ impl Collector {
         // `save.rs::retire_writer` - the saver holds the only one and can close
         // it after saving what is still queued.
         drop(self.writer_tx);
+        // `?` before the event: see this method's doc comment.
         self.saver.close().await?;
 
         self.events
@@ -2614,6 +2628,134 @@ mod tests {
             }
         }
         counts
+    }
+
+    /// Dropping the collector without `stop` while its connections are in the
+    /// middle of a read: the rows those reads bring back later are still
+    /// saved, and then the saver closes the writer and ends. Also with no
+    /// connection left, and after `apply_config` replaced the writer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dropping_the_collector_mid_read_still_saves_the_last_row() {
+        for (first, last) in [(1, 0), (1, 1), (3, 3), (1, 2)] {
+            let case = format!("{first} -> {last} connections");
+            let dir = TempDir::new();
+            let in_first_read = Arc::new(AtomicUsize::new(0));
+            let barrier: Barrier = Arc::default();
+            let pool = banto_storage::connect_sqlite_memory()
+                .await
+                .expect("connect sqlite memory");
+            let factory = gated_factory(&in_first_read, &barrier, &[], &[]);
+            let mut collector = Collector::start_with_client_factory(
+                n_conn_config(first),
+                dir.path(),
+                Arc::new(SystemClock),
+                EventSink::new(pool),
+                flush_only_on_stop(),
+                factory.clone(),
+            )
+            .await
+            .expect("start");
+            wait_in_first_read(&in_first_read, first).await;
+            if last == 0 {
+                // The removed connection may finish once it is told to stop.
+                arm_barrier(&collector, &barrier, &["conn:1".to_string()]);
+            }
+            if last != first {
+                let report = collector
+                    .apply_config(n_conn_config(last), factory)
+                    .await
+                    .expect("apply");
+                assert_eq!(report.writer_rotated, last > 0, "{case}");
+                wait_in_first_read(&in_first_read, last).await;
+            }
+            let writer = Arc::downgrade(&collector.writer_handle().borrow());
+            let status = collector.save_status_handle();
+
+            drop(collector);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            // Let every read finish.
+            let (_open, released) = watch::channel(1usize);
+            *barrier.lock().expect("barrier lock") = Some((released, 1));
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+            while status.live_savers() > 0 {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "{case}: still saving"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(writer.strong_count(), 0, "{case}: the writer is let go");
+            // Windows refuses to rename a file SQLite still has open.
+            for file in banto_tstore::list_data_files(dir.path()).expect("list data files") {
+                let moved = file.path.with_extension("moved");
+                std::fs::rename(&file.path, &moved).expect("the data file is closed");
+                std::fs::rename(&moved, &file.path).expect("rename back");
+            }
+            // Only the final flush can put them on disk.
+            let counts = value_rows_per_group(dir.path()).await;
+            for i in 1..=last {
+                let rows = counts.get(&format!("grp:{i}"));
+                assert_eq!(rows, Some(&1), "{case}: the last read of grp:{i}");
+            }
+            assert_eq!(status.snapshot(), SaveStatus::default(), "{case}");
+        }
+    }
+
+    /// `stop()` whose final flush fails returns the error, records the lost
+    /// rows and does **not** record `collection_stopped` - the soak report
+    /// takes that event as the proof that nothing was left unsaved.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_final_flush_leaves_no_collection_stopped() {
+        use sqlx::Connection;
+        let dir = TempDir::new();
+        let pool = banto_storage::connect_sqlite_memory()
+            .await
+            .expect("connect sqlite memory");
+        let events = EventSink::new(pool);
+        let mut rx = events.subscribe();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counted = reads.clone();
+        let collector = Collector::start_with_client_factory(
+            one_tag_config(),
+            dir.path(),
+            Arc::new(SystemClock),
+            events,
+            flush_only_on_stop(),
+            Arc::new(move |_: &str| {
+                Box::new(FakeClient {
+                    reads: counted.clone(),
+                }) as Box<dyn CollectClient>
+            }),
+        )
+        .await
+        .expect("start");
+        let file = banto_tstore::list_data_files(dir.path()).expect("list")[0]
+            .path
+            .clone();
+        let options = sqlx::sqlite::SqliteConnectOptions::new().filename(file);
+        let mut other = sqlx::SqliteConnection::connect_with(&options)
+            .await
+            .expect("connect");
+        sqlx::query(
+            "CREATE TRIGGER fail_insert BEFORE INSERT ON samples_1 \
+             BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END",
+        )
+        .execute(&mut other)
+        .await
+        .expect("trigger");
+        other.close().await.expect("close");
+        wait_for_reads(&reads, 2).await;
+
+        collector.stop().await.expect_err("the final flush fails");
+        let events = drain_events(&mut rx);
+        for (kind, expected) in [
+            (crate::event::EventKind::SaveDroppedEntered, 1),
+            (crate::event::EventKind::SaveDroppedCleared, 1),
+            (crate::event::EventKind::CollectionStopped, 0),
+        ] {
+            assert_eq!(count_kind(&events, kind), expected, "{kind:?}: {events:?}");
+        }
     }
 
     /// **#588 regression.** `stop()` must signal every task before it awaits
