@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { isLanExposure, opcUaStatusPill, validateOpcUaSettings } from './opcuaSettingsForm';
+import {
+	isLanExposure,
+	opcUaEndpointNote,
+	opcUaPlainLanWarning,
+	opcUaStatusPill,
+	validateOpcUaSettings
+} from './opcuaSettingsForm';
 import type { OpcUaSettings } from './opcuaSettingsAdmin';
 
 const defaults: OpcUaSettings = {
@@ -8,7 +14,10 @@ const defaults: OpcUaSettings = {
 	port: 4840,
 	endpointPath: '/',
 	namespaceUri: 'urn:banto:opcua:tags',
-	advertisedHost: null
+	advertisedHost: null,
+	secureEndpoint: true,
+	signOnlyEndpoint: false,
+	plainEndpoint: false
 };
 
 describe('OPC UA 設定フォーム', () => {
@@ -55,6 +64,36 @@ describe('OPC UA 設定フォーム', () => {
 		for (const namespaceUri of ['http://opcfoundation.org/UA/', 'urn:banto:opcua:server']) {
 			expect(validateOpcUaSettings({ ...defaults, namespaceUri })).toContain('Namespace URI');
 		}
+	});
+
+	it('有効なら暗号化か平文のどちらかを開き、署名だけは暗号化と一緒のときだけ（#1017）', () => {
+		const closed = { ...defaults, secureEndpoint: false };
+		expect(validateOpcUaSettings(closed)).toBeNull();
+		expect(validateOpcUaSettings({ ...closed, enabled: true })).toContain('少なくとも一方');
+		expect(validateOpcUaSettings({ ...closed, enabled: true, plainEndpoint: true })).toBeNull();
+		expect(validateOpcUaSettings({ ...defaults, enabled: true })).toBeNull();
+		expect(validateOpcUaSettings({ ...defaults, signOnlyEndpoint: true })).toBeNull();
+		expect(validateOpcUaSettings({ ...closed, signOnlyEndpoint: true })).toContain('署名だけ');
+	});
+
+	it('説明は今の選択に合わせる（#1017）', () => {
+		const secure = opcUaEndpointNote(defaults);
+		expect(secure).toContain('暗号化した接続を受けます');
+		expect(secure).toContain('信頼するまでつながりません');
+		expect(secure).toContain('平文の接続は受けません');
+		expect(opcUaEndpointNote({ ...defaults, signOnlyEndpoint: true })).toContain(
+			'署名だけの接続（値は暗号化されません）'
+		);
+		const plain = opcUaEndpointNote({ ...defaults, secureEndpoint: false, plainEndpoint: true });
+		expect(plain).toBe('平文・匿名の接続を受けます。認証も暗号化もありません。');
+		expect(opcUaEndpointNote({ ...defaults, secureEndpoint: false })).toContain('受けない設定');
+	});
+
+	it('LAN の警告は平文を開いているときだけ出す（#1017）', () => {
+		expect(opcUaPlainLanWarning(defaults, '0.0.0.0', 'hub.local')).toBeNull();
+		const plain = { ...defaults, plainEndpoint: true };
+		expect(opcUaPlainLanWarning(plain, '127.0.0.1', '')).toBeNull();
+		expect(opcUaPlainLanWarning(plain, '0.0.0.0', 'hub.local')).toContain('LAN への公開に注意');
 	});
 
 	it('非ループバック bind または公開ホストなら LAN 警告を出す', () => {

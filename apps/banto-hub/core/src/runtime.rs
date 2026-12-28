@@ -1161,12 +1161,26 @@ impl HubRuntime {
         grpc_server.apply(&grpc_settings).await;
         let opcua =
             crate::opcua::OpcUaPublisher::new(manager.clone(), opcua_pki_dir, opcua_profile);
-        let opcua_settings = settings.opcua_config().await.unwrap_or_else(|err| {
+        let opcua_settings = settings.opcua_config().await;
+        let opcua_settings_loaded = opcua_settings.is_ok();
+        let opcua_settings = opcua_settings.unwrap_or_else(|err| {
             log_err_line(&format!(
                 "banto-hub: OPC UA 設定の読み取りに失敗しました: {err}"
             ));
             crate::settings::OpcUaSettings::default()
         });
+        // #1017: エンドポイントの選択のキーが無い DB（更新の後の最初の起動）では、読んだ値を
+        // ここで 1 回だけ保存する。無効のまま更新した Hub で、後から有効にしたときに
+        // 「更新の前から有効」と読まれて平文が開かないようにする。管理 API を開く前なので
+        // 設定の保存とは重ならない。失敗しても読んだ値で続ける（次の起動でまた試す）。上の
+        // 読み取りに失敗したときは、既定値で決めてしまわないよう保存しない。
+        if opcua_settings_loaded {
+            if let Err(err) = settings.fix_opcua_endpoints(&opcua_settings).await {
+                log_err_line(&format!(
+                    "banto-hub: [WARN] OPC UA のエンドポイントの選択を保存できませんでした（読んだ値で続けます）: {err}"
+                ));
+            }
+        }
 
         // セキュリティヘッダー（banto #500）は最後（最外）に掛け、静的 UI・
         // `/api/*`・SSE・WebSocket の upgrade 応答のすべてに付ける（ヘッダーを
@@ -3342,6 +3356,100 @@ mod tests {
             .expect("shutdown");
     }
 
+    /// #1017: エンドポイントの選択のキーが無い DB は、更新の後の最初の起動で 1 回だけ保存
+    /// される。無効のまま更新した Hub は、後から有効にしても平文を開かない。更新の前から
+    /// 有効だった Hub は平文のまま続く。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn opcua_endpoint_choices_are_fixed_by_the_first_start_after_an_update() {
+        const KEYS: [&str; 3] = [
+            "opcua.secure_endpoint",
+            "opcua.sign_only_endpoint",
+            "opcua.plain_endpoint",
+        ];
+        for (was_enabled, first, enabled_after) in [
+            (false, ["true", "false", "false"], (true, false, false)),
+            (true, ["false", "false", "true"], (false, false, true)),
+        ] {
+            let dir = crate::test_support::TempDir::new("hub-runtime-opcua-endpoints");
+            let db_path = dir
+                .path()
+                .join("registry.sqlite3")
+                .to_string_lossy()
+                .into_owned();
+            let port = std::net::TcpListener::bind("127.0.0.1:0")
+                .expect("reserve OPC port")
+                .local_addr()
+                .expect("port")
+                .port();
+            let pool = init_db(&db_path).await.expect("init DB");
+            let settings = SettingsService::new(Db::Sqlite(pool.clone()));
+            settings
+                .set_many(&[
+                    ("opcua.enabled", if was_enabled { "true" } else { "false" }),
+                    ("opcua.port", port.to_string().as_str()),
+                ])
+                .await
+                .expect("settings of the previous version");
+            pool.close().await;
+
+            let start = || {
+                HubRuntime::start(HubConfig {
+                    drivers: crate::test_support::test_drivers(),
+                    db_path: db_path.clone(),
+                    port_override: Some(0),
+                    bind_override: Some("127.0.0.1".to_owned()),
+                    data_dir_override: Some(dir.path().join("data")),
+                    profile_id: "test-opcua-endpoints".to_owned(),
+                    host_kind: HubHostKind::Console,
+                    skip_profile_lock: true,
+                    default_tls: None,
+                })
+            };
+            let hub = start().await.expect("first start after the update");
+            assert_eq!(
+                hub.opcua.status().state,
+                if was_enabled {
+                    crate::opcua::OpcUaState::Running
+                } else {
+                    crate::opcua::OpcUaState::Stopped
+                }
+            );
+            hub.shutdown().await;
+
+            let pool = init_db(&db_path).await.expect("reopen DB");
+            let settings = SettingsService::new(Db::Sqlite(pool.clone()));
+            for (key, value) in KEYS.iter().zip(first) {
+                assert_eq!(
+                    settings.get(key).await.expect("get").as_deref(),
+                    Some(value),
+                    "{key}"
+                );
+            }
+            settings.set("opcua.enabled", "true").await.expect("enable");
+            pool.close().await;
+
+            let hub = start().await.expect("second start");
+            assert_eq!(hub.opcua.status().state, crate::opcua::OpcUaState::Running);
+            hub.shutdown().await;
+            let pool = init_db(&db_path).await.expect("reopen DB");
+            let config = SettingsService::new(Db::Sqlite(pool.clone()))
+                .opcua_config()
+                .await
+                .expect("settings");
+            assert!(config.enabled);
+            assert_eq!(
+                (
+                    config.secure_endpoint,
+                    config.sign_only_endpoint,
+                    config.plain_endpoint
+                ),
+                enabled_after,
+                "was_enabled={was_enabled}"
+            );
+            pool.close().await;
+        }
+    }
+
     /// OPC UA の管理 API の試験用: 生の HTTP/1.0 で 1 回呼び、状態と JSON を返す。
     async fn call_path(
         addr: std::net::SocketAddr,
@@ -3670,6 +3778,35 @@ mod tests {
             initial
         );
 
+        // #1017: エンドポイントの選択は必須（黙って既定で埋めない）。何も開かない設定も断る。
+        assert_eq!(initial["secureEndpoint"], true, "{initial}");
+        assert_eq!(initial["signOnlyEndpoint"], false, "{initial}");
+        assert_eq!(initial["plainEndpoint"], false, "{initial}");
+        let mut lacking = initial.clone();
+        lacking
+            .as_object_mut()
+            .expect("object")
+            .remove("plainEndpoint");
+        let mut closed = initial.clone();
+        closed["enabled"] = serde_json::json!(true);
+        closed["secureEndpoint"] = serde_json::json!(false);
+        for refused in [&lacking, &closed] {
+            assert_eq!(
+                call(
+                    addr,
+                    "reject missing or closed endpoints",
+                    "PUT",
+                    Some(token),
+                    Some(refused),
+                    Duration::from_secs(10),
+                )
+                .await
+                .0,
+                422,
+                "{refused}"
+            );
+        }
+
         let holder = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve OPC port");
         let opcua_port = holder.local_addr().expect("OPC port").port();
         drop(holder);
@@ -3874,6 +4011,8 @@ mod tests {
             .set_opcua_config(&crate::settings::OpcUaSettings {
                 enabled: true,
                 port: opcua_port,
+                secure_endpoint: false,
+                plain_endpoint: true,
                 ..Default::default()
             })
             .await
@@ -3934,7 +4073,7 @@ mod tests {
                 .await
                 .expect("connection timeout")
         );
-        // 開くのは None / Anonymous のエンドポイントだけ（署名・暗号化は Phase 3）。
+        // 平文だけの設定では、None / Anonymous のエンドポイントしか開かない。
         let endpoints = client
             .get_server_endpoints_from_url(endpoint.as_str())
             .await
@@ -4403,6 +4542,8 @@ mod tests {
             .set_opcua_config(&crate::settings::OpcUaSettings {
                 enabled: true,
                 port: opcua_port,
+                secure_endpoint: false,
+                plain_endpoint: true,
                 ..Default::default()
             })
             .await
@@ -4665,6 +4806,8 @@ mod tests {
             .set_opcua_config(&crate::settings::OpcUaSettings {
                 enabled: true,
                 port: opcua_port,
+                secure_endpoint: false,
+                plain_endpoint: true,
                 ..Default::default()
             })
             .await

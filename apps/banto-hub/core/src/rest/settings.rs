@@ -837,6 +837,18 @@ pub(crate) fn validate_opcua_settings(config: &crate::settings::OpcUaSettings) -
             "全インターフェース待受には公開ホストが必要です",
         );
     }
+    if config.enabled && !config.secure_endpoint && !config.plain_endpoint {
+        invalid(
+            "secureEndpoint",
+            "暗号化した接続と平文の接続の少なくとも一方を開いてください",
+        );
+    }
+    if config.sign_only_endpoint && !config.secure_endpoint {
+        invalid(
+            "signOnlyEndpoint",
+            "署名だけの接続は、暗号化した接続を開くときだけ選べます",
+        );
+    }
     errors
 }
 
@@ -879,7 +891,10 @@ async fn opcua_settings_put(
             Some(
                 json!({"enabled": config.enabled, "bind": config.bind, "port": config.port,
                 "endpointPath": config.endpoint_path, "namespaceUri": config.namespace_uri,
-                "advertisedHost": config.advertised_host}),
+                "advertisedHost": config.advertised_host,
+                "secureEndpoint": config.secure_endpoint,
+                "signOnlyEndpoint": config.sign_only_endpoint,
+                "plainEndpoint": config.plain_endpoint}),
             ),
         )
         .await;
@@ -971,6 +986,40 @@ mod opcua_settings_tests {
         assert!(validate_opcua_settings(&config)
             .iter()
             .any(|e| e.field == "advertisedHost"));
+    }
+
+    /// #1017: 有効なら暗号化か平文のどちらかを開く。署名だけは暗号化と一緒のときだけ。
+    #[test]
+    fn endpoint_choices_must_open_something_and_sign_only_needs_secure() {
+        for (enabled, secure, sign_only, plain, expected) in [
+            (true, true, false, false, vec![]),
+            (true, false, false, true, vec![]),
+            (true, true, true, true, vec![]),
+            (true, false, false, false, vec!["secureEndpoint"]),
+            (false, false, false, false, vec![]),
+            (true, false, true, true, vec!["signOnlyEndpoint"]),
+            (false, false, true, false, vec!["signOnlyEndpoint"]),
+            (
+                true,
+                false,
+                true,
+                false,
+                vec!["secureEndpoint", "signOnlyEndpoint"],
+            ),
+        ] {
+            let config = crate::settings::OpcUaSettings {
+                enabled,
+                secure_endpoint: secure,
+                sign_only_endpoint: sign_only,
+                plain_endpoint: plain,
+                ..Default::default()
+            };
+            let fields: Vec<_> = validate_opcua_settings(&config)
+                .into_iter()
+                .map(|e| e.field)
+                .collect();
+            assert_eq!(fields, expected, "{config:?}");
+        }
     }
 
     #[test]

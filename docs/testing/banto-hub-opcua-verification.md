@@ -44,7 +44,7 @@ Linux 専用の `.github/workflows/opcua-interop.yml` は Python 3.12 と固定 
    ```
 
 3. 実装済みのサービス登録コマンド `.\banto-hub.exe install` を管理者 PowerShell から実行する。登録コマンドを実行したシェルの環境が SCM に保存されるとは仮定しない。VM を再起動し、専用のシステム環境がサービスに渡ることを確認してから `Start-Service BantoHub` で開始する。
-4. 初回 setup を行い、その後 `[Environment]::SetEnvironmentVariable('BANTO_ALLOW_SETUP', $null, 'Machine')` で初回 setup 用の環境変数を削除して VM を再起動する。サービス起動後に管理者として login し、internal 数値タグを作って収集を開始し、試験用 API キーの `write:mem.<group>.<tag>` スコープで初期値を書き込む。REST 専用ビルドには UI がないため、UI で操作する場合は `embed-ui` を含む配布ビルドを使う。REST の OPC UA 設定で有効化し、bind は `127.0.0.1` にする。有効化の PUT は起動の完了を待たずに返るので、`GET /api/opcua-status` の `state` が `running` になる（`failed` なら `error` に理由が出る）のを確かめてから次へ進む。UI では設定画面の OPC UA の欄に同じ状態が出る。
+4. 初回 setup を行い、その後 `[Environment]::SetEnvironmentVariable('BANTO_ALLOW_SETUP', $null, 'Machine')` で初回 setup 用の環境変数を削除して VM を再起動する。サービス起動後に管理者として login し、internal 数値タグを作って収集を開始し、試験用 API キーの `write:mem.<group>.<tag>` スコープで初期値を書き込む。REST 専用ビルドには UI がないため、UI で操作する場合は `embed-ui` を含む配布ビルドを使う。REST の OPC UA 設定で有効化し、bind は `127.0.0.1`、`plainEndpoint` は `true` にする（2026-12-28 から、新しく有効にすると暗号化だけを開くため）。有効化の PUT は起動の完了を待たずに返るので、`GET /api/opcua-status` の `state` が `running` になる（`failed` なら `error` に理由が出る）のを確かめてから次へ進む。UI では設定画面の OPC UA の欄に同じ状態が出る。
 5. UaExpert から `opc.tcp://127.0.0.1:<設定ポート>/` へ接続する。Security Policy None、Anonymous を選び、`Objects/Banto/mem/<group>/<tag>` を開く。
 6. タグが数値 `Double` と Good status で読めることを確認する。REST から値を変更し、UaExpert の subscription が新値を通知すること、変更がない間の Read で SourceTimestamp が保持されることを確認する。UaExpert から値を書こうとしたとき拒否され、値が変わらないことを確認する。
 7. OPC UA 設定を確認してサービスを再起動し、同じ endpoint と NodeId で接続できることを確認する。試験後は `Stop-Service BantoHub`、`.\banto-hub.exe uninstall` の順で停止・登録解除し、試験 VM を破棄する。

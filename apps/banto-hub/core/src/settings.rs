@@ -107,6 +107,9 @@ const KEY_OPCUA_PORT: &str = "opcua.port";
 const KEY_OPCUA_ENDPOINT_PATH: &str = "opcua.endpoint_path";
 const KEY_OPCUA_NAMESPACE_URI: &str = "opcua.namespace_uri";
 const KEY_OPCUA_ADVERTISED_HOST: &str = "opcua.advertised_host";
+const KEY_OPCUA_SECURE_ENDPOINT: &str = "opcua.secure_endpoint";
+const KEY_OPCUA_SIGN_ONLY_ENDPOINT: &str = "opcua.sign_only_endpoint";
+const KEY_OPCUA_PLAIN_ENDPOINT: &str = "opcua.plain_endpoint";
 
 /// 保存されている保持期間（`retention.days`）の読み方。banto の
 /// `AuditSettings` と同じ約束（banto 側の同名の関数は非公開なので、ここに
@@ -332,7 +335,9 @@ impl Default for GrpcSettings {
     }
 }
 
-/// OPC UA は明示的に有効化するまで待受しない。Phase 2 は None/Anonymous 専用。
+/// OPC UA は明示的に有効化するまで待受しない。開くエンドポイントは 3 つの `*_endpoint` で
+/// 選ぶ（#1017、docs/hub/opcua-security-design.md §3.1）。既定は新しく有効にするときの値で、
+/// 暗号化したものだけを開く。`PUT` の本文では 3 つとも必須（既定で埋めない）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OpcUaSettings {
@@ -342,6 +347,13 @@ pub struct OpcUaSettings {
     pub endpoint_path: String,
     pub namespace_uri: String,
     pub advertised_host: Option<String>,
+    /// 署名と暗号化（SignAndEncrypt）のエンドポイントを開く。
+    pub secure_endpoint: bool,
+    /// 署名だけ（Sign）のエンドポイントも開く。値は暗号化されない。`secure_endpoint` の
+    /// ときだけ選べる。
+    pub sign_only_endpoint: bool,
+    /// 平文・匿名（SecurityPolicy None）のエンドポイントを開く。
+    pub plain_endpoint: bool,
 }
 
 impl Default for OpcUaSettings {
@@ -353,6 +365,9 @@ impl Default for OpcUaSettings {
             endpoint_path: "/".to_owned(),
             namespace_uri: "urn:banto:opcua:tags".to_owned(),
             advertised_host: None,
+            secure_endpoint: true,
+            sign_only_endpoint: false,
+            plain_endpoint: false,
         }
     }
 }
@@ -428,7 +443,18 @@ pub trait HubSettingsExt {
         config: &GrpcSettings,
     ) -> impl Future<Output = Result<(), BantoError>> + Send;
 
+    /// エンドポイントの選択（`opcua.*_endpoint`）のキーが無い DB（この選択を足す前の版の
+    /// もの）は、`opcua.enabled` が真なら「更新の前から」の平文だけ、そうでなければ
+    /// [`OpcUaSettings::default`] の値で、無いキーだけを補って読む（#1017）。読み方が後の
+    /// 有効化で変わらないよう、Hub の起動で [`Self::fix_opcua_endpoints`] が保存する。
     fn opcua_config(&self) -> impl Future<Output = Result<OpcUaSettings, BantoError>> + Send;
+    /// エンドポイントの選択のうち DB に無いキーだけを、`config`（[`Self::opcua_config`] で
+    /// 読んだ値）で 1 トランザクションで保存する。書いたら `true`、全部あれば何も書かずに
+    /// `false`。Hub の起動で、管理 API を開く前に呼ぶ。
+    fn fix_opcua_endpoints(
+        &self,
+        config: &OpcUaSettings,
+    ) -> impl Future<Output = Result<bool, BantoError>> + Send;
     fn set_opcua_config(
         &self,
         config: &OpcUaSettings,
@@ -594,11 +620,22 @@ impl HubSettingsExt for SettingsService {
 
     async fn opcua_config(&self) -> Result<OpcUaSettings, BantoError> {
         let defaults = OpcUaSettings::default();
+        let enabled = self
+            .get(KEY_OPCUA_ENABLED)
+            .await?
+            .is_some_and(|v| v == "true");
+        // キーが無いときの値。更新の前から有効なら、今の接続を切らないよう平文だけ。
+        let (secure, sign_only, plain) = if enabled {
+            (false, false, true)
+        } else {
+            (
+                defaults.secure_endpoint,
+                defaults.sign_only_endpoint,
+                defaults.plain_endpoint,
+            )
+        };
         Ok(OpcUaSettings {
-            enabled: self
-                .get(KEY_OPCUA_ENABLED)
-                .await?
-                .is_some_and(|v| v == "true"),
+            enabled,
             bind: self.get(KEY_OPCUA_BIND).await?.unwrap_or(defaults.bind),
             port: self
                 .get(KEY_OPCUA_PORT)
@@ -617,11 +654,38 @@ impl HubSettingsExt for SettingsService {
                 .get(KEY_OPCUA_ADVERTISED_HOST)
                 .await?
                 .filter(|v| !v.is_empty()),
+            secure_endpoint: self
+                .get(KEY_OPCUA_SECURE_ENDPOINT)
+                .await?
+                .map_or(secure, |v| v == "true"),
+            sign_only_endpoint: self
+                .get(KEY_OPCUA_SIGN_ONLY_ENDPOINT)
+                .await?
+                .map_or(sign_only, |v| v == "true"),
+            plain_endpoint: self
+                .get(KEY_OPCUA_PLAIN_ENDPOINT)
+                .await?
+                .map_or(plain, |v| v == "true"),
         })
+    }
+
+    async fn fix_opcua_endpoints(&self, config: &OpcUaSettings) -> Result<bool, BantoError> {
+        let mut missing = Vec::new();
+        for (key, value) in opcua_endpoint_pairs(config) {
+            if self.get(key).await?.is_none() {
+                missing.push((key, value));
+            }
+        }
+        if missing.is_empty() {
+            return Ok(false);
+        }
+        self.set_many(&missing).await?;
+        Ok(true)
     }
 
     async fn set_opcua_config(&self, config: &OpcUaSettings) -> Result<(), BantoError> {
         let port = config.port.to_string();
+        let [secure, sign_only, plain] = opcua_endpoint_pairs(config);
         self.set_many(&[
             (
                 KEY_OPCUA_ENABLED,
@@ -635,9 +699,25 @@ impl HubSettingsExt for SettingsService {
                 KEY_OPCUA_ADVERTISED_HOST,
                 config.advertised_host.as_deref().unwrap_or(""),
             ),
+            secure,
+            sign_only,
+            plain,
         ])
         .await
     }
+}
+
+/// OPC UA のエンドポイントの選択の、保存するキーと値。
+fn opcua_endpoint_pairs(config: &OpcUaSettings) -> [(&'static str, &'static str); 3] {
+    let text = |on: bool| if on { "true" } else { "false" };
+    [
+        (KEY_OPCUA_SECURE_ENDPOINT, text(config.secure_endpoint)),
+        (
+            KEY_OPCUA_SIGN_ONLY_ENDPOINT,
+            text(config.sign_only_endpoint),
+        ),
+        (KEY_OPCUA_PLAIN_ENDPOINT, text(config.plain_endpoint)),
+    ]
 }
 
 #[cfg(test)]
@@ -670,9 +750,92 @@ mod tests {
             endpoint_path: "/line".to_owned(),
             namespace_uri: "urn:site:tags".to_owned(),
             advertised_host: Some("opcua.example.local".to_owned()),
+            secure_endpoint: true,
+            sign_only_endpoint: true,
+            plain_endpoint: true,
         };
         svc.set_opcua_config(&config).await.expect("save");
         assert_eq!(svc.opcua_config().await.expect("load"), config);
+    }
+
+    /// `(secure, sign_only, plain)`。
+    fn endpoints(config: &OpcUaSettings) -> (bool, bool, bool) {
+        (
+            config.secure_endpoint,
+            config.sign_only_endpoint,
+            config.plain_endpoint,
+        )
+    }
+
+    /// #1017: 更新の前から有効だった DB は平文だけ、無効・キー無しの DB は暗号化だけで読む。
+    #[tokio::test]
+    async fn opcua_endpoints_without_keys_follow_the_enabled_flag() {
+        for (enabled, expected) in [
+            (Some("true"), (false, false, true)),
+            (Some("false"), (true, false, false)),
+            (None, (true, false, false)),
+        ] {
+            let svc = service().await;
+            if let Some(enabled) = enabled {
+                svc.set(KEY_OPCUA_ENABLED, enabled).await.unwrap();
+            }
+            let config = svc.opcua_config().await.unwrap();
+            assert_eq!(endpoints(&config), expected, "{enabled:?}");
+            assert!(svc.fix_opcua_endpoints(&config).await.unwrap());
+            assert_eq!(svc.opcua_config().await.unwrap(), config, "{enabled:?}");
+            assert!(
+                !svc.fix_opcua_endpoints(&config).await.unwrap(),
+                "2 回目は書かない"
+            );
+        }
+    }
+
+    /// #1017: 無効のまま更新 → 起動で保存 → 有効にしても「更新の前から」とは読まない。
+    #[tokio::test]
+    async fn opcua_endpoints_fixed_while_disabled_survive_enabling() {
+        let svc = service().await;
+        svc.set(KEY_OPCUA_ENABLED, "false").await.unwrap();
+        let config = svc.opcua_config().await.unwrap();
+        assert!(svc.fix_opcua_endpoints(&config).await.unwrap());
+        svc.set(KEY_OPCUA_ENABLED, "true").await.unwrap();
+        let enabled = svc.opcua_config().await.unwrap();
+        assert!(enabled.enabled);
+        assert_eq!(endpoints(&enabled), (true, false, false));
+    }
+
+    /// #1017: 一部のキーだけ無いときは、無いものだけを補い、あるものは書き換えない。
+    #[tokio::test]
+    async fn opcua_endpoints_fill_only_the_missing_keys() {
+        let svc = service().await;
+        svc.set(KEY_OPCUA_ENABLED, "true").await.unwrap();
+        svc.set(KEY_OPCUA_SECURE_ENDPOINT, "true").await.unwrap();
+        let config = svc.opcua_config().await.unwrap();
+        assert_eq!(endpoints(&config), (true, false, true));
+        let stale = OpcUaSettings {
+            secure_endpoint: false,
+            ..config.clone()
+        };
+        assert!(svc.fix_opcua_endpoints(&stale).await.unwrap());
+        assert_eq!(svc.opcua_config().await.unwrap(), config);
+        assert_eq!(
+            svc.get(KEY_OPCUA_PLAIN_ENDPOINT).await.unwrap().as_deref(),
+            Some("true")
+        );
+    }
+
+    /// #1017: 保存の本文に 3 つの選択のどれかが無ければ断る（既定で埋めない）。
+    #[test]
+    fn opcua_endpoints_are_required_in_the_body() {
+        let body = serde_json::to_value(OpcUaSettings::default()).unwrap();
+        assert!(serde_json::from_value::<OpcUaSettings>(body.clone()).is_ok());
+        for key in ["secureEndpoint", "signOnlyEndpoint", "plainEndpoint"] {
+            let mut lacking = body.clone();
+            assert!(lacking.as_object_mut().unwrap().remove(key).is_some());
+            assert!(
+                serde_json::from_value::<OpcUaSettings>(lacking).is_err(),
+                "{key}"
+            );
+        }
     }
 
     #[tokio::test]

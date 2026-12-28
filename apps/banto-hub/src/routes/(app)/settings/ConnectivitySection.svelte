@@ -31,12 +31,16 @@
 		getOpcUaSettings,
 		getOpcUaStatus,
 		saveOpcUaSettings,
+		type OpcUaSettings,
 		type OpcUaStatus
 	} from '#lib/banto/opcuaSettingsAdmin.js';
 	import {
 		isLanExposure,
+		opcUaEndpointNote,
+		opcUaPlainLanWarning,
 		opcUaStatusPill,
-		validateOpcUaSettings
+		validateOpcUaSettings,
+		type OpcUaEndpoints
 	} from '#lib/banto/opcuaSettingsForm.js';
 	import { OpcUaStatusPoller } from '#lib/banto/opcuaStatusPoller.js';
 	import { toastStore } from '#lib/toast.svelte.js';
@@ -164,6 +168,15 @@
 	let opcUaEndpointPath = $state('/');
 	let opcUaNamespaceUri = $state('urn:banto:opcua:tags');
 	let opcUaAdvertisedHost = $state('');
+	// どの接続を受けるか（#1017）。選ぶ画面は後の段で作る。読んだ値を保って、保存でそのまま送る。
+	let opcUaEndpoints: OpcUaEndpoints = $state({
+		secureEndpoint: true,
+		signOnlyEndpoint: false,
+		plainEndpoint: false
+	});
+	const opcUaLanWarning = $derived(
+		opcUaPlainLanWarning(opcUaEndpoints, opcUaBind, opcUaAdvertisedHost)
+	);
 	const opcUaLanExposure = $derived(isLanExposure(opcUaBind, opcUaAdvertisedHost));
 
 	/*
@@ -232,14 +245,7 @@
 		}
 	}
 
-	function applyOpcUaSettings(settings: {
-		enabled: boolean;
-		bind: string;
-		port: number;
-		endpointPath: string;
-		namespaceUri: string;
-		advertisedHost: string | null;
-	}): void {
+	function applyOpcUaSettings(settings: OpcUaSettings): void {
 		opcUaEnabled = settings.enabled;
 		opcUaSavedEnabled = settings.enabled;
 		opcUaBind = settings.bind;
@@ -247,6 +253,11 @@
 		opcUaEndpointPath = settings.endpointPath;
 		opcUaNamespaceUri = settings.namespaceUri;
 		opcUaAdvertisedHost = settings.advertisedHost ?? '';
+		opcUaEndpoints = {
+			secureEndpoint: settings.secureEndpoint,
+			signOnlyEndpoint: settings.signOnlyEndpoint,
+			plainEndpoint: settings.plainEndpoint
+		};
 	}
 
 	async function submitOpcUaSettings(event: SubmitEvent): Promise<void> {
@@ -258,7 +269,8 @@
 			port: opcUaPort,
 			endpointPath: opcUaEndpointPath.trim(),
 			namespaceUri: opcUaNamespaceUri.trim(),
-			advertisedHost: opcUaAdvertisedHost.trim() || null
+			advertisedHost: opcUaAdvertisedHost.trim() || null,
+			...opcUaEndpoints
 		};
 		const validationError = validateOpcUaSettings(input);
 		if (validationError) {
@@ -487,15 +499,12 @@
 					0.0.0.0 または :: で待ち受ける場合は、クライアントが接続するホスト名または IP
 					アドレスを入力してください。ポートや URL は不要です。
 				</p>
-				{#if opcUaLanExposure}
-					<p class="error" role="alert">
-						LAN への公開に注意: この OPC UA サーバーは SecurityPolicy None / Anonymous
-						のみです。認証・暗号化なしでタグ値が読めるため、信頼できる閉域網でのみ有効にしてください。
-					</p>
-				{:else}
-					<p class="note">
-						SecurityPolicy None / Anonymous のみ対応します。既定ではこの PC からのみ接続できます。
-					</p>
+				<p class="note">
+					{opcUaEndpointNote(opcUaEndpoints)}
+					{#if !opcUaLanExposure}この PC からのみ接続できます。{/if}
+				</p>
+				{#if opcUaLanWarning}
+					<p class="error" role="alert">{opcUaLanWarning}</p>
 				{/if}
 				{#if opcUaError}
 					<p class="error" role="alert">{opcUaError}</p>

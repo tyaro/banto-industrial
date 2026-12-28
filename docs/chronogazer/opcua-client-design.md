@@ -116,7 +116,7 @@ ChronoGazer（記録計）が、Hub にも他社の OPC UA サーバーにも、
 | 品質・時刻   | Good / Stale→UncertainLastUsableValue / Bad。SourceTimestamp は Good なら採取の時刻、Stale・Bad なら品質が変わった時刻                                                                                                                                                      | 足りる。記録の時刻は §3.5                                                                                                                                                     |
 | 購読         | Subscription・MonitoredItem あり。Hub の側は 250 ms ごとに照合して、変わったときだけ通知                                                                                                                                                                                    | 使える（§3.7）                                                                                                                                                                |
 | HistoryRead  | 無い                                                                                                                                                                                                                                                                        | 要らない（履歴は ChronoGazer が持つ）                                                                                                                                         |
-| セキュリティ | **SecurityPolicy None・Anonymous のエンドポイントだけを開く**（banto-opcua v0.3.4）。クライアントの証明書は `pki_dir` の信頼の一覧で判断する                                                                                                                                | 別の機械から使うには banto-opcua#54 が要る（§5）                                                                                                                              |
+| セキュリティ | 開くエンドポイントを設定で選ぶ（2026-12-28、#1017）。**新しく有効にすると暗号化だけ、更新の前から有効なら平文・匿名だけ**。クライアントの証明書は `pki_dir` の信頼の一覧で判断する                                                                                          | ChronoGazer は平文・匿名だけなので、Hub で `plainEndpoint` を開く（[opcua-security-design.md](../hub/opcua-security-design.md)）                                              |
 
 ## 3. OPC UA のドライバの作り
 
@@ -254,7 +254,7 @@ Uncertain（Stale）と SourceTimestamp をドライバから渡すために、`
 ## 5. セキュリティ
 
 - **最初は SecurityPolicy None・Anonymous だけ**（#678、ADR-0005）。値は平文で流れ、相手のサーバーが本物かも確かめない。接続の画面に「平文・匿名」を出す。ChronoGazer は書かないので、改ざんされても機器へ書くことは無いが、偽のサーバーにつながると偽の値を記録する。
-- Hub の OPC UA サーバーも None・Anonymous だけで、クライアントを選ばない。LAN へ出すと、同じ LAN の誰でも Hub の全部のタグを読める（読み取り専用なので書かれはしない）。
+- Hub の OPC UA サーバーの平文のエンドポイント（None・Anonymous。2026-12-28 から設定で選ぶ、#1017）は、クライアントを選ばない。LAN へ出すと、同じ LAN の誰でも Hub の全部のタグを読める（読み取り専用なので書かれはしない）。
 - **LAN の別の機械の Hub・他社のサーバーに安全につなぐには、banto-opcua#54**（SecurityPolicy・署名と暗号化・UserName・証明書の信頼の一覧をサーバーとクライアントに）が要る。入ったら、クライアントの証明書・相手のサーバーの証明書の信頼・資格情報の保存を、#1017 の証明書・Trust の管理と同じ考え方で Hub と ChronoGazer の両方に作る（#678 の 2026-11-17 のコメント）。資格情報（UserName のパスワード）は `secret_keys` にして、今の接続の秘密と同じく封印して DB に置く（`plc_connection_secrets`）。
 - Phase 3 で暗号化を入れると RUSTSEC-2023-0071（RSA）にクライアントも当たる（ADR-0005 の帰結、`deny.toml` の例外の期限 2027-01-15）。
 - **#54 までの推奨の構成**（§7 の 9）:
