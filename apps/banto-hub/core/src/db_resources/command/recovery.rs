@@ -80,11 +80,6 @@ async fn write(manager: &CollectorManager, state: &mut CommandState) -> Result<R
         event.save(&mut tx).await?
     }
     let (pending, unresolved) = unfinished(&mut tx).await?;
-    let resume = state.resume_after_failure && state.auto_resume;
-    // 起動時の判定と同じく、調査を閉じただけで戻らないように印も外す。
-    if resume && (unresolved != 0 || manager.command_halted.load(Ordering::SeqCst)) {
-        state.stop_for_review()
-    }
     // 停止を書き残していなければ、DB の印は最後に保存できた値。起動時に読めなかった場合に
     // 備えて読み直す。今回戻すかどうか（`resume`）には使わない。
     let mut stored = None;
@@ -94,6 +89,13 @@ async fn write(manager: &CollectorManager, state: &mut CommandState) -> Result<R
                 .fetch_one(&mut *tx)
                 .await?,
         );
+    }
+    let resume = state.resume_after_failure && state.auto_resume;
+    // 起動時の判定と同じく、調査を閉じただけで戻らないように印も外す。
+    if (state.auto_resume || stored == Some(true))
+        && (unresolved != 0 || manager.command_halted.load(Ordering::SeqCst))
+    {
+        state.stop_for_review()
     }
     let outcome = if state.stop_unsaved {
         sqlx::query("UPDATE hub_db_command_control SET enabled=0,auto_resume=0")
@@ -124,7 +126,8 @@ async fn write(manager: &CollectorManager, state: &mut CommandState) -> Result<R
         }
     };
     tx.commit().await?;
-    if let Some(stored) = stored {
+    // 上で止めたときは、読み直した印（外す前の値）をメモリへ戻さない。
+    if let Some(stored) = stored.filter(|_| !state.stop_unsaved) {
         state.auto_resume = stored;
     }
     Ok(outcome)

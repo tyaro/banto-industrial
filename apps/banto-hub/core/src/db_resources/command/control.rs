@@ -587,7 +587,7 @@ pub(crate) async fn close_investigation(
     id: i64,
     input: ResolutionInput,
 ) -> Result<Value, Error> {
-    let state = manager.command_state.lock().await;
+    let mut state = manager.command_state.lock().await;
     if state.enabled || state.in_flight != 0 || !input.transactions_ended {
         return Err(Error::Conflict);
     }
@@ -621,6 +621,12 @@ pub(crate) async fn close_investigation(
             "保存判定と照合区分、根拠を確認してください".into(),
         ));
     }
+    // 復旧や起動時の判定が調査を見る前に閉じると、印が残って再起動で受付が戻るので、
+    // ここでも外す。
+    state.stop_for_review();
+    sqlx::query("UPDATE hub_db_command_control SET enabled=0,auto_resume=0")
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("UPDATE hub_db_investigations SET closed_at=datetime('now'),closed_by=?,resolution=?,comparison=?,evidence=? WHERE id=?")
         .bind(actor).bind(input.resolution).bind(input.comparison).bind(input.evidence).bind(id).execute(&mut *tx).await?;
     sqlx::query("UPDATE hub_db_audit SET held=0,closed_at=datetime('now') WHERE id=?")
@@ -638,6 +644,7 @@ pub(crate) async fn close_investigation(
     )
     .await?;
     tx.commit().await?;
+    state.stop_saved();
     drop(state);
     command_status(manager).await
 }

@@ -1324,6 +1324,92 @@ async fn a_startup_failure_clears_but_does_not_resume() {
     }
 }
 
+/// 調査中の案件があり、DB の印が残ったまま、起動時の印の読取りだけが失敗した状態。
+async fn marked_with_open_case() -> (Arc<CollectorManager>, Command, i64) {
+    let (m, c) = setup_automatic().await;
+    let db = m.pool();
+    sqlx::raw_sql(
+        "INSERT INTO hub_db_audit(category,actor,action,correlation_id,result,held)
+            VALUES('command','admin','external_report','batch-1','unknown',1);
+         INSERT INTO hub_db_investigations(audit_id,correlation_id,opened_by)
+            SELECT max(id),'batch-1','admin' FROM hub_db_audit",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let case = sqlx::query_scalar("SELECT max(id) FROM hub_db_investigations")
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    recover_commands(&db).await.unwrap();
+    let m = manager(db.clone());
+    sqlx::raw_sql("ALTER TABLE hub_db_command_control RENAME TO hidden")
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(resume_commands_at_startup(&m).await, Err(Error::Storage));
+    sqlx::raw_sql("ALTER TABLE hidden RENAME TO hub_db_command_control")
+        .execute(&db)
+        .await
+        .unwrap();
+    assert!(saved_mark(&m).await);
+    (m, c, case)
+}
+
+#[tokio::test]
+async fn an_open_case_never_leaves_the_mark_to_resume() {
+    for close_first in [false, true] {
+        let (m, c, case) = marked_with_open_case().await;
+        let close = || close_investigation(&m, "admin", case, resolution(false));
+        if close_first {
+            close().await.unwrap();
+            assert!(!saved_mark(&m).await);
+        }
+        assert_eq!(recover_acceptance(&m).await, Recovery::Saved);
+        expect_stopped_without_mark(&m, &c).await;
+        assert!(!saved_mark(&m).await);
+        assert_eq!(command_status(&m).await.unwrap()["stopUnsaved"], false);
+        if !close_first {
+            assert_eq!(hub_actions(&m).await, ["command_stop"]);
+            close().await.unwrap();
+        }
+        let (m, resumed) = restart(&m).await;
+        assert_eq!(resumed, Ok(false));
+        expect_stopped_without_mark(&m, &c).await;
+        resume(&m).await.unwrap();
+        begin(&m, &c, "batch-2").await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_refused_close_changes_nothing_and_a_failed_one_still_clears_the_mark() {
+    let (m, c, case) = marked_with_open_case().await;
+    let db = m.pool();
+    let mut invalid = resolution(false);
+    invalid.comparison = "other".into();
+    assert!(matches!(
+        close_investigation(&m, "admin", case, invalid).await,
+        Err(Error::Invalid(_))
+    ));
+    assert_eq!(
+        close_investigation(&m, "admin", case + 1, resolution(false)).await,
+        Err(Error::NotFound)
+    );
+    assert!(saved_mark(&m).await);
+    assert_eq!(command_status(&m).await.unwrap()["stopUnsaved"], false);
+    break_audit(&db).await;
+    assert_eq!(
+        close_investigation(&m, "admin", case, resolution(false)).await,
+        Err(Error::Storage)
+    );
+    assert_eq!(command_status(&m).await.unwrap()["stopUnsaved"], true);
+    fix_audit(&db).await;
+    assert_eq!(recover_acceptance(&m).await, Recovery::Saved);
+    expect_stopped_without_mark(&m, &c).await;
+    assert!(!saved_mark(&m).await);
+    assert_eq!(command_status(&m).await.unwrap()["stopUnsaved"], false);
+}
+
 #[tokio::test]
 async fn a_failed_resume_does_not_leave_the_mark() {
     for auto_resume in [false, true] {
