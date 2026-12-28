@@ -373,6 +373,7 @@ pub(crate) fn fatal_of_connect(error: &Error) -> FatalError {
         | Error::UserRejected(_)
         | Error::ServerCertificateUntrusted { .. }
         | Error::ServerCertificateInvalid { .. }
+        | Error::ServerCertificateMismatch { .. }
         | Error::ClientCertificateRejected(_) => FatalError::InvalidConfig(text),
         _ => FatalError::Io(text),
     }

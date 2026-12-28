@@ -40,9 +40,10 @@
 //!
 //! banto-opcua の `ServerConfig::with_pki_dir`（banto-opcua#23）に、profile の保護された
 //! データの下の置き場（[`crate::opcua_pki::pki_dir`]）を渡す。鍵と証明書は初回だけ作り、
-//! 次の起動からは再利用する（以前は起動のたびに一時 PKI で作っていた）。banto-opcua v0.3.4 では、
-//! ApplicationUri・公開ホスト・bind（未指定でないとき）・有効期間が今の設定と合わないと、
-//! 起動時に作り直す（拇印が変わるので、相手は信頼し直す）。
+//! 次の起動からは再利用する（以前は起動のたびに一時 PKI で作っていた）。banto-opcua v0.4.0 では、
+//! ApplicationUri・公開ホスト・bind（未指定でないとき）が今の設定と合わないと、
+//! 起動時に作り直す（拇印が変わるので、相手は信頼し直す）。有効期間の外では作り直さず、
+//! 警告を出してそのまま使う（時計が狂って起動しても拇印を変えない）。
 //! - 本番の starter は、blocking 用のスレッドで**鍵を作る・読む前に**
 //!   [`crate::opcua_pki::prepare`] で置き場を用意して ACL を許可リストで確かめ、断られたら
 //!   起動しない（`failed` と理由）。
@@ -67,8 +68,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use banto_collect::Quality;
 use banto_opcua_server::model::{
-    publish_data_type, DataType, EngineeringUnits, EuRange, MetadataError, Quality as UaQuality,
-    SampleTimestamps, SecurityPolicy, TagMetadata, TagType, ValueScaling,
+    publish_data_type, DataType, EngineeringUnits, EuRange, MessageSecurityMode, MetadataError,
+    Quality as UaQuality, SampleTimestamps, SecurityPolicy, TagMetadata, TagType, ValueScaling,
 };
 use banto_opcua_server::{Error as UaError, OpcUaServer, RunningServer, ServerConfig, TagReading};
 use futures_util::future::{BoxFuture, FutureExt};
@@ -502,6 +503,7 @@ impl OpcUaPublisher {
                 return;
             }
         }
+        let opened = describe_endpoints(&config);
         let result = (self.starter)(config).await;
         let mut inner = self.inner.lock().await;
         if inner.stopping || inner.generation != generation {
@@ -528,7 +530,7 @@ impl OpcUaPublisher {
             }
         };
         log_err_line(&format!(
-            "banto-hub: OPC UA endpoint {} (SecurityPolicy None / Anonymous; LAN 公開は機密保護なし)",
+            "banto-hub: OPC UA endpoint {}（{opened}）",
             server.endpoint()
         ));
         self.status.send_replace(OpcUaStatus::running(
@@ -780,14 +782,28 @@ fn server_config(
         .with_endpoint_path(&settings.endpoint_path)
         .with_namespace_uri(&settings.namespace_uri)
         .with_sample_tags(false)
-        // banto-opcua v0.3 以降の既定は署名・暗号化のエンドポイントだけ。今の公開（None /
-        // Anonymous、tag-server-design §5.5）を保つため None を開き（#1332）、署名・暗号化の
-        // ポリシーは空にして None だけにする。信頼の一覧の画面が無い今は、暗号化の
-        // エンドポイントでつなげるクライアントがおらず、未認証の相手の証明書が `rejected/` に
-        // 上限なく溜まるだけになる。画面の文言（SecurityPolicy None / Anonymous のみ）とも
-        // 合わせる。開くのは Phase 3（#1324 の段 7）。
-        .with_none_endpoint(true)
-        .with_security_policies(Vec::<SecurityPolicy>::new());
+        // 開くのは設定で選んだエンドポイントだけ（#1017、opcua-security-design §3.1）。
+        // 方式は土台の既定に任せずに並べる（土台が方式を足しても、確かめるまで開かない）。
+        // 暗号化した接続と署名だけの接続は、相手の証明書が信頼の一覧にあるときだけ通る。
+        // 知らない相手の証明書は断って `rejected/` に置く（上限は banto-opcua が保存の前に見る）。
+        .with_none_endpoint(settings.plain_endpoint)
+        .with_security_policies(if settings.secure_endpoint {
+            vec![
+                SecurityPolicy::Basic256Sha256,
+                SecurityPolicy::Aes128Sha256RsaOaep,
+                SecurityPolicy::Aes256Sha256RsaPss,
+            ]
+        } else {
+            Vec::new()
+        })
+        .with_security_modes(if settings.sign_only_endpoint {
+            vec![
+                MessageSecurityMode::SignAndEncrypt,
+                MessageSecurityMode::Sign,
+            ]
+        } else {
+            vec![MessageSecurityMode::SignAndEncrypt]
+        });
     if let Some(host) = &settings.advertised_host {
         config = config.with_advertised_host(host);
     }
@@ -795,6 +811,24 @@ fn server_config(
         config = config.with_pki_dir(dir);
     }
     Ok(config)
+}
+
+/// 起動のログに出す、開くエンドポイントの種類。
+fn describe_endpoints(config: &ServerConfig) -> String {
+    let mut kinds = Vec::new();
+    if !config.security_policies.is_empty() {
+        for mode in &config.security_modes {
+            kinds.push(match mode {
+                MessageSecurityMode::SignAndEncrypt => "署名と暗号化",
+                MessageSecurityMode::Sign => "署名だけ・値は暗号化なし",
+                MessageSecurityMode::None => "保護なし",
+            });
+        }
+    }
+    if config.none_endpoint {
+        kinds.push("平文・匿名（LAN に出すと誰でも値を読める）");
+    }
+    kinds.join(" / ")
 }
 
 /// 公開する DataType（banto-opcua ADR-0007、#1324 段 2）。bit は Boolean。数値は、値が
@@ -884,7 +918,8 @@ fn tag_reading(data_type: DataType, view: CurrentView) -> TagReading {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use banto_opcua_server::model::MappedValue;
+    use banto_opcua_client::{ClientConfig, Error as ClientError, OpcUaClient, ReconnectPolicy};
+    use banto_opcua_server::{model::MappedValue, TrustList, TrustState};
 
     use tokio::sync::{mpsc, oneshot};
 
@@ -941,10 +976,13 @@ mod tests {
             .port()
     }
 
+    /// 有効・平文だけ（更新の前から有効だった Hub と同じ構成）。
     fn enabled(port: u16) -> OpcUaSettings {
         OpcUaSettings {
             enabled: true,
             port,
+            secure_endpoint: false,
+            plain_endpoint: true,
             ..Default::default()
         }
     }
@@ -1259,6 +1297,15 @@ mod tests {
         drop(held);
         assert!(manager.detached().wait(Duration::from_secs(5)).await);
         assert!(audited().await, "audited after the request was dropped");
+        let detail: String =
+            sqlx::query_scalar("SELECT detail FROM audit_log WHERE resource = 'opcua_settings'")
+                .fetch_one(&pool)
+                .await
+                .expect("audit detail");
+        let detail: serde_json::Value = serde_json::from_str(&detail).expect("JSON detail");
+        assert_eq!(detail["secureEndpoint"], false, "{detail}");
+        assert_eq!(detail["signOnlyEndpoint"], false, "{detail}");
+        assert_eq!(detail["plainEndpoint"], true, "{detail}");
     }
 
     /// #634: 鍵と証明書の置き場を渡すと、2 回目の起動は同じ鍵と証明書を再利用する
@@ -1290,9 +1337,307 @@ mod tests {
         publisher.shutdown().await;
     }
 
+    /// 暗号化したエンドポイントを開く設定（新しく有効にするときの既定）。
+    fn secure_only(port: u16) -> OpcUaSettings {
+        OpcUaSettings {
+            enabled: true,
+            port,
+            ..Default::default()
+        }
+    }
+
+    /// 開くエンドポイントの (SecurityPolicy, MessageSecurityMode) の一覧（GetEndpoints）。
+    async fn advertised(
+        endpoint: &str,
+    ) -> std::collections::BTreeSet<(SecurityPolicy, MessageSecurityMode)> {
+        let listed = OpcUaClient::endpoints(&ClientConfig::new(endpoint))
+            .await
+            .expect("GetEndpoints");
+        let set: std::collections::BTreeSet<_> = listed
+            .iter()
+            .map(|e| {
+                (
+                    e.security_policy.expect("known policy"),
+                    e.security_mode.expect("known mode"),
+                )
+            })
+            .collect();
+        assert_eq!(set.len(), listed.len(), "重複が無い: {listed:?}");
+        set
+    }
+
+    /// 3 つの方式を `modes` で開き、`plain` なら平文も足した一覧。
+    fn expected_endpoints(
+        modes: &[MessageSecurityMode],
+        plain: bool,
+    ) -> std::collections::BTreeSet<(SecurityPolicy, MessageSecurityMode)> {
+        let mut set = std::collections::BTreeSet::new();
+        for policy in [
+            SecurityPolicy::Basic256Sha256,
+            SecurityPolicy::Aes128Sha256RsaOaep,
+            SecurityPolicy::Aes256Sha256RsaPss,
+        ] {
+            set.extend(modes.iter().map(|mode| (policy, *mode)));
+        }
+        if plain {
+            set.insert((SecurityPolicy::None, MessageSecurityMode::None));
+        }
+        set
+    }
+
+    /// `pki` の鍵を使うクライアント。サーバーの証明書は [`trust_server`] で前もって信頼する。
+    fn client_config(
+        endpoint: &str,
+        pki: &std::path::Path,
+        policy: SecurityPolicy,
+        mode: MessageSecurityMode,
+    ) -> ClientConfig {
+        ClientConfig::new(endpoint)
+            .with_security(policy, mode)
+            .with_pki_dir(pki)
+            .with_application("banto-hub-opcua-secure-test", "urn:banto:hub:opcua:secure")
+            .with_reconnect(ReconnectPolicy::Disabled)
+    }
+
+    /// 起動済みのサーバー（置き場 `server_pki`）の証明書を、クライアントの一覧で信頼する。
+    fn trust_server(client_pki: &std::path::Path, server_pki: &std::path::Path) {
+        let der = std::fs::read(server_pki.join("own").join("cert.der")).expect("server DER");
+        TrustList::new(client_pki)
+            .add_trusted(&der)
+            .expect("trust the server");
+    }
+
+    /// #1017: 設定の選択と、開くエンドポイントの対応。
+    #[test]
+    fn server_config_opens_only_the_chosen_endpoints() {
+        use MessageSecurityMode::{Sign, SignAndEncrypt};
+        for (secure, sign_only, plain, policies, modes) in [
+            (true, false, false, 3, vec![SignAndEncrypt]),
+            (true, true, false, 3, vec![SignAndEncrypt, Sign]),
+            (true, false, true, 3, vec![SignAndEncrypt]),
+            (true, true, true, 3, vec![SignAndEncrypt, Sign]),
+            (false, false, true, 0, vec![SignAndEncrypt]),
+        ] {
+            let settings = OpcUaSettings {
+                enabled: true,
+                secure_endpoint: secure,
+                sign_only_endpoint: sign_only,
+                plain_endpoint: plain,
+                ..Default::default()
+            };
+            let config = server_config(&settings, None).expect("valid");
+            assert_eq!(config.security_policies.len(), policies, "{settings:?}");
+            assert_eq!(config.security_modes, modes, "{settings:?}");
+            assert_eq!(config.none_endpoint, plain, "{settings:?}");
+            assert!(!config.trust_all_client_certificates);
+        }
+        for (secure, sign_only, plain) in [(false, false, false), (false, true, true)] {
+            let settings = OpcUaSettings {
+                enabled: true,
+                secure_endpoint: secure,
+                sign_only_endpoint: sign_only,
+                plain_endpoint: plain,
+                ..Default::default()
+            };
+            assert!(server_config(&settings, None).is_err(), "{settings:?}");
+        }
+    }
+
+    /// #1017: 平文だけの設定は今までどおり、平文・匿名のエンドポイントだけを開いて読める。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn plain_only_opens_the_anonymous_endpoint_alone() {
+        let publisher = publisher_with(real_starter(None)).await;
+        publisher.apply(&enabled(free_port())).await;
+        let running = wait_state(&publisher, OpcUaState::Running).await;
+        let endpoint = running.endpoint.expect("endpoint");
+        assert_eq!(advertised(&endpoint).await, expected_endpoints(&[], true));
+        let client = OpcUaClient::connect(&endpoint).await.expect("plain");
+        assert_eq!(client.read_server_state().await.expect("read"), 0);
+        client.disconnect().await.expect("disconnect");
+        publisher.shutdown().await;
+    }
+
+    /// #1017: 既定（暗号化だけ）では平文でも署名だけでもつながらず、知らない証明書の
+    /// 暗号化した接続は断って `rejected/` に置く。信頼の一覧に入れると 3 つの方式とも通る。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_default_accepts_only_trusted_encrypted_clients() {
+        let root = crate::test_support::TempDir::new("opcua-secure-only");
+        let pki = crate::opcua_pki::pki_dir(&root.path().join("data"));
+        let client_pki = tempfile::tempdir().expect("client PKI");
+        let publisher = publisher_with_pki(real_starter(None), Some(pki.clone())).await;
+        publisher.apply(&secure_only(free_port())).await;
+        let running = wait_state(&publisher, OpcUaState::Running).await;
+        let endpoint = running.endpoint.expect("endpoint");
+        assert_eq!(
+            advertised(&endpoint).await,
+            expected_endpoints(&[MessageSecurityMode::SignAndEncrypt], false)
+        );
+
+        trust_server(client_pki.path(), &pki);
+        let encrypted = |policy| {
+            client_config(
+                &endpoint,
+                client_pki.path(),
+                policy,
+                MessageSecurityMode::SignAndEncrypt,
+            )
+        };
+        let refused = OpcUaClient::connect_with(encrypted(SecurityPolicy::Basic256Sha256))
+            .await
+            .expect_err("unknown certificate");
+        assert!(
+            matches!(refused, ClientError::ClientCertificateRejected(_)),
+            "{refused}"
+        );
+        let list = TrustList::new(&pki);
+        let pending = list.certificates().expect("list");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].state, TrustState::Rejected);
+
+        list.trust(&pending[0].info.thumbprint).expect("trust");
+        for policy in SecurityPolicy::SECURE {
+            let client = OpcUaClient::connect_with(encrypted(policy))
+                .await
+                .unwrap_or_else(|err| panic!("{policy}: {err}"));
+            assert_eq!(client.read_server_state().await.expect("read"), 0);
+            client.disconnect().await.expect("disconnect");
+        }
+
+        // 一覧に出ないエンドポイントへ直接つなぎに行っても、サーバーが断る。証明書は
+        // 信頼済みなので、断る理由は方式だけ。
+        assert!(!opens_a_session(&endpoint, client_pki.path(), Direct::Plain).await);
+        assert!(!opens_a_session(&endpoint, client_pki.path(), Direct::Sign).await);
+        // 同じ作りのクライアントが、開いている方式ではつながる（上の 2 つが、クライアントの
+        // 作りのせいで失敗しているのでない）。
+        assert!(opens_a_session(&endpoint, client_pki.path(), Direct::SignAndEncrypt).await);
+        publisher.shutdown().await;
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum Direct {
+        Plain,
+        Sign,
+        SignAndEncrypt,
+    }
+
+    /// GetEndpoints の一覧で選ばずに、`direct` の方式でじかにセッションを開きに行く。
+    /// `pki` は [`client_config`] で作った鍵と証明書の置き場。
+    async fn opens_a_session(endpoint: &str, pki: &std::path::Path, direct: Direct) -> bool {
+        use opcua::{
+            client::{ClientBuilder, IdentityToken},
+            types::{MessageSecurityMode as Mode, UAString},
+        };
+        let mut client = ClientBuilder::new()
+            .application_name("banto-hub-opcua-secure-test")
+            .application_uri("urn:banto:hub:opcua:secure")
+            .certificate_path("own/cert.der")
+            .private_key_path("private/private.pem")
+            .pki_dir(pki)
+            .trust_server_certs(true)
+            .verify_server_certs(false)
+            .session_retry_limit(0)
+            .client()
+            .expect("client");
+        let mut description = client
+            .get_server_endpoints_from_url(endpoint)
+            .await
+            .expect("GetEndpoints")
+            .into_iter()
+            .find(|e| {
+                e.security_policy_uri.as_ref() == SecurityPolicy::Basic256Sha256.uri()
+                    && e.security_mode == Mode::SignAndEncrypt
+            })
+            .expect("Basic256Sha256 / SignAndEncrypt");
+        match direct {
+            Direct::Plain => {
+                description.security_mode = Mode::None;
+                description.security_policy_uri = UAString::from(SecurityPolicy::None.uri());
+            }
+            Direct::Sign => description.security_mode = Mode::Sign,
+            Direct::SignAndEncrypt => {}
+        }
+        let (session, event_loop) = client
+            .connect_to_endpoint_directly(description, IdentityToken::Anonymous)
+            .expect("build the session");
+        let mut task = event_loop.spawn();
+        let opened = tokio::select! {
+            connected = session.wait_for_connection() => connected,
+            ended = &mut task => {
+                eprintln!("{direct:?}: {ended:?}");
+                return false;
+            }
+            () = tokio::time::sleep(Duration::from_secs(20)) => {
+                panic!("{direct:?}: つながりも断られもしない")
+            }
+        };
+        if opened {
+            let _ = session.disconnect().await;
+        }
+        task.abort();
+        opened
+    }
+
+    /// #1017: 署名だけも開くと、信頼した相手は Sign でもつながる。平文も選べば並べて開く。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sign_only_and_plain_are_opened_when_chosen() {
+        use MessageSecurityMode::{Sign, SignAndEncrypt};
+        let root = crate::test_support::TempDir::new("opcua-sign-only");
+        let pki = crate::opcua_pki::pki_dir(&root.path().join("data"));
+        let client_pki = tempfile::tempdir().expect("client PKI");
+        let publisher = publisher_with_pki(real_starter(None), Some(pki.clone())).await;
+        let settings = OpcUaSettings {
+            sign_only_endpoint: true,
+            ..secure_only(free_port())
+        };
+        publisher.apply(&settings).await;
+        let running = wait_state(&publisher, OpcUaState::Running).await;
+        let endpoint = running.endpoint.expect("endpoint");
+        assert_eq!(
+            advertised(&endpoint).await,
+            expected_endpoints(&[Sign, SignAndEncrypt], false)
+        );
+        trust_server(client_pki.path(), &pki);
+        let signed = || {
+            client_config(
+                &endpoint,
+                client_pki.path(),
+                SecurityPolicy::Basic256Sha256,
+                Sign,
+            )
+        };
+        let refused = OpcUaClient::connect_with(signed())
+            .await
+            .expect_err("unknown certificate");
+        assert!(
+            matches!(refused, ClientError::ClientCertificateRejected(_)),
+            "{refused}"
+        );
+        let list = TrustList::new(&pki);
+        let pending = list.certificates().expect("list");
+        list.trust(&pending[0].info.thumbprint).expect("trust");
+        let client = OpcUaClient::connect_with(signed()).await.expect("Sign");
+        assert_eq!(client.read_server_state().await.expect("read"), 0);
+        client.disconnect().await.expect("disconnect");
+
+        // エンドポイントの選択だけが変わっても、起動し直して開き直す。
+        publisher
+            .apply(&OpcUaSettings {
+                sign_only_endpoint: false,
+                plain_endpoint: true,
+                ..settings
+            })
+            .await;
+        let running = wait_state(&publisher, OpcUaState::Running).await;
+        assert_eq!(
+            advertised(&running.endpoint.expect("endpoint")).await,
+            expected_endpoints(&[SignAndEncrypt], true)
+        );
+        publisher.shutdown().await;
+    }
+
     /// tyaro/banto-opcua#64: `close_tree` が `pki/trusted/`・`pki/rejected/` にも置く、利用者に
     /// 読めない印（`.banto-safe-root`。SYSTEM・Administrators だけ）があっても、起動のたびの
-    /// 信頼の一覧の移行（v0.3.3 の `TrustList::migrate`）が印を開いて `PermissionDenied` で
+    /// 信頼の一覧の移行（`TrustList::migrate`）が印を開いて `PermissionDenied` で
     /// 失敗せず、起動できる。昇格した管理者は印を読めてしまい確かめにならないので走らせない。
     #[cfg(windows)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1692,7 +2037,16 @@ mod tests {
         pki: PathBuf,
         profile: crate::opcua_pki::PkiProfile,
     ) -> Result<Started, String> {
-        let config = server_config(&enabled(free_port()), Some(&pki)).expect("config");
+        start_with_settings(&enabled(free_port()), pki, profile).await
+    }
+
+    #[cfg(windows)]
+    async fn start_with_settings(
+        settings: &OpcUaSettings,
+        pki: PathBuf,
+        profile: crate::opcua_pki::PkiProfile,
+    ) -> Result<Started, String> {
+        let config = server_config(settings, Some(&pki)).expect("config");
         let handle = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || start_blocking(&handle, config, Some(&profile)))
             .await
@@ -1777,6 +2131,47 @@ mod tests {
         assert!(pki_pin.is_some());
         assert_eq!(std::fs::read(&cert).unwrap(), first.0);
         assert_eq!(std::fs::read(&key).unwrap(), first.1);
+        server.shutdown().await.expect("shutdown");
+        drop(pki_pin);
+    }
+
+    /// #1017: サービスの経路で置き場の木を握ったままでも、知らない相手の証明書を
+    /// `rejected/` に置け、信頼へ移すと次の接続から通る。
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_trust_list_works_inside_the_held_tree() {
+        let root = crate::test_support::TempDir::new("opcua-service-pin-trust");
+        let client_pki = tempfile::tempdir().expect("client PKI");
+        let (dirs, profile) = held_profile(root.path(), true);
+        let pki = crate::opcua_pki::pki_dir(dirs.data.final_path());
+        let Started { server, pki_pin } =
+            start_with_settings(&secure_only(free_port()), pki.clone(), profile)
+                .await
+                .expect("start under the pin");
+        assert!(pki_pin.is_some());
+        trust_server(client_pki.path(), &pki);
+        let config = client_config(
+            server.endpoint(),
+            client_pki.path(),
+            SecurityPolicy::Basic256Sha256,
+            MessageSecurityMode::SignAndEncrypt,
+        );
+        let refused = OpcUaClient::connect_with(config.clone())
+            .await
+            .expect_err("unknown certificate");
+        assert!(
+            matches!(refused, ClientError::ClientCertificateRejected(_)),
+            "{refused}"
+        );
+        let pending = server.trust_list().certificates().expect("list");
+        assert_eq!(pending.len(), 1);
+        server
+            .trust_list()
+            .trust(&pending[0].info.thumbprint)
+            .expect("trust");
+        let client = OpcUaClient::connect_with(config).await.expect("trusted");
+        assert_eq!(client.read_server_state().await.expect("read"), 0);
+        client.disconnect().await.expect("disconnect");
         server.shutdown().await.expect("shutdown");
         drop(pki_pin);
     }

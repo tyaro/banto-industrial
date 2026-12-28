@@ -389,7 +389,10 @@ describe('/api/opcua-settings の模擬', () => {
 			port: 4840,
 			endpointPath: '/',
 			namespaceUri: 'urn:banto:opcua:tags',
-			advertisedHost: null
+			advertisedHost: null,
+			secureEndpoint: true,
+			signOnlyEndpoint: false,
+			plainEndpoint: false
 		});
 	});
 });

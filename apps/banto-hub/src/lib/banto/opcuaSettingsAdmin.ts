@@ -9,6 +9,12 @@ export interface OpcUaSettings {
 	endpointPath: string;
 	namespaceUri: string;
 	advertisedHost: string | null;
+	/** 署名と暗号化（SignAndEncrypt）のエンドポイントを開く（#1017）。 */
+	secureEndpoint: boolean;
+	/** 署名だけ（Sign、値は暗号化されない）も開く。`secureEndpoint` のときだけ選べる。 */
+	signOnlyEndpoint: boolean;
+	/** 平文・匿名のエンドポイントを開く。 */
+	plainEndpoint: boolean;
 }
 
 /**

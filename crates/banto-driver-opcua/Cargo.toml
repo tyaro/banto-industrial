@@ -15,7 +15,7 @@ publish.workspace = true
 [dependencies]
 # `DriverBase` / `SessionDriver` / `Session` と、品質と時刻つきの `Reading`（§3.6）。
 banto-driver-api = { path = "../banto-driver-api", version = "0.3.0" }
-# 接続・まとめて Read / Write（ADR-0005）。ルートの tag v0.3.4 の固定に従う。
+# 接続・まとめて Read / Write（ADR-0005）。ルートの tag の固定に従う。
 banto-opcua-client = { workspace = true }
 # NodeId の文字列の解析（`NodeAddress`）・StatusCode の深刻度・`ScalarValue`。
 banto-opcua-core = { workspace = true }
