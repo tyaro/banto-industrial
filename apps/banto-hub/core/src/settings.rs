@@ -111,6 +111,7 @@ const KEY_OPCUA_ADVERTISED_HOST: &str = "opcua.advertised_host";
 const KEY_OPCUA_SECURE_ENDPOINT: &str = "opcua.secure_endpoint";
 const KEY_OPCUA_SIGN_ONLY_ENDPOINT: &str = "opcua.sign_only_endpoint";
 const KEY_OPCUA_PLAIN_ENDPOINT: &str = "opcua.plain_endpoint";
+const KEY_OPCUA_REQUIRE_API_KEY: &str = "opcua.require_api_key";
 
 /// 保存されている保持期間（`retention.days`）の読み方。banto の
 /// `AuditSettings` と同じ約束（banto 側の同名の関数は非公開なので、ここに
@@ -338,7 +339,8 @@ impl Default for GrpcSettings {
 
 /// OPC UA は明示的に有効化するまで待受しない。開くエンドポイントは 3 つの `*_endpoint` で
 /// 選ぶ（#1017、docs/hub/opcua-security-design.md §3.1）。既定は新しく有効にするときの値で、
-/// 暗号化したものだけを開く。`PUT` の本文では 3 つとも必須（既定で埋めない）。
+/// 暗号化したものだけを開く。`PUT` の本文では、`require_api_key` も含めてどれも必須
+/// （既定で埋めない）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OpcUaSettings {
@@ -355,6 +357,9 @@ pub struct OpcUaSettings {
     pub sign_only_endpoint: bool,
     /// 平文・匿名（SecurityPolicy None）のエンドポイントを開く。
     pub plain_endpoint: bool,
+    /// 暗号化した接続と署名だけの接続に API キーを求める（匿名を断る）。`secure_endpoint` の
+    /// ときだけ選べて、`plain_endpoint` とは一緒に選べない。
+    pub require_api_key: bool,
 }
 
 impl OpcUaSettings {
@@ -379,6 +384,7 @@ impl Default for OpcUaSettings {
             secure_endpoint: true,
             sign_only_endpoint: false,
             plain_endpoint: false,
+            require_api_key: false,
         }
     }
 }
@@ -659,6 +665,14 @@ impl HubSettingsExt for SettingsService {
             secure,
             sign_only,
             plain,
+            (
+                KEY_OPCUA_REQUIRE_API_KEY,
+                if config.require_api_key {
+                    "true"
+                } else {
+                    "false"
+                },
+            ),
         ])
         .await
     }
@@ -673,6 +687,10 @@ impl HubSettingsExt for SettingsService {
 /// （一部だけ欠けた DB で平文を黙って開かない。何も開かない組み合わせになっても平文は
 /// 足さない）。読み方が後の有効化で変わらないよう、Hub の起動で
 /// [`HubSettingsExt::fix_opcua_endpoints`] が保存する。
+///
+/// `opcua.require_api_key` は無ければ「求めない」で読む（更新で今の接続を切らない）。後の有効化で
+/// 読み方が変わらないので、起動では保存しない。値があって `false` でなければ「求める」で読む
+/// （壊れた値で黙って匿名を通さない。知らせるのは起動の 1 回、[`opcua_require_api_key_is_invalid`]）。
 pub async fn read_opcua_config(pool: &SqlitePool) -> Result<OpcUaSettings, BantoError> {
     read_opcua_config_with(pool).await
 }
@@ -708,7 +726,21 @@ async fn read_opcua_config_with<'e>(
         secure_endpoint: endpoint(secure, !before_update && defaults.secure_endpoint),
         sign_only_endpoint: endpoint(sign_only, !before_update && defaults.sign_only_endpoint),
         plain_endpoint: endpoint(plain, before_update || defaults.plain_endpoint),
+        require_api_key: take(KEY_OPCUA_REQUIRE_API_KEY)
+            .map_or(defaults.require_api_key, |v| v != "false"),
     })
+}
+
+/// 保存された `opcua.require_api_key` が `true`・`false` のどちらでもないか（Hub の起動の警告用）。
+pub(crate) async fn opcua_require_api_key_is_invalid(
+    pool: &SqlitePool,
+) -> Result<bool, BantoError> {
+    let stored: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = ?")
+        .bind(KEY_OPCUA_REQUIRE_API_KEY)
+        .fetch_optional(pool)
+        .await
+        .map_err(banto_storage::storage_error)?;
+    Ok(stored.is_some_and(|v| v != "true" && v != "false"))
 }
 
 /// 呼ぶ側のトランザクションで OPC UA を無効にし、無効にする前の設定を返す
@@ -790,6 +822,7 @@ mod tests {
             secure_endpoint: true,
             sign_only_endpoint: true,
             plain_endpoint: true,
+            require_api_key: true,
         };
         svc.set_opcua_config(&config).await.expect("save");
         assert_eq!(read_opcua_config(&pool).await.expect("load"), config);
@@ -840,6 +873,7 @@ mod tests {
             }
             let config = read_opcua_config(&pool).await.unwrap();
             assert_eq!(endpoints(&config), expected, "{enabled:?}");
+            assert!(!config.require_api_key, "更新の前からの Hub は求めない");
             assert_eq!(svc.fix_opcua_endpoints(&config).await.unwrap().len(), 3);
             assert_eq!(
                 read_opcua_config(&pool).await.unwrap(),
@@ -849,6 +883,31 @@ mod tests {
             assert!(
                 svc.fix_opcua_endpoints(&config).await.unwrap().is_empty(),
                 "2 回目は書かない"
+            );
+        }
+    }
+
+    /// #1017: 求めないのは、キーが無いときと `false` のときだけ。壊れた値では求める。
+    #[tokio::test]
+    async fn opcua_require_api_key_is_off_only_when_absent_or_false() {
+        for (stored, required, invalid) in [
+            (None, false, false),
+            (Some("false"), false, false),
+            (Some("true"), true, false),
+            (Some("tru"), true, true),
+            (Some("False"), true, true),
+            (Some(""), true, true),
+        ] {
+            let (svc, pool) = service_with_pool().await;
+            if let Some(value) = stored {
+                svc.set(KEY_OPCUA_REQUIRE_API_KEY, value).await.unwrap();
+            }
+            let config = read_opcua_config(&pool).await.unwrap();
+            assert_eq!(config.require_api_key, required, "{stored:?}");
+            assert_eq!(
+                opcua_require_api_key_is_invalid(&pool).await.unwrap(),
+                invalid,
+                "{stored:?}"
             );
         }
     }
@@ -921,12 +980,17 @@ mod tests {
         assert_eq!(read_opcua_config(&pool).await.unwrap(), config);
     }
 
-    /// #1017: 保存の本文に 3 つの選択のどれかが無ければ断る（既定で埋めない）。
+    /// #1017: 保存の本文に選択のどれかが無ければ断る（既定で埋めない）。
     #[test]
     fn opcua_endpoints_are_required_in_the_body() {
         let body = serde_json::to_value(OpcUaSettings::default()).unwrap();
         assert!(serde_json::from_value::<OpcUaSettings>(body.clone()).is_ok());
-        for key in ["secureEndpoint", "signOnlyEndpoint", "plainEndpoint"] {
+        for key in [
+            "secureEndpoint",
+            "signOnlyEndpoint",
+            "plainEndpoint",
+            "requireApiKey",
+        ] {
             let mut lacking = body.clone();
             assert!(lacking.as_object_mut().unwrap().remove(key).is_some());
             assert!(

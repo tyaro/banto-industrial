@@ -1202,6 +1202,9 @@ pub struct CollectorManager {
     pub(crate) page_cursors: crate::db_resources::PageCursors,
     pub(crate) word_slots: crate::word_blocks::WordSlots,
     pub(crate) command_halted: std::sync::atomic::AtomicBool,
+    /// 今の OPC UA の publisher。API キーを失効させる口（REST・MCP）が、どちらもこの manager から
+    /// 届くように置く（[`Self::cut_opcua_key`]）。
+    opcua: Mutex<std::sync::Weak<crate::opcua::OpcUaPublisher>>,
     /// The running `Collector` itself (`None` when nothing is enabled to
     /// collect - a normal state, not an error, see
     /// [`CollectorManager::apply_run`]). **`tokio::sync::Mutex`, not
@@ -1343,6 +1346,7 @@ impl CollectorManager {
             page_cursors: Default::default(),
             word_slots: Default::default(),
             command_halted: Default::default(),
+            opcua: Mutex::default(),
             collector: AsyncMutex::new(None),
             inner: Mutex::new(Inner {
                 bundle_pending: false,
@@ -1501,6 +1505,21 @@ impl CollectorManager {
     /// `on_collection_*` を呼ぶため、送信口（R2a-2c / R2a-2d）が `apply` を呼ぶために取る。
     pub fn ingest_hub(&self) -> Arc<IngestHub> {
         self.ingest.clone()
+    }
+
+    pub(crate) fn set_opcua_publisher(&self, publisher: &Arc<crate::opcua::OpcUaPublisher>) {
+        *self.opcua.lock().expect("opcua lock poisoned") = Arc::downgrade(publisher);
+    }
+
+    /// API キー `id` が使えなくなったこと（失効・削除・一時停止）を DB に保存した**後に**呼ぶ。
+    /// OPC UA で使われたキーなら全部の接続を切り、起動し直しの結果を返す
+    /// （[`crate::opcua::OpcUaPublisher::cut_key`]。切り離したタスクから呼ぶ）。
+    pub(crate) async fn cut_opcua_key(
+        &self,
+        id: i64,
+    ) -> Option<crate::opcua_certificates::OpcUaRestart> {
+        let publisher = self.opcua.lock().expect("opcua lock poisoned").upgrade()?;
+        publisher.cut_key(id).await
     }
 
     /// REST・取り込みの handler が切り離すタスクの数え（`crate::detached`）。

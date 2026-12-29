@@ -50,6 +50,7 @@ pub async fn disable_opcua_and_audit_on(pool: &SqlitePool) -> Result<DisabledOpc
                 "secureEndpoint": previous.secure_endpoint,
                 "signOnlyEndpoint": previous.sign_only_endpoint,
                 "plainEndpoint": previous.plain_endpoint,
+                "requireApiKey": previous.require_api_key,
             })),
             ..cli_audit_entry(builtin_admin_id, "update", "opcua_settings")
         },
@@ -321,6 +322,7 @@ mod tests {
                 "secureEndpoint": true,
                 "signOnlyEndpoint": true,
                 "plainEndpoint": false,
+                "requireApiKey": false,
             })]
         );
     }

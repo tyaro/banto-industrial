@@ -218,6 +218,7 @@ async def run(binary: Path):
                     "advertisedHost": None,
                     # この試験の asyncua のクライアントは平文・匿名でつなぐ。
                     "secureEndpoint": False, "signOnlyEndpoint": False, "plainEndpoint": True,
+                    "requireApiKey": False,
                 }, if_match=revision)
                 endpoint = f"opc.tcp://127.0.0.1:{opcua_port}/"
                 running = wait_opcua_running(rest)

@@ -25,6 +25,7 @@ mod local_admin;
 mod log_feed;
 mod opcua_certificates;
 mod opcua_connections;
+mod opcua_keys;
 mod opcua_settings;
 mod parse_addresses;
 mod postgres_connections;

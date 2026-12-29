@@ -1181,7 +1181,7 @@ fn tool_registry() -> ToolRegistry<McpState, ApiKeyContext> {
         .tool(
             json!({
                 "name": "revoke_api_key",
-                "description": "API キーを失効させる(admin スコープ必須)。失効は取消不可のため confirm:true が必須 - 自分自身が使用中のキーを失効すると締め出されうる点に注意。",
+                "description": "API キーを失効させる(admin スコープ必須)。失効は取消不可のため confirm:true が必須 - 自分自身が使用中のキーを失効すると締め出されうる点に注意。OPC UA で使われていたキーなら、OPC UA を起動し直して全部の接続を切り、結果を opcuaRestart に返す(使われていなければ null)。",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -3983,20 +3983,32 @@ async fn tool_revoke_api_key(
         ));
     }
 
-    let summary = match state.api_keys.revoke(id).await {
-        Ok(summary) => summary,
-        Err(err) => return Ok(banto_error_tool_error(&err)),
+    // 接続が切れても、失効の後の OPC UA の切断と監査まで進める（REST と同じ）。
+    let (task_state, task_ctx) = (state.clone(), ctx.clone());
+    let Some(task) = state.manager.detached().spawn(async move {
+        let (state, ctx) = (&task_state, &task_ctx);
+        crate::rest::revoke_and_cut(&state.api_keys, &state.manager, id, |detail| async move {
+            audit_config_action(
+                state,
+                ctx,
+                "revoke",
+                "api_keys",
+                Some(&id.to_string()),
+                detail,
+            )
+            .await;
+        })
+        .await
+    }) else {
+        return Ok(tool_error("Hub を終了しているため、失効していません"));
     };
-    audit_config_action(
-        state,
-        ctx,
-        "revoke",
-        "api_keys",
-        Some(&id.to_string()),
-        None,
-    )
-    .await;
-    Ok(tool_ok(json!(summary)))
+    match task.await {
+        Ok(Ok(revoked)) => Ok(tool_ok(json!(revoked))),
+        Ok(Err(err)) => Ok(banto_error_tool_error(&err)),
+        Err(err) => Ok(tool_error(format!(
+            "失効の処理が異常終了しました。キーの一覧で確かめてください: {err}"
+        ))),
+    }
 }
 
 // --- 31. lock_down -------------------------------------------------------------

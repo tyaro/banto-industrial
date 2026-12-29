@@ -207,7 +207,7 @@ pub(crate) use db_access::DatasetTls;
 mod write_audit;
 mod write_control;
 use api_keys::api_keys_router;
-pub(crate) use api_keys::{CreateApiKeyRequest, IssuedApiKeyResponse};
+pub(crate) use api_keys::{revoke_and_cut, CreateApiKeyRequest, IssuedApiKeyResponse};
 #[cfg(test)]
 use collection_control::quit_in_progress_response;
 use collection_control::{collection_control_router, CollectionStatusResponse};

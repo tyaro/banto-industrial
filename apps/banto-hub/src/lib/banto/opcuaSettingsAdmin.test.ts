@@ -29,6 +29,7 @@ const settings = (revision: string, port = 4840): LoadedOpcUaSettings => ({
 	secureEndpoint: true,
 	signOnlyEndpoint: false,
 	plainEndpoint: false,
+	requireApiKey: false,
 	revision
 });
 
@@ -52,6 +53,18 @@ describe('OPC UA の設定の版の照合（#1017）', () => {
 		expect(get.cache).toBe('no-store');
 		expect(get.headers).not.toHaveProperty('If-Match');
 		expect(put.headers).toMatchObject({ 'If-Match': `"${V1}"` });
+	});
+
+	it('読み込んだ requireApiKey: true は、保存の本文にそのまま入る', async () => {
+		const fetchMock = respond(200, { ...settings(V1), requireApiKey: true });
+		vi.stubGlobal('fetch', fetchMock);
+		const session = new OpcUaSettingsSession();
+
+		const loaded = await session.load();
+		await session.save(loaded!);
+
+		const body = JSON.parse(fetchMock.mock.calls[1][1]!.body as string);
+		expect(body.requireApiKey).toBe(true);
 	});
 
 	it('412 opcua_settings_changed は専用のエラー、ほかはサーバーの文', async () => {
@@ -177,11 +190,16 @@ describe('OPC UA の設定の版の照合（#1017）', () => {
 			secureEndpoint: 'false',
 			signOnlyEndpoint: null,
 			plainEndpoint: 0,
+			requireApiKey: 'true',
 			advertisedHost: 1
 		}).map(([key, value]): [string, () => Promise<Response>] => [
 			`${key} の型違い`,
 			async () => new Response(JSON.stringify({ ...settings(V2), [key]: value }))
 		]),
+		[
+			'requireApiKey が無い',
+			async () => new Response(JSON.stringify({ ...settings(V2), requireApiKey: undefined }))
+		],
 		['504 の HTML', async () => new Response('<html></html>', { status: 504 })]
 	])('保存の結果が分からない（%s）ときは、読み直しまで送らない', async (_name, reply) => {
 		const fetchMock = vi.fn<typeof fetch>(reply);

@@ -192,6 +192,8 @@
 		signOnlyEndpoint: false,
 		plainEndpoint: false
 	});
+	// 選ぶ所はまだ無い。読んだ値をそのまま保存で返す（保存は読めた後だけ）。
+	let opcUaRequireApiKey = $state(false);
 	const opcUaInput: OpcUaSettings = $derived({
 		enabled: opcUaEnabled,
 		bind: opcUaBind.trim(),
@@ -199,7 +201,8 @@
 		endpointPath: opcUaEndpointPath.trim(),
 		namespaceUri: opcUaNamespaceUri.trim(),
 		advertisedHost: opcUaAdvertisedHost.trim() || null,
-		...opcUaEndpoints
+		...opcUaEndpoints,
+		requireApiKey: opcUaRequireApiKey
 	});
 	const opcUaLanWarning = $derived(
 		opcUaSaved ? opcUaPlainLanNotice(opcUaSaved, opcUaInput, opcUaDoubt) : null
@@ -306,6 +309,7 @@
 			signOnlyEndpoint: settings.signOnlyEndpoint,
 			plainEndpoint: settings.plainEndpoint
 		};
+		opcUaRequireApiKey = settings.requireApiKey;
 	}
 
 	async function submitOpcUaSettings(event: SubmitEvent): Promise<void> {

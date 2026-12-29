@@ -942,7 +942,7 @@
       "name": "list_api_keys"
     },
     {
-      "description": "API キーを失効させる(admin スコープ必須)。失効は取消不可のため confirm:true が必須 - 自分自身が使用中のキーを失効すると締め出されうる点に注意。",
+      "description": "API キーを失効させる(admin スコープ必須)。失効は取消不可のため confirm:true が必須 - 自分自身が使用中のキーを失効すると締め出されうる点に注意。OPC UA で使われていたキーなら、OPC UA を起動し直して全部の接続を切り、結果を opcuaRestart に返す(使われていなければ null)。",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {

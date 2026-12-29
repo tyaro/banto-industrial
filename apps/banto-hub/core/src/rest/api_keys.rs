@@ -16,7 +16,8 @@ use super::{
     IntoResponse, IssuedApiKey, Json, OperationKind, Path, Response, Role, Router, Serialize,
     SessionRoleGuard, State, StatusCode, ToSchema,
 };
-use crate::api_keys::ApiKeyDeleteOutcome;
+use crate::api_keys::{ApiKeyDeleteOutcome, ApiKeySummary};
+use crate::opcua_certificates::OpcUaRestart;
 mod upgrade;
 use axum::routing::delete;
 
@@ -179,8 +180,42 @@ async fn api_keys_list(
     Ok(Json(state.api_keys.list().await?))
 }
 
+/// 失効の結果（REST と MCP）。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RevokedApiKey {
+    #[serde(flatten)]
+    key: ApiKeySummary,
+    /// OPC UA で使われていたキーなら、接続を切るために起動し直した結果。使われていなければ `null`。
+    opcua_restart: Option<OpcUaRestart>,
+}
+
+/// 失効させて、OPC UA で使われていたら接続を切り、監査に残す（REST と MCP の共通の本体）。
+/// 途中で捨てられると切らないまま終わるので、切り離したタスクの中で呼ぶ。失効の後の起動し直しに
+/// 失敗しても、失効は取り消さない（OPC UA は止まったまま）。
+pub(crate) async fn revoke_and_cut<F>(
+    api_keys: &ApiKeysService,
+    manager: &CollectorManager,
+    id: i64,
+    audit: impl FnOnce(Option<serde_json::Value>) -> F,
+) -> Result<RevokedApiKey, BantoError>
+where
+    F: std::future::Future<Output = ()>,
+{
+    let key = api_keys.revoke(id).await?;
+    let opcua_restart = manager.cut_opcua_key(id).await;
+    audit(
+        opcua_restart
+            .as_ref()
+            .map(|restart| json!({ "opcuaRestart": restart })),
+    )
+    .await;
+    Ok(RevokedApiKey { key, opcua_restart })
+}
+
 /// `POST /api/api-keys/{id}/revoke` - 失効（冪等）。物理削除は失効の後に
-/// [`api_keys_delete`]（#713）。
+/// [`api_keys_delete`]（#713）。OPC UA で使われていたキーなら、OPC UA の全部の接続を切る
+/// （#1017、docs/hub/opcua-security-design.md §3.3）。
 async fn api_keys_revoke(
     State(state): State<ApiKeysAdminState>,
     Extension(actor): Extension<AuditActor>,
@@ -190,24 +225,25 @@ async fn api_keys_revoke(
     // 終了の待ちに数え、受付を閉じた後は 503（`crate::detached`）。
     let detached = state.manager.detached().clone();
     let Some(task) = detached.spawn(async move {
-        let summary = state.api_keys.revoke(id).await?;
-        record_write(
-            &state.audit,
-            &actor,
-            "revoke",
-            "api_keys",
-            Some(&id.to_string()),
-            None,
-        )
-        .await;
-        Ok::<_, BantoError>(summary)
+        revoke_and_cut(&state.api_keys, &state.manager, id, |detail| async {
+            record_write(
+                &state.audit,
+                &actor,
+                "revoke",
+                "api_keys",
+                Some(&id.to_string()),
+                detail,
+            )
+            .await;
+        })
+        .await
     }) else {
         return Ok(shutting_down_response());
     };
-    let summary = task
+    let revoked = task
         .await
         .map_err(|err| ApiError(BantoError::Other(format!("API キー失効タスク: {err}"))))??;
-    Ok(Json(summary).into_response())
+    Ok(Json(revoked).into_response())
 }
 
 /// `DELETE /api/api-keys/{id}` - 失効済みキーの削除（#713、2026-10-29
@@ -227,13 +263,18 @@ async fn api_keys_delete(
     let Some(task) = detached.spawn(async move {
         let outcome = state.api_keys.delete(id).await?;
         if let ApiKeyDeleteOutcome::Deleted(summary) = &outcome {
+            // 失効の口で切り終えていれば何もしない（DB を直接書き換えて失効させたキーなど）。
+            let mut detail = json!({ "name": summary.name, "prefix": summary.prefix });
+            if let Some(restart) = state.manager.cut_opcua_key(id).await {
+                detail["opcuaRestart"] = json!(restart);
+            }
             record_write(
                 &state.audit,
                 &actor,
                 "delete",
                 "api_keys",
                 Some(&id.to_string()),
-                Some(json!({ "name": summary.name, "prefix": summary.prefix })),
+                Some(detail),
             )
             .await;
         }

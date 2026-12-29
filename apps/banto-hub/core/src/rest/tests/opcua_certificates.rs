@@ -13,7 +13,7 @@ use crate::settings::OpcUaSettings;
 use crate::test_support::TempDir;
 use axum::body::Body;
 use axum::http::Request as HttpRequest;
-use banto_opcua_client::{ConnectedClient, Error as ClientError, OpcUaClient};
+use banto_opcua_client::{ClientConfig, ConnectedClient, Error as ClientError, OpcUaClient};
 use banto_opcua_server::model::{MessageSecurityMode, SecurityPolicy};
 use banto_opcua_server::{ApplicationIdentity, TrustList, TrustState};
 use tokio::sync::broadcast as tokio_broadcast;
@@ -22,7 +22,7 @@ use tower::ServiceExt;
 const LIST: &str = "/api/opcua-certificates";
 
 pub(super) struct Env {
-    hub: TestEnv,
+    pub(super) hub: TestEnv,
     pub(super) router: Router,
     pub(super) publisher: Arc<OpcUaPublisher>,
     pub(super) token: String,
@@ -205,7 +205,7 @@ impl Env {
         (router, callers)
     }
 
-    async fn sql(&self, sql: &'static str) {
+    pub(super) async fn sql(&self, sql: &'static str) {
         sqlx::query(sql).execute(&self.hub.pool).await.unwrap();
     }
 
@@ -239,13 +239,16 @@ impl Peer {
     }
 
     pub(super) async fn connect(&self, port: u16) -> Result<ConnectedClient, ClientError> {
-        OpcUaClient::connect_with(client_config(
+        OpcUaClient::connect_with(self.config(port, MessageSecurityMode::SignAndEncrypt)).await
+    }
+
+    pub(super) fn config(&self, port: u16, mode: MessageSecurityMode) -> ClientConfig {
+        client_config(
             &format!("opc.tcp://127.0.0.1:{port}/"),
             self.pki.path(),
             SecurityPolicy::Basic256Sha256,
-            MessageSecurityMode::SignAndEncrypt,
-        ))
-        .await
+            mode,
+        )
     }
 
     async fn is_refused(&self, port: u16) -> bool {
@@ -289,7 +292,7 @@ fn lock_against_deletion(path: PathBuf) -> std::fs::File {
 }
 
 /// つながっていた接続が、サーバーの側から切られているか。
-async fn is_cut(client: &ConnectedClient) -> bool {
+pub(super) async fn is_cut(client: &ConnectedClient) -> bool {
     match tokio::time::timeout(Duration::from_secs(10), client.read_server_state()).await {
         Ok(read) => read.is_err(),
         Err(_) => panic!("切れたことが分からないまま待ち続けた"),
