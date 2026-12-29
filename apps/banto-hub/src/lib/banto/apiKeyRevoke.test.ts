@@ -22,7 +22,20 @@ describe('確認の文', () => {
 		expect(revoke.message).toContain('OPC UA の全部の接続がいったん切れます');
 		const remove = keyConfirm({ kind: 'delete', key });
 		expect(remove.message).toContain('line-1（abcd）');
-		expect(remove.message).not.toContain('OPC UA');
+		expect(remove.message).toContain('通常は、失効したときに OPC UA の接続は切れています');
+		expect(remove.message).toContain(
+			'まだ切れていなかった場合は、削除したときに OPC UA の全部の接続がいったん切れます'
+		);
+		expect(remove.message).toContain('削除の結果には切断の結果が出ないので');
+		expect(remove.message).toContain('「設定 → 接続」の OPC UA の状態と監査ログで確かめてください');
+	});
+
+	it('削除の文は失効の文と別の文である', () => {
+		const revoke = keyConfirm({ kind: 'revoke', key });
+		const remove = keyConfirm({ kind: 'delete', key });
+		expect(remove.title).not.toBe(revoke.title);
+		expect(remove.message).not.toBe(revoke.message);
+		expect(remove.confirmLabel).toBe('削除する');
 	});
 });
 

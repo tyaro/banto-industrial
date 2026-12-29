@@ -31,7 +31,7 @@ export function keyConfirm({ kind, key }: KeyOperation): {
 	}
 	return {
 		title: '失効済みのキーを削除しますか？',
-		message: `${key.name}（${key.prefix}）を削除します。削除すると同じ名前で発行し直せます。書込み監査にはキーの名前とプレフィックスが残ります。`,
+		message: `${key.name}（${key.prefix}）を削除します。削除すると同じ名前で発行し直せます。書込み監査にはキーの名前とプレフィックスが残ります。\n\n通常は、失効したときに OPC UA の接続は切れています。まだ切れていなかった場合は、削除したときに OPC UA の全部の接続がいったん切れます。削除の結果には切断の結果が出ないので、${OPCUA_PLACE} の状態と監査ログで確かめてください。`,
 		confirmLabel: '削除する'
 	};
 }
