@@ -261,6 +261,7 @@ pub mod mcp;
 pub mod mqtt;
 pub mod opcua;
 pub mod opcua_certificates;
+pub mod opcua_disable;
 pub mod opcua_pki;
 pub mod pending_changes;
 pub mod pinned_hub_health;

@@ -70,6 +70,10 @@ DB の場所は起動と同じ env（`BANTO_HUB_ROOT`・`BANTO_HUB_PROFILE`・`B
 ので、サービスに env を設定しているときは同じ値で実行する。Hub が動いている間は
 何も書かずに断る。
 
+設定 DB を控えから戻したときは、起動の前に `banto-hub disable-opcua`（Hub・サービスを
+止めて実行）で OPC UA を無効にできる。手順は運用ガイドの
+[控えから戻す・別の PC へ写すとき](../../docs/hub/banto-hub-operations.md#控えから戻す別の-pc-へ写すときopc-ua)。
+
 詳細は
 [../../docs/hub/banto-hub-operations.md](../../docs/hub/banto-hub-operations.md)
 の「起動・環境変数」節を参照。

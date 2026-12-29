@@ -129,6 +129,10 @@ fn main() {
             let args: Vec<String> = std::env::args().skip(2).collect();
             std::process::exit(create_admin(&args));
         }
+        Some(arg) if arg == DISABLE_OPCUA_ARG => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            std::process::exit(disable_opcua(&args));
+        }
         #[cfg(windows)]
         Some(arg) if arg == win_service::INSTALL_ARG => win_service::install(),
         #[cfg(windows)]
@@ -144,7 +148,7 @@ fn main() {
 }
 
 fn print_usage() {
-    eprintln!("使い方: banto-hub.exe [install|uninstall|run-service|create-admin]");
+    eprintln!("使い方: banto-hub.exe [install|uninstall|run-service|create-admin|disable-opcua]");
     eprintln!("  （引数なし）  コンソールモードで起動（Ctrl-C で停止）");
     eprintln!("  create-admin --username <名前> [--display-name <表示名>]");
     eprintln!("                Hub の設定 DB に管理者のアカウントを作り、同時にロックダウン（ログイン必須）");
@@ -152,6 +156,11 @@ fn print_usage() {
         "                にする。パスワードは端末なら非表示で 2 回尋ね、パイプ・ファイルなら 1 行目を読む。"
     );
     eprintln!("                Hub・サービスを止めてから実行する");
+    eprintln!("  disable-opcua");
+    eprintln!(
+        "                Hub の設定 DB の OPC UA を無効にする（控えから戻した後、確かめるまで"
+    );
+    eprintln!("                待ち受けさせないため）。Hub・サービスを止めてから実行する");
     #[cfg(windows)]
     {
         eprintln!("  install       Windows サービスとして登録（管理者権限が必要）");
@@ -267,6 +276,51 @@ fn create_admin(args: &[String]) -> i32 {
                 "banto-hub: 管理者のアカウントを作れませんでした: {reason}\n\
                  banto-hub: create-admin としては、アカウント・ロックダウン・監査ログを変更していません\
                  （新しい DB の場合、migration は適用済みです）"
+            );
+            1
+        }
+    }
+}
+
+/// 停止中の Hub の OPC UA を無効にするサブコマンド（#1017）。
+const DISABLE_OPCUA_ARG: &str = "disable-opcua";
+
+/// `banto-hub disable-opcua`。待ち受けずに終わる。プロセスの終了コードを返す。
+fn disable_opcua(args: &[String]) -> i32 {
+    if let Some(arg) = args.first() {
+        eprintln!("banto-hub: 知らない引数です: {arg}");
+        print_usage();
+        return 2;
+    }
+    let runtime = tokio::runtime::Runtime::new().expect("failed to build tokio runtime");
+    let config = build_hub_config_from_env(HubHostKind::Console, hub_drivers());
+    match runtime.block_on(banto_hub_core::opcua_disable::run_disable_opcua(&config)) {
+        Ok(disabled) => {
+            if disabled.outside_profile {
+                eprintln!(
+                    "banto-hub: 警告: この DB は profile の外にあるので、使っている Hub が止まっているかを確かめられません。\
+                     同じ DB を使う Hub・サービスをすべて止め、そのサービスと同じ BANTO_HUB_ROOT・BANTO_HUB_PROFILE・BANTO_DB で実行してください"
+                );
+            }
+            let done = if disabled.previous_enabled {
+                "OPC UA を無効にしました"
+            } else {
+                "OPC UA はもともと無効でした（無効のままです）"
+            };
+            println!(
+                "banto-hub: {done}（profile: {}、DB: {}）\n\
+                 banto-hub: Hub を起動しても OPC UA は待ち受けません。信頼している相手の証明書と \
+                 API キーの一覧を確かめてから、設定で有効にしてください",
+                config.profile_id, config.db_path
+            );
+            0
+        }
+        Err(err) => {
+            let reason = banto_hub_core::first_admin::failure_reason(err.reason());
+            eprintln!(
+                "banto-hub: OPC UA を無効にできませんでした: {reason}\n\
+                 banto-hub: {}",
+                err.unchanged()
             );
             1
         }

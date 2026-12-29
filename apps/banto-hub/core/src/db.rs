@@ -395,7 +395,7 @@ pub(crate) async fn migrate_memory() -> Result<SqlitePool, BantoError> {
 
 /// 「この app の記録テーブルが無いのに `users` か `settings` がある」か
 /// （モジュール doc「旧形式の DB の拒否」）。
-async fn is_legacy_schema(pool: &SqlitePool) -> Result<Option<LegacyKind>, BantoError> {
+pub(crate) async fn is_legacy_schema(pool: &SqlitePool) -> Result<Option<LegacyKind>, BantoError> {
     let tables: Vec<String> = sqlx::query_scalar(
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (?, 'users', 'settings')",
     )
