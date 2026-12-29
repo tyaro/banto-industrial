@@ -1983,7 +1983,11 @@ mod tests {
             body_before,
             "他の表のあるファイルは変わらない"
         );
-        let wal = std::fs::read(dir.path().join(format!("{name}-wal"))).unwrap_or_default();
+        let wal = match std::fs::read(dir.path().join(format!("{name}-wal"))) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => panic!("-wal を読めない: {e}"),
+        };
         assert!(wal.is_empty(), "何も書かれていない");
         assert_eq!(list_data_files(dir.path()).unwrap().len(), 1);
     }
