@@ -29,6 +29,8 @@
 	import { saveGrpcSettings } from '#lib/banto/grpcSettingsAdmin.js';
 	import {
 		getOpcUaStatus,
+		isOpcUaRevision,
+		OpcUaSaveUnconfirmedError,
 		OpcUaSettingsChangedError,
 		OpcUaSettingsSession,
 		type OpcUaSettings,
@@ -162,8 +164,8 @@
 	let opcUaSaving = $state(false);
 	let opcUaReloading = $state(false);
 	let opcUaError: string | null = $state(null);
-	/** 読んだ後に設定が変わっていて保存を断られたときの文。読み直すまで出す（#1017）。 */
-	let opcUaChanged: string | null = $state(null);
+	/** 読み直さないと次の保存ができないときの文。読み直すまで出す（#1017）。 */
+	let opcUaReloadNotice: string | null = $state(null);
 	/** 読んだ版を持つ。 */
 	const opcUaSession = new OpcUaSettingsSession();
 	let opcUaEnabled = $state(false);
@@ -251,7 +253,7 @@
 		}
 	}
 
-	/** 保存を版の違いで断られた後の読み直し。失敗したら入力も版もそのまま。 */
+	/** 保存を断られた・結果や版が確認できない後の読み直し。失敗したら入力も版もそのまま。 */
 	async function reloadChangedOpcUaSettings(): Promise<void> {
 		opcUaError = null;
 		opcUaReloading = true;
@@ -259,7 +261,7 @@
 			const loaded = await opcUaSession.load();
 			if (loaded) {
 				applyOpcUaSettings(loaded);
-				opcUaChanged = null;
+				opcUaReloadNotice = null;
 			}
 		} catch (err) {
 			opcUaError = errorMessage(err);
@@ -304,18 +306,26 @@
 		try {
 			const saved = await opcUaSession.save(input);
 			if (!saved) return;
-			applyOpcUaSettings(saved);
-			opcUaChanged = null;
-			toastStore.push(
-				'success',
-				input.enabled
-					? 'OPC UA 設定を保存しました。サーバーを起動しています'
-					: 'OPC UA 設定を保存しました'
-			);
+			if (isOpcUaRevision(saved.revision)) {
+				applyOpcUaSettings(saved);
+				opcUaReloadNotice = null;
+				toastStore.push(
+					'success',
+					input.enabled
+						? 'OPC UA 設定を保存しました。サーバーを起動しています'
+						: 'OPC UA 設定を保存しました'
+				);
+			} else {
+				// 応答の中身は当てにせず、入力は残す。
+				opcUaSavedEnabled = input.enabled;
+				opcUaReloadNotice =
+					'保存しました。ただし、新しい版を確認できないため、続けて変更する前に読み直してください。';
+			}
 			await refreshOpcUaStatus();
 		} catch (err) {
-			if (err instanceof OpcUaSettingsChangedError) opcUaChanged = err.message;
-			else opcUaError = errorMessage(err);
+			if (err instanceof OpcUaSettingsChangedError || err instanceof OpcUaSaveUnconfirmedError) {
+				opcUaReloadNotice = err.message;
+			} else opcUaError = errorMessage(err);
 		} finally {
 			opcUaSaving = false;
 		}
@@ -493,35 +503,41 @@
 					上の表示はサーバーの実際の状態です。保存済みの設定:
 					{opcUaSavedEnabled ? '有効' : '無効'}
 				</p>
-				<label class="field checkbox">
-					<input type="checkbox" bind:checked={opcUaEnabled} />
-					OPC UA サーバーを有効にする
-				</label>
-				<label class="field">
-					Bind アドレス
-					<input type="text" bind:value={opcUaBind} placeholder="127.0.0.1" required />
-				</label>
-				<label class="field">
-					ポート
-					<input type="number" min="1" max="65535" step="1" bind:value={opcUaPort} required />
-				</label>
-				<label class="field">
-					エンドポイントパス
-					<input type="text" bind:value={opcUaEndpointPath} placeholder="/" required />
-				</label>
-				<label class="field">
-					Namespace URI
-					<input
-						type="text"
-						bind:value={opcUaNamespaceUri}
-						placeholder="urn:banto:opcua:tags"
-						required
-					/>
-				</label>
-				<label class="field">
-					公開ホスト（任意）
-					<input type="text" bind:value={opcUaAdvertisedHost} placeholder="例: hub.example.local" />
-				</label>
+				<fieldset class="opcua-fields" disabled={opcUaSaving || opcUaReloading}>
+					<label class="field checkbox">
+						<input type="checkbox" bind:checked={opcUaEnabled} />
+						OPC UA サーバーを有効にする
+					</label>
+					<label class="field">
+						Bind アドレス
+						<input type="text" bind:value={opcUaBind} placeholder="127.0.0.1" required />
+					</label>
+					<label class="field">
+						ポート
+						<input type="number" min="1" max="65535" step="1" bind:value={opcUaPort} required />
+					</label>
+					<label class="field">
+						エンドポイントパス
+						<input type="text" bind:value={opcUaEndpointPath} placeholder="/" required />
+					</label>
+					<label class="field">
+						Namespace URI
+						<input
+							type="text"
+							bind:value={opcUaNamespaceUri}
+							placeholder="urn:banto:opcua:tags"
+							required
+						/>
+					</label>
+					<label class="field">
+						公開ホスト（任意）
+						<input
+							type="text"
+							bind:value={opcUaAdvertisedHost}
+							placeholder="例: hub.example.local"
+						/>
+					</label>
+				</fieldset>
 				<p class="note">
 					0.0.0.0 または :: で待ち受ける場合は、クライアントが接続するホスト名または IP
 					アドレスを入力してください。ポートや URL は不要です。
@@ -533,8 +549,8 @@
 				{#if opcUaLanWarning}
 					<p class="error" role="alert">{opcUaLanWarning}</p>
 				{/if}
-				{#if opcUaChanged}
-					<p class="error" role="alert">{opcUaChanged}</p>
+				{#if opcUaReloadNotice}
+					<p class="error" role="alert">{opcUaReloadNotice}</p>
 					<button
 						type="button"
 						disabled={opcUaSaving || opcUaReloading}
@@ -546,7 +562,12 @@
 				{#if opcUaError}
 					<p class="error" role="alert">{opcUaError}</p>
 				{/if}
-				<button type="submit" disabled={opcUaSaving || opcUaReloading}>保存(即時適用)</button>
+				<button
+					type="submit"
+					disabled={opcUaSaving || opcUaReloading || opcUaReloadNotice !== null}
+				>
+					保存(即時適用)
+				</button>
 			</form>
 		{:else}
 			<p class="note">読み込み中...</p>
@@ -555,6 +576,11 @@
 {/if}
 
 <style>
+	/* 通信中に入力を止めるためだけの囲み。枠と余白を持たせない。 */
+	.opcua-fields {
+		display: contents;
+	}
+
 	.status-pill {
 		font-size: 0.7rem;
 		font-weight: 600;

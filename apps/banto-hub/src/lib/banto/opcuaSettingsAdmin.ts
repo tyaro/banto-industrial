@@ -35,6 +35,22 @@ export class OpcUaSettingsChangedError extends Error {
 	}
 }
 
+/** 保存の応答が得られない・読めないため、保存されたかが分からない。 */
+export class OpcUaSaveUnconfirmedError extends Error {
+	constructor() {
+		super('保存できたか確認できません。読み直して確かめてください。');
+		this.name = 'OpcUaSaveUnconfirmedError';
+	}
+}
+
+/** 版の形（小文字 16 進 64 桁）。これ以外は「版を確認できない」とする。 */
+export function isOpcUaRevision(value: unknown): value is string {
+	return typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
+}
+
+const NO_REVISION_MESSAGE =
+	'Hub の応答に設定の版がありません。Hub と画面の版が合っているか確かめてください。';
+
 /**
  * listener の状態（#634、`GET /api/opcua-status`）。設定の保存（PUT）は起動の
  * 完了を待たずに返るので、起動中・起動済み・失敗（理由つき）・停止はここで見る。
@@ -95,6 +111,7 @@ async function request<T>(
 			signal
 		});
 	} catch {
+		if (method === 'PUT') throw new OpcUaSaveUnconfirmedError();
 		throw new ProviderError({ kind: 'other', message: 'サーバーに接続できません' });
 	}
 
@@ -127,6 +144,7 @@ async function request<T>(
 		return (await response.json()) as T;
 	} catch {
 		// 本文の読み取りも `signal` で打ち切られる。
+		if (method === 'PUT') throw new OpcUaSaveUnconfirmedError();
 		throw new ProviderError({ kind: 'other', message: 'サーバーに接続できません' });
 	}
 }
@@ -138,16 +156,21 @@ export function getOpcUaSettings(): Promise<LoadedOpcUaSettings> {
 /**
  * 設定を保存する。サーバーは保存して listener の停止・起動を始めたらすぐ返る
  * （#634）。起動の結果は {@link getOpcUaStatus} で見る。
+ * 版の形が違えば送らない（`If-Match` の無い保存はしない）。
  */
-export function saveOpcUaSettings(
+export async function saveOpcUaSettings(
 	input: OpcUaSettings,
 	revision: string
 ): Promise<LoadedOpcUaSettings> {
+	if (!isOpcUaRevision(revision)) {
+		throw new ProviderError({ kind: 'other', message: NO_REVISION_MESSAGE });
+	}
 	return request<LoadedOpcUaSettings>('PUT', '/api/opcua-settings', input, undefined, revision);
 }
 
 /**
  * 画面が持つ「読んだ版」。版は読み込み・保存に成功したときだけ進む（失敗では前のまま）。
+ * 保存の結果や次の版が確認できないときは版を捨て、読み直すまで保存しない。
  * 読み込みと保存は重ねない。
  */
 export class OpcUaSettingsSession {
@@ -163,6 +186,9 @@ export class OpcUaSettingsSession {
 		this.loading ??= this.api
 			.get()
 			.then((loaded) => {
+				if (!isOpcUaRevision(loaded?.revision)) {
+					throw new ProviderError({ kind: 'other', message: NO_REVISION_MESSAGE });
+				}
 				this.revision = loaded.revision;
 				return loaded;
 			})
@@ -172,14 +198,22 @@ export class OpcUaSettingsSession {
 		return this.loading;
 	}
 
-	/** 読んだ版で保存する。読み込み中・保存中・読み込みの前は何もせず `null`。 */
+	/**
+	 * 読んだ版で保存する。読み込み中・保存中・版を持たないときは何もせず `null`。
+	 * 戻り値の版が {@link isOpcUaRevision} でなければ、保存はできたが次の版が分からない。
+	 */
 	async save(input: OpcUaSettings): Promise<LoadedOpcUaSettings | null> {
 		if (this.saving || this.loading || this.revision === null) return null;
 		this.saving = true;
 		try {
 			const saved = await this.api.save(input, this.revision);
-			this.revision = saved.revision;
+			// 本文が設定の形でなければ、保存されたとも言えない。
+			if (typeof saved !== 'object' || saved === null) throw new OpcUaSaveUnconfirmedError();
+			this.revision = isOpcUaRevision(saved.revision) ? saved.revision : null;
 			return saved;
+		} catch (err) {
+			if (err instanceof OpcUaSaveUnconfirmedError) this.revision = null;
+			throw err;
 		} finally {
 			this.saving = false;
 		}

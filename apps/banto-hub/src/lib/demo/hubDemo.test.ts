@@ -393,7 +393,7 @@ describe('/api/opcua-settings の模擬', () => {
 			secureEndpoint: true,
 			signOnlyEndpoint: false,
 			plainEndpoint: false,
-			revision: 'demo'
+			revision: 'd'.repeat(64)
 		});
 	});
 });
