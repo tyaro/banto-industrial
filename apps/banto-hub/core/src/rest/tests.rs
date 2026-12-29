@@ -24,6 +24,7 @@ mod key_upgrade;
 mod local_admin;
 mod log_feed;
 mod opcua_certificates;
+mod opcua_settings;
 mod parse_addresses;
 mod postgres_connections;
 mod r2b1d_secrets;

@@ -68,12 +68,13 @@
 //! P3-a 追補・2026-08-12 - `crate::runtime::audit_prune_once`のdoc
 //! comment参照）がこの設定を読む。
 
+use std::collections::HashMap;
 use std::future::Future;
 
-use serde::{Deserialize, Serialize};
-use sqlx::SqlitePool;
-
 use banto_core::BantoError;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use sqlx::SqlitePool;
 
 pub use banto_admin_services::settings::{AuditSettings, SettingsService};
 
@@ -356,6 +357,16 @@ pub struct OpcUaSettings {
     pub plain_endpoint: bool,
 }
 
+impl OpcUaSettings {
+    /// 設定の版（#1017）。全項目の中身だけから決まる不透明な文字列で、管理 API の
+    /// `If-Match` で古い画面の保存を断るのに使う。JSON にするので項目の境目は曖昧に
+    /// ならない。中身が同じなら同じ版（A→B→A に戻ったときは巻き戻しが起きない）。
+    pub fn revision(&self) -> String {
+        let bytes = serde_json::to_vec(self).expect("OpcUaSettings は常に JSON にできる");
+        hex::encode(Sha256::digest(bytes))
+    }
+}
+
 impl Default for OpcUaSettings {
     fn default() -> Self {
         Self {
@@ -443,14 +454,7 @@ pub trait HubSettingsExt {
         config: &GrpcSettings,
     ) -> impl Future<Output = Result<(), BantoError>> + Send;
 
-    /// エンドポイントの選択（`opcua.*_endpoint`）の 3 キーが全部無い DB（この選択を足す前の
-    /// 版のもの）は、`opcua.enabled` が真なら「更新の前から」の平文だけで読む（#1017）。
-    /// それ以外の無いキーは、`enabled` を見ずに [`OpcUaSettings::default`] の値で補う
-    /// （一部だけ欠けた DB で平文を黙って開かない。何も開かない組み合わせになっても平文は
-    /// 足さない）。読み方が後の有効化で変わらないよう、Hub の起動で
-    /// [`Self::fix_opcua_endpoints`] が保存する。
-    fn opcua_config(&self) -> impl Future<Output = Result<OpcUaSettings, BantoError>> + Send;
-    /// エンドポイントの選択のうち DB に無いキーだけを、`config`（[`Self::opcua_config`] で
+    /// エンドポイントの選択のうち DB に無いキーだけを、`config`（[`read_opcua_config`] で
     /// 読んだ値）で 1 トランザクションで保存し、書いたキーと値を返す。全部あれば何も
     /// 書かずに空を返す。Hub の起動で、管理 API を開く前に呼ぶ。
     fn fix_opcua_endpoints(
@@ -620,45 +624,6 @@ impl HubSettingsExt for SettingsService {
         .await
     }
 
-    async fn opcua_config(&self) -> Result<OpcUaSettings, BantoError> {
-        let defaults = OpcUaSettings::default();
-        let enabled = self
-            .get(KEY_OPCUA_ENABLED)
-            .await?
-            .is_some_and(|v| v == "true");
-        let secure = self.get(KEY_OPCUA_SECURE_ENDPOINT).await?;
-        let sign_only = self.get(KEY_OPCUA_SIGN_ONLY_ENDPOINT).await?;
-        let plain = self.get(KEY_OPCUA_PLAIN_ENDPOINT).await?;
-        // 3 キーが全部無く有効なら、更新の前からの接続を切らないよう平文だけ。
-        let before_update = enabled && secure.is_none() && sign_only.is_none() && plain.is_none();
-        let endpoint =
-            |stored: Option<String>, default: bool| stored.map_or(default, |v| v == "true");
-        Ok(OpcUaSettings {
-            enabled,
-            bind: self.get(KEY_OPCUA_BIND).await?.unwrap_or(defaults.bind),
-            port: self
-                .get(KEY_OPCUA_PORT)
-                .await?
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(defaults.port),
-            endpoint_path: self
-                .get(KEY_OPCUA_ENDPOINT_PATH)
-                .await?
-                .unwrap_or(defaults.endpoint_path),
-            namespace_uri: self
-                .get(KEY_OPCUA_NAMESPACE_URI)
-                .await?
-                .unwrap_or(defaults.namespace_uri),
-            advertised_host: self
-                .get(KEY_OPCUA_ADVERTISED_HOST)
-                .await?
-                .filter(|v| !v.is_empty()),
-            secure_endpoint: endpoint(secure, !before_update && defaults.secure_endpoint),
-            sign_only_endpoint: endpoint(sign_only, !before_update && defaults.sign_only_endpoint),
-            plain_endpoint: endpoint(plain, before_update || defaults.plain_endpoint),
-        })
-    }
-
     async fn fix_opcua_endpoints(
         &self,
         config: &OpcUaSettings,
@@ -699,6 +664,46 @@ impl HubSettingsExt for SettingsService {
     }
 }
 
+/// OPC UA の設定を、1 回の `SELECT` で読む。キーごとに読むと、並行する保存（1
+/// トランザクション）の前後が混ざった、存在しない組（と版）を返しうる（#1017）。
+///
+/// エンドポイントの選択（`opcua.*_endpoint`）の 3 キーが全部無い DB（この選択を足す前の
+/// 版のもの）は、`opcua.enabled` が真なら「更新の前から」の平文だけで読む（#1017）。
+/// それ以外の無いキーは、`enabled` を見ずに [`OpcUaSettings::default`] の値で補う
+/// （一部だけ欠けた DB で平文を黙って開かない。何も開かない組み合わせになっても平文は
+/// 足さない）。読み方が後の有効化で変わらないよう、Hub の起動で
+/// [`HubSettingsExt::fix_opcua_endpoints`] が保存する。
+pub async fn read_opcua_config(pool: &SqlitePool) -> Result<OpcUaSettings, BantoError> {
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT key, value FROM settings WHERE key LIKE 'opcua.%'")
+            .fetch_all(pool)
+            .await
+            .map_err(banto_storage::storage_error)?;
+    let mut stored: HashMap<String, String> = rows.into_iter().collect();
+    let mut take = |key: &str| stored.remove(key);
+    let defaults = OpcUaSettings::default();
+    let enabled = take(KEY_OPCUA_ENABLED).is_some_and(|v| v == "true");
+    let secure = take(KEY_OPCUA_SECURE_ENDPOINT);
+    let sign_only = take(KEY_OPCUA_SIGN_ONLY_ENDPOINT);
+    let plain = take(KEY_OPCUA_PLAIN_ENDPOINT);
+    // 3 キーが全部無く有効なら、更新の前からの接続を切らないよう平文だけ。
+    let before_update = enabled && secure.is_none() && sign_only.is_none() && plain.is_none();
+    let endpoint = |stored: Option<String>, default: bool| stored.map_or(default, |v| v == "true");
+    Ok(OpcUaSettings {
+        enabled,
+        bind: take(KEY_OPCUA_BIND).unwrap_or(defaults.bind),
+        port: take(KEY_OPCUA_PORT)
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(defaults.port),
+        endpoint_path: take(KEY_OPCUA_ENDPOINT_PATH).unwrap_or(defaults.endpoint_path),
+        namespace_uri: take(KEY_OPCUA_NAMESPACE_URI).unwrap_or(defaults.namespace_uri),
+        advertised_host: take(KEY_OPCUA_ADVERTISED_HOST).filter(|v| !v.is_empty()),
+        secure_endpoint: endpoint(secure, !before_update && defaults.secure_endpoint),
+        sign_only_endpoint: endpoint(sign_only, !before_update && defaults.sign_only_endpoint),
+        plain_endpoint: endpoint(plain, before_update || defaults.plain_endpoint),
+    })
+}
+
 /// OPC UA のエンドポイントの選択の、保存するキーと値。
 fn opcua_endpoint_pairs(config: &OpcUaSettings) -> [(&'static str, &'static str); 3] {
     let text = |on: bool| if on { "true" } else { "false" };
@@ -718,8 +723,12 @@ mod tests {
     use crate::db::{migrate_memory, Db};
 
     async fn service() -> SettingsService {
+        service_with_pool().await.0
+    }
+
+    async fn service_with_pool() -> (SettingsService, SqlitePool) {
         let pool = migrate_memory().await.expect("migrate_memory");
-        SettingsService::new(Db::Sqlite(pool))
+        (SettingsService::new(Db::Sqlite(pool.clone())), pool)
     }
 
     #[tokio::test]
@@ -730,9 +739,9 @@ mod tests {
 
     #[tokio::test]
     async fn opcua_settings_round_trip_is_atomic_and_defaults_disabled() {
-        let svc = service().await;
+        let (svc, pool) = service_with_pool().await;
         assert_eq!(
-            svc.opcua_config().await.expect("default"),
+            read_opcua_config(&pool).await.expect("default"),
             OpcUaSettings::default()
         );
         let config = OpcUaSettings {
@@ -747,7 +756,29 @@ mod tests {
             plain_endpoint: true,
         };
         svc.set_opcua_config(&config).await.expect("save");
-        assert_eq!(svc.opcua_config().await.expect("load"), config);
+        assert_eq!(read_opcua_config(&pool).await.expect("load"), config);
+    }
+
+    /// #1017: 版は全項目のどれを変えても変わり、同じ中身なら同じ。
+    #[test]
+    fn opcua_revision_follows_every_field() {
+        let base = OpcUaSettings::default();
+        assert_eq!(base.revision(), base.clone().revision());
+        assert_eq!(base.revision().len(), 64);
+        let body = serde_json::to_value(&base).unwrap();
+        for (key, value) in body.as_object().unwrap() {
+            let other = match value {
+                serde_json::Value::Bool(on) => serde_json::json!(!on),
+                serde_json::Value::Number(n) => serde_json::json!(n.as_u64().unwrap() + 1),
+                serde_json::Value::String(text) => serde_json::json!(format!("{text}x")),
+                serde_json::Value::Null => serde_json::json!("hub.example.local"),
+                other => panic!("{key}: {other}"),
+            };
+            let mut changed = body.clone();
+            changed[key] = other;
+            let changed: OpcUaSettings = serde_json::from_value(changed).unwrap();
+            assert_ne!(changed.revision(), base.revision(), "{key}");
+        }
     }
 
     /// `(secure, sign_only, plain)`。
@@ -767,14 +798,18 @@ mod tests {
             (Some("false"), (true, false, false)),
             (None, (true, false, false)),
         ] {
-            let svc = service().await;
+            let (svc, pool) = service_with_pool().await;
             if let Some(enabled) = enabled {
                 svc.set(KEY_OPCUA_ENABLED, enabled).await.unwrap();
             }
-            let config = svc.opcua_config().await.unwrap();
+            let config = read_opcua_config(&pool).await.unwrap();
             assert_eq!(endpoints(&config), expected, "{enabled:?}");
             assert_eq!(svc.fix_opcua_endpoints(&config).await.unwrap().len(), 3);
-            assert_eq!(svc.opcua_config().await.unwrap(), config, "{enabled:?}");
+            assert_eq!(
+                read_opcua_config(&pool).await.unwrap(),
+                config,
+                "{enabled:?}"
+            );
             assert!(
                 svc.fix_opcua_endpoints(&config).await.unwrap().is_empty(),
                 "2 回目は書かない"
@@ -785,12 +820,12 @@ mod tests {
     /// #1017: 無効のまま更新 → 起動で保存 → 有効にしても「更新の前から」とは読まない。
     #[tokio::test]
     async fn opcua_endpoints_fixed_while_disabled_survive_enabling() {
-        let svc = service().await;
+        let (svc, pool) = service_with_pool().await;
         svc.set(KEY_OPCUA_ENABLED, "false").await.unwrap();
-        let config = svc.opcua_config().await.unwrap();
+        let config = read_opcua_config(&pool).await.unwrap();
         assert_eq!(svc.fix_opcua_endpoints(&config).await.unwrap().len(), 3);
         svc.set(KEY_OPCUA_ENABLED, "true").await.unwrap();
-        let enabled = svc.opcua_config().await.unwrap();
+        let enabled = read_opcua_config(&pool).await.unwrap();
         assert!(enabled.enabled);
         assert_eq!(endpoints(&enabled), (true, false, false));
     }
@@ -807,10 +842,10 @@ mod tests {
             (KEY_OPCUA_PLAIN_ENDPOINT, "false", (true, false, false)),
             (KEY_OPCUA_PLAIN_ENDPOINT, "true", (true, false, true)),
         ] {
-            let svc = service().await;
+            let (svc, pool) = service_with_pool().await;
             svc.set(KEY_OPCUA_ENABLED, "true").await.unwrap();
             svc.set(key, value).await.unwrap();
-            let config = svc.opcua_config().await.unwrap();
+            let config = read_opcua_config(&pool).await.unwrap();
             assert_eq!(endpoints(&config), expected, "{key}={value}");
             // あるキーと食い違う値を渡しても、書くのは無いキーだけ。
             let stale = OpcUaSettings {
@@ -832,7 +867,7 @@ mod tests {
         let pool = migrate_memory().await.expect("migrate_memory");
         let svc = SettingsService::new(Db::Sqlite(pool.clone()));
         svc.set(KEY_OPCUA_ENABLED, "true").await.unwrap();
-        let config = svc.opcua_config().await.unwrap();
+        let config = read_opcua_config(&pool).await.unwrap();
         sqlx::query(
             "CREATE TRIGGER refuse_settings BEFORE INSERT ON settings \
              BEGIN SELECT RAISE(ABORT, 'refused'); END",
@@ -841,13 +876,13 @@ mod tests {
         .await
         .unwrap();
         assert!(svc.fix_opcua_endpoints(&config).await.is_err());
-        assert_eq!(svc.opcua_config().await.unwrap(), config);
+        assert_eq!(read_opcua_config(&pool).await.unwrap(), config);
         sqlx::query("DROP TRIGGER refuse_settings")
             .execute(&pool)
             .await
             .unwrap();
         assert_eq!(svc.fix_opcua_endpoints(&config).await.unwrap().len(), 3);
-        assert_eq!(svc.opcua_config().await.unwrap(), config);
+        assert_eq!(read_opcua_config(&pool).await.unwrap(), config);
     }
 
     /// #1017: 保存の本文に 3 つの選択のどれかが無ければ断る（既定で埋めない）。

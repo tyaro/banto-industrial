@@ -20,7 +20,7 @@ import type { PublicationSettings } from '#lib/banto/groupPublication.js';
 import type { HeartbeatEntry } from '#lib/banto/heartbeat.js';
 import type { LocalAdminStatus } from '#lib/banto/localAdmin.js';
 import type { CollectionTimingResponse, RawStatusResponse } from '#lib/banto/hubStatus.js';
-import type { OpcUaSettings } from '#lib/banto/opcuaSettingsAdmin.js';
+import type { LoadedOpcUaSettings } from '#lib/banto/opcuaSettingsAdmin.js';
 import type { PendingChange } from '#lib/banto/pendingChangesAdmin.js';
 import type { AdminWriteTarget } from '#lib/banto/tagWrite.js';
 import type {
@@ -309,8 +309,9 @@ export function createHubRoutes(registry: HubRegistry = new HubRegistry()): Demo
 					advertisedHost: null,
 					secureEndpoint: true,
 					signOnlyEndpoint: false,
-					plainEndpoint: false
-				} satisfies OpcUaSettings)
+					plainEndpoint: false,
+					revision: 'd'.repeat(64)
+				} satisfies LoadedOpcUaSettings)
 		},
 
 		// --- 接続 ---

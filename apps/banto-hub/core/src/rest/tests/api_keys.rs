@@ -1,7 +1,7 @@
 use super::super::*;
 use super::common::{
-    admin_delete, admin_get, admin_post, admin_put, issue_api_key, seed_scope_fixture, test_env,
-    test_env_with_clock, v1_get, CLIENT_HEADER,
+    admin_delete, admin_get, admin_post, audit_rows_for, issue_api_key, put_opcua_settings,
+    seed_scope_fixture, test_env, test_env_with_clock, v1_get, CLIENT_HEADER,
 };
 use axum::body::Body;
 use axum::http::Request as HttpRequest;
@@ -979,18 +979,6 @@ async fn last_used_at_is_populated_after_a_request() {
     assert!(after_entry.last_used_at.is_some());
 }
 
-/// 監査の `resource` ごとの行の数（503 の試験で「監査しない」を確かめる）。
-async fn audit_rows_for(pool: &sqlx::SqlitePool, resource: &str) -> usize {
-    AuditLogService::new(Db::Sqlite(pool.clone()))
-        .list(ListParams::default())
-        .await
-        .unwrap()
-        .rows
-        .iter()
-        .filter(|row| row.resource == resource)
-        .count()
-}
-
 /// Hub の終了中（`manager.detached()` の受付を閉じた後）は、API キーの発行・失効・
 /// 削除・トリップ解除のどれも 503 で、キーは変わらず、監査もしない。
 #[tokio::test]
@@ -1075,7 +1063,8 @@ async fn opcua_settings_put_is_503_after_the_shutdown_closed_it() {
     env.manager.detached().close();
     let mut changed = initial.clone();
     changed["port"] = json!(14840);
-    let (status, body) = admin_put(&router, "/api/opcua-settings", &token, changed).await;
+    let current = format!("\"{}\"", initial["revision"].as_str().unwrap());
+    let (status, _, body) = put_opcua_settings(&router, &token, Some(&current), &changed).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body:?}");
     assert_eq!(
         body,

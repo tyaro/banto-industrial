@@ -1161,7 +1161,7 @@ impl HubRuntime {
         grpc_server.apply(&grpc_settings).await;
         let opcua =
             crate::opcua::OpcUaPublisher::new(manager.clone(), opcua_pki_dir, opcua_profile);
-        let opcua_settings = settings.opcua_config().await;
+        let opcua_settings = crate::settings::read_opcua_config(&manager.pool()).await;
         let opcua_settings_loaded = opcua_settings.is_ok();
         let opcua_settings = opcua_settings.unwrap_or_else(|err| {
             log_err_line(&format!(
@@ -3444,8 +3444,7 @@ mod tests {
             assert_eq!(hub.opcua.status().state, crate::opcua::OpcUaState::Running);
             hub.shutdown().await;
             let pool = init_db(&db_path).await.expect("reopen DB");
-            let config = SettingsService::new(Db::Sqlite(pool.clone()))
-                .opcua_config()
+            let config = crate::settings::read_opcua_config(&pool)
                 .await
                 .expect("settings");
             assert!(config.enabled);
@@ -3478,8 +3477,14 @@ mod tests {
         let authorization = token
             .map(|token| format!("Authorization: Bearer {token}\r\n"))
             .unwrap_or_default();
+        // 本文に `revision`（GET・PUT の応答の版）があれば、PUT の `If-Match` に使う。
+        let if_match = body
+            .filter(|_| method == "PUT")
+            .and_then(|body| body["revision"].as_str())
+            .map(|revision| format!("If-Match: \"{revision}\"\r\n"))
+            .unwrap_or_default();
         let request = format!(
-            "{method} {path} HTTP/1.0\r\nHost: {addr}\r\nX-Banto-Client: banto\r\n{authorization}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            "{method} {path} HTTP/1.0\r\nHost: {addr}\r\nX-Banto-Client: banto\r\n{authorization}{if_match}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
             payload.len()
         );
         let mut stream = tokio::net::TcpStream::connect(addr)
@@ -3829,19 +3834,16 @@ mod tests {
         // 10 秒の上限）。listener の起動は Windows CI で 10 秒を超えることがある
         // （一時 RSA 鍵の生成を含む）ので、起動済みは状態の API で待つ
         // （ハング検出用の有限な上限）。
-        assert_eq!(
-            call(
-                addr,
-                "enable OPC UA listener",
-                "PUT",
-                Some(token),
-                Some(&enabled),
-                Duration::from_secs(10),
-            )
-            .await
-            .0,
-            200
-        );
+        let (status, mut enabled) = call(
+            addr,
+            "enable OPC UA listener",
+            "PUT",
+            Some(token),
+            Some(&enabled),
+            Duration::from_secs(10),
+        )
+        .await;
+        assert_eq!(status, 200);
         let started = tokio::time::Instant::now();
         let running = loop {
             let (status, body) = call_path(
@@ -3890,19 +3892,16 @@ mod tests {
             .expect("OPC UA listener started");
 
         enabled["enabled"] = serde_json::json!(false);
-        assert_eq!(
-            call(
-                addr,
-                "disable OPC UA listener",
-                "PUT",
-                Some(token),
-                Some(&enabled),
-                Duration::from_secs(10),
-            )
-            .await
-            .0,
-            200
-        );
+        let (status, disabled) = call(
+            addr,
+            "disable OPC UA listener",
+            "PUT",
+            Some(token),
+            Some(&enabled),
+            Duration::from_secs(10),
+        )
+        .await;
+        assert_eq!(status, 200);
         assert_eq!(
             call(
                 addr,
@@ -3914,7 +3913,7 @@ mod tests {
             )
             .await
             .1,
-            enabled
+            disabled
         );
         assert!(hub.opcua.endpoint_and_namespace().await.is_none());
         assert!(tokio::net::TcpStream::connect(("127.0.0.1", opcua_port))
