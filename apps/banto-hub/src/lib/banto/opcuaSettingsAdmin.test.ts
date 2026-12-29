@@ -162,10 +162,27 @@ describe('OPC UA の設定の版の照合（#1017）', () => {
 		expect(save.mock.calls[1][1]).toBe(V2);
 	});
 
-	it.each([
+	it.each<[string, () => Promise<Response>]>([
 		['接続断', () => Promise.reject(new TypeError('offline'))],
 		['壊れた本文', async () => new Response('{', { status: 200 })],
-		['null の本文', async () => new Response('null', { status: 200 })]
+		['null の本文', async () => new Response('null', { status: 200 })],
+		['配列の本文', async () => new Response('[]', { status: 200 })],
+		['空のオブジェクト', async () => new Response('{}', { status: 200 })],
+		...Object.entries({
+			enabled: 'true',
+			port: '4840',
+			bind: null,
+			endpointPath: 1,
+			namespaceUri: null,
+			secureEndpoint: 'false',
+			signOnlyEndpoint: null,
+			plainEndpoint: 0,
+			advertisedHost: 1
+		}).map(([key, value]): [string, () => Promise<Response>] => [
+			`${key} の型違い`,
+			async () => new Response(JSON.stringify({ ...settings(V2), [key]: value }))
+		]),
+		['504 の HTML', async () => new Response('<html></html>', { status: 504 })]
 	])('保存の結果が分からない（%s）ときは、読み直しまで送らない', async (_name, reply) => {
 		const fetchMock = vi.fn<typeof fetch>(reply);
 		vi.stubGlobal('fetch', fetchMock);
@@ -183,8 +200,27 @@ describe('OPC UA の設定の版の照合（#1017）', () => {
 	});
 
 	it.each([
+		[500, { kind: 'storage', message: '書けません' }],
+		[503, { error: 'unavailable', message: '停止中' }]
+	])('%i は結果不明で、Hub の文を添える', async (status, body) => {
+		const fetchMock = respond(status, body);
+		vi.stubGlobal('fetch', fetchMock);
+		const session = new OpcUaSettingsSession({
+			get: async () => settings(V1),
+			save: saveOpcUaSettings
+		});
+		await session.load();
+		const error = await session.save(settings(V1)).catch((e: unknown) => e);
+		expect(error).toBeInstanceOf(OpcUaSaveUnconfirmedError);
+		expect(error).toHaveProperty('message', expect.stringContaining(`（${body.message}）`));
+		expect(await session.save(settings(V1))).toBeNull();
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+	});
+
+	it.each([
 		[412, { error: 'opcua_settings_changed', message: '変更' }],
-		[422, { kind: 'validation', message: '不正' }]
+		[422, { kind: 'validation', message: '不正' }],
+		[428, { error: 'precondition_required', message: '版が必要' }]
 	])('サーバーが %i で断ったときは版を保つ', async (status, body) => {
 		const fetchMock = respond(status, body);
 		vi.stubGlobal('fetch', fetchMock);

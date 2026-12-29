@@ -35,10 +35,13 @@ export class OpcUaSettingsChangedError extends Error {
 	}
 }
 
-/** 保存の応答が得られない・読めないため、保存されたかが分からない。 */
+/** 保存の応答が得られない・読めない・5xx のため、保存されたかが分からない。 */
 export class OpcUaSaveUnconfirmedError extends Error {
-	constructor() {
-		super('保存できたか確認できません。読み直して確かめてください。');
+	/** `detail` は Hub の本文の `message`（原因が分かるとき）。 */
+	constructor(detail?: string) {
+		super(
+			'保存できたか確認できません。読み直して確かめてください。' + (detail ? `（${detail}）` : '')
+		);
 		this.name = 'OpcUaSaveUnconfirmedError';
 	}
 }
@@ -46,6 +49,20 @@ export class OpcUaSaveUnconfirmedError extends Error {
 /** 版の形（小文字 16 進 64 桁）。これ以外は「版を確認できない」とする。 */
 export function isOpcUaRevision(value: unknown): value is string {
 	return typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
+}
+
+/** 保存の応答の本文が設定の形か。版は問わない。 */
+function isOpcUaSettings(value: unknown): value is OpcUaSettings {
+	if (typeof value !== 'object' || value === null) return false;
+	const v = value as Record<string, unknown>;
+	return (
+		['enabled', 'secureEndpoint', 'signOnlyEndpoint', 'plainEndpoint'].every(
+			(key) => typeof v[key] === 'boolean'
+		) &&
+		['bind', 'endpointPath', 'namespaceUri'].every((key) => typeof v[key] === 'string') &&
+		typeof v.port === 'number' &&
+		(v.advertisedHost === null || typeof v.advertisedHost === 'string')
+	);
 }
 
 const NO_REVISION_MESSAGE =
@@ -113,6 +130,13 @@ async function request<T>(
 	} catch {
 		if (method === 'PUT') throw new OpcUaSaveUnconfirmedError();
 		throw new ProviderError({ kind: 'other', message: 'サーバーに接続できません' });
+	}
+
+	// 中継の 502/504 では Hub が保存を終えていることがある。Hub 自身の 5xx とは見分けられない。
+	if (method === 'PUT' && response.status >= 500) {
+		const error = (await response.json().catch(() => null)) as { message?: unknown } | null;
+		const message = error?.message;
+		throw new OpcUaSaveUnconfirmedError(typeof message === 'string' ? message : undefined);
 	}
 
 	if (!response.ok) {
@@ -208,7 +232,7 @@ export class OpcUaSettingsSession {
 		try {
 			const saved = await this.api.save(input, this.revision);
 			// 本文が設定の形でなければ、保存されたとも言えない。
-			if (typeof saved !== 'object' || saved === null) throw new OpcUaSaveUnconfirmedError();
+			if (!isOpcUaSettings(saved)) throw new OpcUaSaveUnconfirmedError();
 			this.revision = isOpcUaRevision(saved.revision) ? saved.revision : null;
 			return saved;
 		} catch (err) {
