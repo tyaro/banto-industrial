@@ -1,7 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
 	isLanExposure,
 	opcUaCertificateMayChange,
+	opcUaNextSavedDoubt,
 	opcUaPlainLanNotice,
 	opcUaPlainLanWarning,
 	opcUaSaveConfirmReasons,
@@ -9,7 +10,14 @@ import {
 	opcUaSwitchHint,
 	validateOpcUaSettings
 } from './opcuaSettingsForm';
-import type { OpcUaSettings } from './opcuaSettingsAdmin';
+import {
+	OpcUaSaveUnconfirmedError,
+	OpcUaSettingsChangedError,
+	type OpcUaSettings
+} from './opcuaSettingsAdmin';
+
+// 結果の型を借りるだけなので、読み込み時に接続を始める setup は差し替える。
+vi.mock('./setup', () => ({ CSRF_HEADER: {} }));
 
 const defaults: OpcUaSettings = {
 	enabled: false,
@@ -124,12 +132,80 @@ describe('OPC UA の平文の警告と切り替えの手順（#1017）', () => {
 	});
 });
 
+describe('OPC UA の保存済みの表示が古いかもしれないとき（#1017）', () => {
+	const secureOnly: OpcUaSettings = {
+		...defaults,
+		enabled: true,
+		bind: '0.0.0.0',
+		advertisedHost: 'hub.local'
+	};
+	const plain: OpcUaSettings = { ...secureOnly, plainEndpoint: true };
+	const unconfirmed = opcUaNextSavedDoubt(null, {
+		type: 'saveFailed',
+		error: new OpcUaSaveUnconfirmedError(),
+		sent: plain
+	});
+	const changed = opcUaNextSavedDoubt(null, {
+		type: 'saveFailed',
+		error: new OpcUaSettingsChangedError(),
+		sent: plain
+	});
+
+	it('結果不明の後は、入力で平文を外しても警告が残る', () => {
+		expect(opcUaPlainLanNotice(secureOnly, secureOnly, unconfirmed)).toContain(
+			'前の保存の結果を確認できない'
+		);
+		// 前に読んだ設定だけが公開中でも同じ。
+		const closing = opcUaNextSavedDoubt(null, {
+			type: 'saveFailed',
+			error: new OpcUaSaveUnconfirmedError(),
+			sent: secureOnly
+		});
+		expect(opcUaPlainLanNotice(plain, secureOnly, closing)).toContain('可能性');
+	});
+
+	it('読み直しの失敗では消えず、読み直せたら読んだ内容の警告になる', () => {
+		const failed = opcUaNextSavedDoubt(unconfirmed, { type: 'loadFailed' });
+		expect(failed).toEqual(unconfirmed);
+		const loaded = opcUaNextSavedDoubt(failed, { type: 'loaded' });
+		expect(loaded).toBeNull();
+		expect(opcUaPlainLanNotice(secureOnly, secureOnly, loaded)).toBeNull();
+		expect(opcUaPlainLanNotice(plain, plain, loaded)).toContain('いまも平文');
+	});
+
+	it('別の変更で断られた後は、公開中かどうかを言い切らない', () => {
+		for (const saved of [plain, secureOnly]) {
+			const notice = opcUaPlainLanNotice(saved, secureOnly, changed);
+			expect(notice).toContain('別の変更');
+			expect(notice).not.toContain('いまも');
+		}
+	});
+
+	it('平文と関係ない結果不明では出さない', () => {
+		const doubt = opcUaNextSavedDoubt(null, {
+			type: 'saveFailed',
+			error: new OpcUaSaveUnconfirmedError(),
+			sent: { ...secureOnly, port: 4841 }
+		});
+		expect(doubt).not.toBeNull();
+		expect(opcUaPlainLanNotice(secureOnly, secureOnly, doubt)).toBeNull();
+	});
+
+	it('ほかの失敗では状態を変えず、古いかもしれない間は切り替えの手順を出さない', () => {
+		expect(
+			opcUaNextSavedDoubt(null, { type: 'saveFailed', error: new Error('x'), sent: plain })
+		).toBeNull();
+		const plainOnly = { ...plain, secureEndpoint: false };
+		expect(opcUaSwitchHint(plainOnly, unconfirmed)).toBeNull();
+		expect(opcUaSwitchHint(plainOnly, changed)).toBeNull();
+	});
+});
+
 describe('OPC UA の保存の前の確認（#1017）', () => {
 	const running: OpcUaSettings = { ...defaults, enabled: true };
 
 	it('当てはまる理由が無ければ確認しない', () => {
 		expect(opcUaSaveConfirmReasons(running, running)).toEqual([]);
-		expect(opcUaSaveConfirmReasons(running, { ...running, port: 4841 })).toEqual([]);
 		expect(opcUaSaveConfirmReasons(running, { ...running, plainEndpoint: true })).toEqual([]);
 	});
 
@@ -152,6 +228,28 @@ describe('OPC UA の保存の前の確認（#1017）', () => {
 		]);
 		// 保存済みが無効なら、開いているものは無い。
 		expect(opcUaSaveConfirmReasons({ ...all, enabled: false }, running)).toEqual([]);
+	});
+
+	it('有効のまま接続先の項目を変えるときは、項目を並べる', () => {
+		for (const [change, label] of [
+			[{ port: 4841 }, 'ポート'],
+			[{ endpointPath: '/a' }, 'エンドポイントパス'],
+			[{ namespaceUri: 'urn:x' }, 'Namespace URI'],
+			[{ advertisedHost: 'localhost' }, '公開ホスト'],
+			[{ bind: '::1' }, '待受アドレス']
+		] as const) {
+			const input = { ...running, ...change };
+			expect(opcUaSaveConfirmReasons(running, input)).toEqual([
+				expect.stringContaining(`${label}を変えます`)
+			]);
+			expect(opcUaSaveConfirmReasons(defaults, input)).toEqual([]);
+			expect(opcUaSaveConfirmReasons(running, { ...input, enabled: false })[0]).not.toContain(
+				'を変えます'
+			);
+		}
+		expect(
+			opcUaSaveConfirmReasons(running, { ...running, port: 4841, namespaceUri: 'urn:x' })
+		).toEqual([expect.stringContaining('ポート、Namespace URIを変えます')]);
 	});
 
 	it('証明書に求めるホストが増えるときだけ、作り直しになりうる', () => {

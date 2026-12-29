@@ -1,4 +1,9 @@
-import type { OpcUaSettings, OpcUaStatus } from './opcuaSettingsAdmin';
+import {
+	OpcUaSaveUnconfirmedError,
+	OpcUaSettingsChangedError,
+	type OpcUaSettings,
+	type OpcUaStatus
+} from './opcuaSettingsAdmin';
 
 /** 状態のピルの表示（#634）。`tone` は `ok`・`bad`・中立（`null`）。 */
 export function opcUaStatusPill(status: OpcUaStatus | null): {
@@ -93,19 +98,57 @@ function isPlainLanOpen(settings: OpcUaSettings): boolean {
 }
 
 /**
- * 画面に出し続ける平文の警告（1 つだけ）。保存済みが公開中なら、入力を変えている間も
- * そちらを出す。そうでなければ入力中の値の警告。
+ * 保存済みの表示が古いかもしれない状態。結果が分からない保存（送った設定を持つ）と、
+ * 別の変更で断られた保存（今の設定は分からない）。設定を読み直せたら消す。
  */
-export function opcUaPlainLanNotice(saved: OpcUaSettings, input: OpcUaSettings): string | null {
+export type OpcUaSavedDoubt = { kind: 'unconfirmed'; sent: OpcUaSettings } | { kind: 'changed' };
+
+/** 保存と読み直しの結果から、次の状態を決める。 */
+export function opcUaNextSavedDoubt(
+	doubt: OpcUaSavedDoubt | null,
+	result:
+		| { type: 'loaded' }
+		| { type: 'loadFailed' }
+		| { type: 'saveFailed'; error: unknown; sent: OpcUaSettings }
+): OpcUaSavedDoubt | null {
+	if (result.type === 'loaded') return null;
+	if (result.type === 'saveFailed') {
+		if (result.error instanceof OpcUaSaveUnconfirmedError) {
+			return { kind: 'unconfirmed', sent: result.sent };
+		}
+		if (result.error instanceof OpcUaSettingsChangedError) return { kind: 'changed' };
+	}
+	return doubt;
+}
+
+/**
+ * 画面に出し続ける平文の警告（1 つだけ）。保存済みの表示が古いかもしれない間は、
+ * 言い切らない文を出す。次に、保存済みが公開中ならその警告（入力を変えている間も）。
+ * そうでなければ入力中の値の警告。
+ */
+export function opcUaPlainLanNotice(
+	saved: OpcUaSettings,
+	input: OpcUaSettings,
+	doubt: OpcUaSavedDoubt | null = null
+): string | null {
+	if (doubt?.kind === 'changed') {
+		return 'LAN への公開に注意: 別の変更で、平文・匿名の接続が LAN に公開されている可能性があります。読み直して確かめてください。';
+	}
+	if (doubt?.kind === 'unconfirmed' && (isPlainLanOpen(saved) || isPlainLanOpen(doubt.sent))) {
+		return 'LAN への公開に注意: 前の保存の結果を確認できないため、平文・匿名の接続を LAN に公開している可能性があります。読み直して確かめてください。認証・暗号化なしでタグ値が読まれるおそれがあります。';
+	}
 	if (isPlainLanOpen(saved)) {
 		return 'LAN への公開に注意: 保存済みの設定では、いまも平文・匿名の接続を LAN に公開しています。認証・暗号化なしでタグ値が読めます。信頼できる閉域網でのみ有効にしてください。';
 	}
 	return opcUaPlainLanWarning(input, input.bind, input.advertisedHost ?? '');
 }
 
-/** 保存済みが平文だけのときの、暗号化へ切り替える手順。 */
-export function opcUaSwitchHint(saved: OpcUaSettings): string | null {
-	if (!saved.enabled || !saved.plainEndpoint || saved.secureEndpoint) return null;
+/** 保存済みが平文だけのときの、暗号化へ切り替える手順。保存済みが古いかもしれない間は出さない。 */
+export function opcUaSwitchHint(
+	saved: OpcUaSettings,
+	doubt: OpcUaSavedDoubt | null = null
+): string | null {
+	if (doubt || !saved.enabled || !saved.plainEndpoint || saved.secureEndpoint) return null;
 	return '暗号化へ切り替えるには、平文を開いたまま暗号化した接続も選んで保存し、相手の証明書を信頼して、暗号化した接続でつながることを確かめてから平文を閉じます。';
 }
 
@@ -153,6 +196,26 @@ export function opcUaSaveConfirmReasons(saved: OpcUaSettings, input: OpcUaSettin
 		.map(([, label]) => label);
 	if (closed.length > 0) {
 		reasons.push(`${closed.join('、')}を閉じます。使っている相手はつながらなくなります。`);
+	}
+	// 有効のまま接続先が変わると、相手の設定し直しが要りうる。
+	if (saved.enabled && input.enabled) {
+		const changed = (
+			[
+				['port', 'ポート'],
+				['endpointPath', 'エンドポイントパス'],
+				['namespaceUri', 'Namespace URI'],
+				['advertisedHost', '公開ホスト'],
+				['bind', '待受アドレス']
+			] as const
+		)
+			.filter(([key]) => (saved[key] ?? '') !== (input[key] ?? ''))
+			.map(([, label]) => label);
+		if (changed.length > 0) {
+			const tags = changed.includes('Namespace URI') ? '（Namespace URI はタグの指定）' : '';
+			reasons.push(
+				`${changed.join('、')}を変えます。相手の接続先${tags}の設定し直しが必要になることがあります。`
+			);
+		}
 	}
 	if (opcUaCertificateMayChange(saved, input)) {
 		reasons.push(

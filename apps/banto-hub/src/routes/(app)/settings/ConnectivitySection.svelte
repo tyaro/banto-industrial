@@ -39,12 +39,14 @@
 	} from '#lib/banto/opcuaSettingsAdmin.js';
 	import {
 		isLanExposure,
+		opcUaNextSavedDoubt,
 		opcUaPlainLanNotice,
 		opcUaSaveConfirmReasons,
 		opcUaStatusPill,
 		opcUaSwitchHint,
 		validateOpcUaSettings,
-		type OpcUaEndpoints
+		type OpcUaEndpoints,
+		type OpcUaSavedDoubt
 	} from '#lib/banto/opcuaSettingsForm.js';
 	import { OpcUaStatusPoller } from '#lib/banto/opcuaStatusPoller.js';
 	import { toastStore } from '#lib/toast.svelte.js';
@@ -173,6 +175,8 @@
 	let opcUaEnabled = $state(false);
 	/** 保存済みの設定。警告と保存の前の確認が、入力と比べる。 */
 	let opcUaSaved: OpcUaSettings | null = $state(null);
+	/** `opcUaSaved` が古いかもしれないときの理由。読み直せたら消える。 */
+	let opcUaDoubt: OpcUaSavedDoubt | null = $state(null);
 	/** 確認を待っている保存。確認した値をそのまま送る。 */
 	let opcUaPending: { input: OpcUaSettings; reasons: string[] } | null = $state(null);
 	let opcUaBind = $state('127.0.0.1');
@@ -195,8 +199,10 @@
 		advertisedHost: opcUaAdvertisedHost.trim() || null,
 		...opcUaEndpoints
 	});
-	const opcUaLanWarning = $derived(opcUaSaved ? opcUaPlainLanNotice(opcUaSaved, opcUaInput) : null);
-	const opcUaHint = $derived(opcUaSaved ? opcUaSwitchHint(opcUaSaved) : null);
+	const opcUaLanWarning = $derived(
+		opcUaSaved ? opcUaPlainLanNotice(opcUaSaved, opcUaInput, opcUaDoubt) : null
+	);
+	const opcUaHint = $derived(opcUaSaved ? opcUaSwitchHint(opcUaSaved, opcUaDoubt) : null);
 	const opcUaLanExposure = $derived(isLanExposure(opcUaBind, opcUaAdvertisedHost));
 
 	/*
@@ -277,6 +283,7 @@
 				opcUaReloadNotice = null;
 			}
 		} catch (err) {
+			opcUaDoubt = opcUaNextSavedDoubt(opcUaDoubt, { type: 'loadFailed' });
 			opcUaError = errorMessage(err);
 		} finally {
 			opcUaReloading = false;
@@ -286,6 +293,7 @@
 	function applyOpcUaSettings(settings: OpcUaSettings): void {
 		opcUaEnabled = settings.enabled;
 		opcUaSaved = settings;
+		opcUaDoubt = opcUaNextSavedDoubt(opcUaDoubt, { type: 'loaded' });
 		opcUaBind = settings.bind;
 		opcUaPort = settings.port;
 		opcUaEndpointPath = settings.endpointPath;
@@ -341,6 +349,11 @@
 			}
 			await refreshOpcUaStatus();
 		} catch (err) {
+			opcUaDoubt = opcUaNextSavedDoubt(opcUaDoubt, {
+				type: 'saveFailed',
+				error: err,
+				sent: input
+			});
 			if (err instanceof OpcUaSettingsChangedError || err instanceof OpcUaSaveUnconfirmedError) {
 				opcUaReloadNotice = err.message;
 			} else opcUaError = errorMessage(err);
@@ -520,6 +533,9 @@
 				<p class="note">
 					上の表示はサーバーの実際の状態です。保存済みの設定:
 					{opcUaSaved?.enabled ? '有効' : '無効'}
+					{#if opcUaDoubt}
+						（前に読んだ内容。今の設定と違うことがあります）
+					{/if}
 				</p>
 				<fieldset class="opcua-fields" disabled={opcUaSaving || opcUaReloading}>
 					<label class="field checkbox">
