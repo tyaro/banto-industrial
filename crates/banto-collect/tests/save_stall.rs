@@ -345,7 +345,7 @@ async fn a_stalled_write_is_reported_as_late_before_it_ends() {
     if timing.over_count > 0 {
         let why = timing.max_late_breakdown.expect("内訳");
         assert!(
-            why.pc_stall_ms.max(why.runtime_stall_ms) > 100,
+            why.pc_stall_ms.unwrap_or(0).max(why.runtime_stall_ms) > 100,
             "{timing:?}"
         );
     }

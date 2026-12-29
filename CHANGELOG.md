@@ -13,7 +13,7 @@ banto-industrial のリリースノート。日付は JST。バージョンは [
 
 追加
 
-- 「収集の遅れ」の出来事に、遅れの内訳（PLC の応答待ち・起きるのが遅れた分・そのほか）と、同じ時間帯に PC・収集の処理が動けなかった時間を残します。PLC の側と PC の側のどちらを疑うかの目印です。
+- 「収集の遅れ」の出来事に、遅れの内訳（PLC の応答待ち・起きるのが遅れた分・そのほか）と、同じ時間帯に PC・収集の処理が動けなかった時間を残します。PLC の側と PC の側のどちらを疑うかの目印です。PC の側を測れなかったときは「PC 測れず」（API の `pcStallMs` は null）です。
 - 値の保存に 1.5 秒を超えて掛かると、出来事に「保存の遅れ」を残します（`save_late_entered`・`save_late_cleared`。`GET /api/v1/events` の `kind` が 2 つ増えます）。記録は遅れて保存され、欠けません。
 - Hub の `GET /api/collection/timing` と ChronoGazer の `GET /api/collect/timing` に、最大の遅れの内訳（`maxLateBreakdown`）、読取りの応答時間（`lastReadMs`・`maxReadMs`）、値の保存の状態（`save`）を足しました。画面にはまだ出ません（[設計](docs/crates/banto-collect-save-queue-design.md)）。
 

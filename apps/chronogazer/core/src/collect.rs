@@ -1349,8 +1349,9 @@ pub struct LateBreakdownView {
     /// そのほか（ms）。
     pub other_ms: u64,
     /// 同じ時間帯に、PC の見張り（何もしないスレッド）が動けなかった最大の時間（ms）。合計には
-    /// 入らない。
-    pub pc_stall_ms: u64,
+    /// 入らない。`null` は測れなかった（スレッドを起動できなかった）。
+    #[schema(required = true)]
+    pub pc_stall_ms: Option<u64>,
     /// 同じ時間帯に、収集の処理の見張りが動けなかった最大の時間（ms）。合計には入らない。
     pub runtime_stall_ms: u64,
 }
@@ -5083,6 +5084,14 @@ mod tests {
     }
 
     // --- 無応答への上限と `Starting`（C-2） -------------------------------
+
+    /// 測れなかった PC の見張りは、キーを省かず `null` で出る。
+    #[test]
+    fn an_unmeasured_pc_watch_is_null_in_the_timing_response() {
+        let why = LateBreakdownView::from(banto_collect::LateBreakdown::default());
+        let json = serde_json::to_value(why).expect("serialize");
+        assert_eq!(json.get("pcStallMs"), Some(&serde_json::Value::Null));
+    }
 
     /// **C-2 の一番大事な受入条件**: 起動が解決しないとき、呼び出し側は
     /// [`COLLECT_OPERATION_TIMEOUT`] で**待つのをやめる**が、

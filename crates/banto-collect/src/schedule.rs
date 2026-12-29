@@ -283,6 +283,10 @@ impl ClockRegressionTracker {
 /// whether an idle watch in the same process was late at the same time
 /// (`crate::stall`), which is the case when the PC or the process stood still
 /// while the PLC's answer was being waited for.
+///
+/// The default (nothing measured, `pc_stall_ms` = `None`) is only a placeholder:
+/// the watches are asked for every read that started late at all, and only a
+/// late read's breakdown is ever shown.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LateBreakdown {
     /// Waiting for the answer to an earlier read on the same connection, any
@@ -294,7 +298,9 @@ pub struct LateBreakdown {
     pub other_ms: u64,
     /// The longest time an ordinary OS thread overslept, from the start of the
     /// read that ran past the tick (or from the tick) to the start of this one.
-    pub pc_stall_ms: u64,
+    /// `None`: not measured, because that thread could not be started. Not the
+    /// same as `Some(0)`, a watch that saw no delay.
+    pub pc_stall_ms: Option<u64>,
     /// The same for a task on the collection's `tokio` runtime.
     pub runtime_stall_ms: u64,
 }
@@ -306,9 +312,14 @@ impl std::fmt::Display for LateBreakdown {
         write!(
             f,
             "PLC の応答待ち {}ms、起きるのが遅れた {}ms、そのほか {}ms。\
-             同じ時間帯の見張りの遅れ: PC {}ms、収集の処理 {}ms",
-            self.plc_ms, self.wake_ms, self.other_ms, self.pc_stall_ms, self.runtime_stall_ms
-        )
+             同じ時間帯の見張りの遅れ: PC ",
+            self.plc_ms, self.wake_ms, self.other_ms
+        )?;
+        match self.pc_stall_ms {
+            Some(ms) => write!(f, "{ms}ms")?,
+            None => f.write_str("測れず")?,
+        }
+        write!(f, "、収集の処理 {}ms", self.runtime_stall_ms)
     }
 }
 
@@ -1033,7 +1044,7 @@ mod tests {
         plc_ms: 1,
         wake_ms: 2,
         other_ms: 3,
-        pc_stall_ms: 4,
+        pc_stall_ms: Some(4),
         runtime_stall_ms: 5,
     };
 
@@ -1257,5 +1268,12 @@ mod tests {
             "PLC の応答待ち 1ms、起きるのが遅れた 2ms、そのほか 3ms。\
              同じ時間帯の見張りの遅れ: PC 4ms、収集の処理 5ms"
         );
+        let unmeasured = LateBreakdown {
+            pc_stall_ms: None,
+            ..WHY
+        };
+        assert!(unmeasured
+            .to_string()
+            .ends_with("PC 測れず、収集の処理 5ms"));
     }
 }

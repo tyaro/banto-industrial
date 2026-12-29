@@ -12,6 +12,9 @@
 //! 途中に始まった停止は、起きる予定の時刻からしか数えられないので、最大 [`TICK`] だけ短く出る。
 //! [`GRACE`] 未満の遅れは、タイマーの粗さ（Windows で約 15 ms）と区別できないので数えない。
 //!
+//! PC の見張りのスレッドを起動できなければ、収集は止めずに、PC の側は「測れなかった」（`None`）
+//! にする。止まっていたとも、止まりが無かった（0）とも数えない。
+//!
 //! 見張りは収集（[`crate::Collector`]）ごとに 1 組で、[`StallWatch`] が手放されたら、次に起きた
 //! ところで終わる。使うのは 1 秒に 20 回ずつの短い目覚めだけで、ほかの収集とは何も共有しない。
 
@@ -97,7 +100,8 @@ impl StallLog {
 /// 見張り 1 組。最後の `Arc` が落ちると、スレッドもタスクも [`TICK`] ほどで終わる。
 #[derive(Debug)]
 pub(crate) struct StallWatch {
-    pc: Arc<StallLog>,
+    /// `None` はスレッドを起動できなかった（PC の側は測れない）。
+    pc: Option<Arc<StallLog>>,
     runtime: Arc<StallLog>,
     /// 動いている見張りが 1 つずつ握る（試験用）。
     #[cfg(test)]
@@ -107,29 +111,45 @@ pub(crate) struct StallWatch {
 impl StallWatch {
     /// 見張りを始める。tokio のランタイムの中で呼ぶ。
     pub fn start() -> Arc<Self> {
+        Self::start_with(|body| {
+            std::thread::Builder::new()
+                .name("banto-collect-stall".to_string())
+                .spawn(body)
+                .map(drop)
+        })
+    }
+
+    /// `spawn` は PC の見張りのスレッドの起動（試験で失敗させる）。
+    fn start_with(
+        spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+    ) -> Arc<Self> {
         let now = Instant::now();
         let pc = Arc::new(StallLog::new(now));
         let runtime = Arc::new(StallLog::new(now));
         let running = Arc::new(());
 
         let (log, due, alive) = (Arc::downgrade(&pc), pc.due(), Arc::clone(&running));
-        let spawned = std::thread::Builder::new()
-            .name("banto-collect-stall".to_string())
-            .spawn(move || {
-                let _alive = alive;
-                let mut due = due;
-                loop {
-                    std::thread::sleep(due.saturating_duration_since(Instant::now()));
-                    match next(&log) {
-                        Some(next) => due = next,
-                        None => return,
-                    }
+        let spawned = spawn(Box::new(move || {
+            let _alive = alive;
+            let mut due = due;
+            loop {
+                std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                match next(&log) {
+                    Some(next) => due = next,
+                    None => return,
                 }
-            });
-        if let Err(err) = spawned {
-            // 見張りが無ければ、起きないままの扱いになり、遅れには長い時間が付く。
-            eprintln!("banto-collect: PC の遅れの見張りを始められませんでした: {err}");
-        }
+            }
+        }));
+        let pc = match spawned {
+            Ok(()) => Some(pc),
+            Err(err) => {
+                eprintln!(
+                    "banto-collect: PC の遅れの見張りを始められませんでした\
+                     （遅れの内訳の PC は「測れず」になります）: {err}"
+                );
+                None
+            }
+        };
 
         let (log, due, alive) = (
             Arc::downgrade(&runtime),
@@ -156,9 +176,11 @@ impl StallWatch {
         })
     }
 
-    /// `from` から `to` までの間に見張りが動けなかった最大の時間（PC、収集の処理）。
-    pub fn longest(&self, from: Instant, to: Instant) -> (Duration, Duration) {
-        (self.pc.longest(from, to), self.runtime.longest(from, to))
+    /// `from` から `to` までの間に見張りが動けなかった最大の時間（PC、収集の処理）。PC の見張り
+    /// が無ければ、PC は `None`。
+    pub fn longest(&self, from: Instant, to: Instant) -> (Option<Duration>, Duration) {
+        let pc = self.pc.as_ref().map(|log| log.longest(from, to));
+        (pc, self.runtime.longest(from, to))
     }
 }
 
@@ -233,6 +255,25 @@ mod tests {
             wake_late(&log, 30);
         }
         assert!(log.lock().stalls.len() <= MAX_KEPT);
+    }
+
+    /// PC の見張りを起動できないときは、PLC の応答を 2 秒待っても PC は止まっていたと数えず、
+    /// 収集の処理の見張りはそのまま動く。
+    #[tokio::test]
+    async fn a_watch_that_could_not_start_measures_nothing() {
+        let watch = StallWatch::start_with(|_| Err(std::io::Error::other("no threads")));
+        assert_eq!(Arc::strong_count(&watch.running), 2, "動くのはタスクだけ");
+        let from = Instant::now();
+        tokio::time::sleep(ms(2_000)).await;
+        let (pc, runtime) = watch.longest(from, Instant::now());
+        assert_eq!(pc, None);
+        assert!(runtime < ms(1_000), "{runtime:?}");
+        // ランタイムを塞ぐと、収集の処理の見張りだけが数える。
+        let from = Instant::now();
+        std::thread::sleep(ms(500));
+        let (pc, runtime) = watch.longest(from, Instant::now());
+        assert_eq!(pc, None);
+        assert!(runtime >= ms(300), "{runtime:?}");
     }
 
     /// 手放した後に、スレッドもタスクも残らない。何組あっても互いに関わらない。

@@ -557,7 +557,8 @@ struct AdminLateBreakdown {
     plc_ms: u64,
     wake_ms: u64,
     other_ms: u64,
-    pc_stall_ms: u64,
+    /// `null` は測れなかった（見張りのスレッドを起動できなかった）。
+    pc_stall_ms: Option<u64>,
     runtime_stall_ms: u64,
 }
 
@@ -1028,4 +1029,17 @@ pub(super) async fn v1_events(
         .collect();
 
     Ok(Json(EventsResponse { events }))
+}
+
+#[cfg(test)]
+mod timing_tests {
+    use super::AdminLateBreakdown;
+
+    /// 測れなかった PC の見張りは、キーを省かず `null` で出る。
+    #[test]
+    fn an_unmeasured_pc_watch_is_null_in_the_timing_response() {
+        let why = AdminLateBreakdown::from(banto_collect::LateBreakdown::default());
+        let json = serde_json::to_value(why).expect("serialize");
+        assert_eq!(json.get("pcStallMs"), Some(&serde_json::Value::Null));
+    }
 }
