@@ -652,6 +652,17 @@
         ],
         "type": "object"
       },
+      "ConnectionLogState": {
+        "description": "接続の記録（`GET /api/opcua-connections`）だけの状態。停止を待つ間は前の接続がまだ\n切れていないことがあるので、[`OpcUaState::Stopped`] と分ける。",
+        "enum": [
+          "stopped",
+          "starting",
+          "running",
+          "stopping",
+          "failed"
+        ],
+        "type": "string"
+      },
       "ConnectionStatusEntry": {
         "description": "`GET /api/v1/status` の `connections` 配列1件分。",
         "properties": {
@@ -2524,6 +2535,74 @@
         },
         "required": [
           "peers"
+        ],
+        "type": "object"
+      },
+      "OpcUaConnectionEvent": {
+        "description": "接続（セッション）を受け付けた・断った記録の 1 件。相手の証明書で断ったものは含まない。\n利用者名を受け付けない今は、利用者名で断ったものも含まない（async-opcua が、土台の記録より手前で断る）。",
+        "properties": {
+          "at": {
+            "description": "記録した時刻（UNIX ミリ秒）。",
+            "format": "int64",
+            "type": "integer"
+          },
+          "kind": {
+            "description": "`anonymous_accepted`・`anonymous_rejected`・`user_accepted`・`user_rejected`・\n`user_name_not_accepted`・`other`。",
+            "type": "string"
+          },
+          "outcome": {
+            "description": "`accepted`・`rejected`。`kind` が `other` なら `unknown`。",
+            "type": "string"
+          },
+          "reason": {
+            "description": "`user_rejected` の理由。`unknown_user`・`wrong_password`・`not_permitted`・`timed_out`・\n`internal`・`other`。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "securityMode": {
+            "description": "`None`（平文）・`Sign`（署名だけ）・`SignAndEncrypt`（署名と暗号化）。",
+            "type": "string"
+          },
+          "securityPolicy": {
+            "description": "SecurityPolicy の名前（`None`・`Basic256Sha256`・`Aes128_Sha256_RsaOaep`・\n`Aes256_Sha256_RsaPss`）。",
+            "type": "string"
+          }
+        },
+        "required": [
+          "at",
+          "outcome",
+          "kind",
+          "securityPolicy",
+          "securityMode"
+        ],
+        "type": "object"
+      },
+      "OpcUaConnectionsResponse": {
+        "description": "`GET /api/opcua-connections` の応答。",
+        "properties": {
+          "capacity": {
+            "description": "残す件数の上限。超えたら古いものから捨てる。",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "events": {
+            "description": "新しい順。",
+            "items": {
+              "$ref": "#/components/schemas/OpcUaConnectionEvent"
+            },
+            "type": "array"
+          },
+          "state": {
+            "$ref": "#/components/schemas/ConnectionLogState",
+            "description": "今の状態（`stopped`・`starting`・`running`・`stopping`・`failed`）。`running` でなければ\n記録は無い。`stopping` は停止を待っている途中で、記録はもう読めないが、前の接続が\n切れたことはまだ確かめていない。"
+          }
+        },
+        "required": [
+          "state",
+          "capacity",
+          "events"
         ],
         "type": "object"
       },
@@ -5160,6 +5239,27 @@
         "summary": "一覧にある証明書を信頼する。次の接続から通る。",
         "tags": [
           "opcua-certificates"
+        ]
+      }
+    },
+    "/api/opcua-connections": {
+      "get": {
+        "operationId": "list",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpcUaConnectionsResponse"
+                }
+              }
+            },
+            "description": "直近 256 件。OPC UA が起動し直すと消える。証明書で断った相手は含まない（`GET /api/opcua-certificates` の `pending`）。利用者名を送ってきて断った相手も、今は含まない。管理者セッション・X-Banto-Client 必須"
+          }
+        },
+        "summary": "受け付けた・断った直近の接続。新しい順。",
+        "tags": [
+          "opcua-connections"
         ]
       }
     },

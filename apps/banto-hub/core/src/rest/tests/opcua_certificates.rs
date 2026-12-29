@@ -21,18 +21,18 @@ use tower::ServiceExt;
 
 const LIST: &str = "/api/opcua-certificates";
 
-struct Env {
+pub(super) struct Env {
     hub: TestEnv,
-    router: Router,
-    publisher: Arc<OpcUaPublisher>,
-    token: String,
-    pki: PathBuf,
-    port: u16,
+    pub(super) router: Router,
+    pub(super) publisher: Arc<OpcUaPublisher>,
+    pub(super) token: String,
+    pub(super) pki: PathBuf,
+    pub(super) port: u16,
     _root: TempDir,
 }
 
 impl Env {
-    async fn new(tag: &str) -> Self {
+    pub(super) async fn new(tag: &str) -> Self {
         let hub = test_env().await;
         let root = TempDir::new(tag);
         let pki = crate::opcua_pki::pki_dir(&root.path().join("data"));
@@ -66,7 +66,7 @@ impl Env {
         env
     }
 
-    async fn save_settings(&self, settings: &OpcUaSettings) {
+    pub(super) async fn save_settings(&self, settings: &OpcUaSettings) {
         let body = serde_json::to_value(settings).unwrap();
         let (status, current) = admin_get(&self.router, "/api/opcua-settings", &self.token).await;
         assert_eq!(status, StatusCode::OK, "{current}");
@@ -76,7 +76,7 @@ impl Env {
         assert_eq!(status, StatusCode::OK, "{body}");
     }
 
-    async fn wait(&self, state: OpcUaState) {
+    pub(super) async fn wait(&self, state: OpcUaState) {
         let reached = tokio::time::timeout(Duration::from_secs(60), async {
             while self.publisher.status().state != state {
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -118,7 +118,7 @@ impl Env {
         admin_delete(&self.router, &path, &self.token).await
     }
 
-    async fn import(&self, der: Vec<u8>) -> (StatusCode, serde_json::Value) {
+    pub(super) async fn import(&self, der: Vec<u8>) -> (StatusCode, serde_json::Value) {
         let response = self
             .router
             .clone()
@@ -168,12 +168,41 @@ impl Env {
         self.pki.join(folder).join(format!("{thumbprint}.DER"))
     }
 
-    async fn stop(&self) {
+    pub(super) async fn stop(&self) {
         self.save_settings(&OpcUaSettings {
             enabled: false,
             ..secure_only(self.port)
         })
         .await;
+    }
+
+    /// この口を使えない呼び手（未ログイン・API キー・編集者・閲覧者）のトークンと、返る状態。
+    /// ログインを覚えている router と一緒に返す。
+    pub(super) async fn refused_callers(&self) -> (Router, Vec<(Option<String>, StatusCode)>) {
+        let audit = AuditLogService::new(Db::Sqlite(self.hub.pool.clone()));
+        let users = UsersService::new(Db::Sqlite(self.hub.pool.clone()));
+        let auth = user_auth_state(users, audit.clone());
+        let editor = auth.login("editor1", "password123").await.unwrap();
+        let viewer = auth.login("viewer1", "password123").await.unwrap();
+        let (tx, _rx) = tokio_broadcast::channel(16);
+        let router = opcua_settings_router(
+            self.hub.manager.clone(),
+            self.publisher.clone(),
+            audit,
+            auth,
+            tx,
+        );
+        let (status, issued) =
+            issue_api_key(&self.hub.router, &self.hub.admin_token, "opcua-key", &[]).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let key = issued["key"].as_str().unwrap().to_owned();
+        let callers = vec![
+            (None, StatusCode::UNAUTHORIZED),
+            (Some(key), StatusCode::UNAUTHORIZED),
+            (Some(editor), StatusCode::FORBIDDEN),
+            (Some(viewer), StatusCode::FORBIDDEN),
+        ];
+        (router, callers)
     }
 
     async fn sql(&self, sql: &'static str) {
@@ -189,14 +218,14 @@ impl Env {
 }
 
 /// 相手のクライアント（鍵と証明書を自分の置き場に持つ）。
-struct Peer {
+pub(super) struct Peer {
     pki: tempfile::TempDir,
     thumbprint: String,
 }
 
 impl Peer {
     /// 証明書を作り、（あれば）置き場 `server_pki` のサーバーの証明書を信頼する。
-    fn new(server_pki: &Path) -> Self {
+    pub(super) fn new(server_pki: &Path) -> Self {
         let pki = tempfile::tempdir().unwrap();
         let thumbprint = make_certificate(pki.path());
         if server_pki.join("own").join("cert.der").exists() {
@@ -205,11 +234,11 @@ impl Peer {
         Self { pki, thumbprint }
     }
 
-    fn der(&self) -> Vec<u8> {
+    pub(super) fn der(&self) -> Vec<u8> {
         std::fs::read(self.pki.path().join("own").join("cert.der")).unwrap()
     }
 
-    async fn connect(&self, port: u16) -> Result<ConnectedClient, ClientError> {
+    pub(super) async fn connect(&self, port: u16) -> Result<ConnectedClient, ClientError> {
         OpcUaClient::connect_with(client_config(
             &format!("opc.tcp://127.0.0.1:{port}/"),
             self.pki.path(),
@@ -1114,23 +1143,7 @@ async fn only_an_admin_session_may_use_the_certificates() {
     let env = Env::new("opcua-cert-roles").await;
     let peer = Peer::new(&env.pki);
     assert_eq!(env.import(peer.der()).await.0, StatusCode::OK);
-    let audit = AuditLogService::new(Db::Sqlite(env.hub.pool.clone()));
-    let users = UsersService::new(Db::Sqlite(env.hub.pool.clone()));
-    let auth = user_auth_state(users, audit);
-    let editor = auth.login("editor1", "password123").await.unwrap();
-    let viewer = auth.login("viewer1", "password123").await.unwrap();
-    let (tx, _rx) = tokio_broadcast::channel(16);
-    let router = opcua_settings_router(
-        env.hub.manager.clone(),
-        env.publisher.clone(),
-        AuditLogService::new(Db::Sqlite(env.hub.pool.clone())),
-        auth,
-        tx,
-    );
-    let (status, issued) =
-        issue_api_key(&env.hub.router, &env.hub.admin_token, "opcua-key", &[]).await;
-    assert_eq!(status, StatusCode::CREATED);
-    let key = issued["key"].as_str().unwrap().to_owned();
+    let (router, callers) = env.refused_callers().await;
 
     let one = format!("{LIST}/{}", peer.thumbprint);
     let routes = [
@@ -1142,12 +1155,7 @@ async fn only_an_admin_session_may_use_the_certificates() {
         ("POST", format!("{one}/reject")),
         ("DELETE", one),
     ];
-    for (token, expected) in [
-        (None, StatusCode::UNAUTHORIZED),
-        (Some(&key), StatusCode::UNAUTHORIZED),
-        (Some(&editor), StatusCode::FORBIDDEN),
-        (Some(&viewer), StatusCode::FORBIDDEN),
-    ] {
+    for (token, expected) in &callers {
         for (method, path) in &routes {
             let mut request = HttpRequest::builder()
                 .method(*method)
@@ -1161,7 +1169,7 @@ async fn only_an_admin_session_may_use_the_certificates() {
                 .oneshot(request.body(Body::from(peer.der())).unwrap())
                 .await
                 .unwrap();
-            assert_eq!(response.status(), expected, "{method} {path}");
+            assert_eq!(response.status(), *expected, "{method} {path}");
         }
     }
     assert_eq!(

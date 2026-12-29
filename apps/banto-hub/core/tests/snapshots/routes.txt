@@ -34,6 +34,7 @@ GET /api/mqtt-retain-deletions
 GET /api/mqtt-settings
 GET /api/opcua-certificates
 GET /api/opcua-certificates/own
+GET /api/opcua-connections
 GET /api/opcua-settings
 GET /api/opcua-status
 GET /api/pending-changes

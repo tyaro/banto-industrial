@@ -1,6 +1,7 @@
 <script lang="ts">
 	import MqttDeletionPanel from './MqttDeletionPanel.svelte';
 	import OpcUaCertificatesPanel from './OpcUaCertificatesPanel.svelte';
+	import OpcUaConnectionLog from './OpcUaConnectionLog.svelte';
 	/**
 	 * 接続カテゴリ（MQTT 発行・gRPC）（#359 段階1、PR #371 の Copilot
 	 * レビュー是正で段階2改修）。元 `+page.svelte` の「MQTT 発行」「gRPC」
@@ -671,6 +672,7 @@
 			doubt={opcUaDoubt}
 			onchanged={() => void refreshOpcUaStatus()}
 		/>
+		<OpcUaConnectionLog />
 	</section>
 {/if}
 

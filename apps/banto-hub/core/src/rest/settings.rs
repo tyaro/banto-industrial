@@ -981,7 +981,7 @@ async fn opcua_settings_put(
 }
 
 /// HubRuntime から共通 publisher を渡す管理系の追加ルーター（設定・状態と、証明書の
-/// `/api/opcua-certificates`）。設定の保存と証明書の変更は、同じ書込みの鍵で 1 つずつにする。
+/// `/api/opcua-certificates`・`/api/opcua-connections`）。設定の保存と証明書の変更は、同じ書込みの鍵で 1 つずつにする。
 pub(crate) fn opcua_settings_router(
     manager: Arc<CollectorManager>,
     publisher: Arc<crate::opcua::OpcUaPublisher>,
@@ -997,6 +997,7 @@ pub(crate) fn opcua_settings_router(
         events.clone(),
         write_lock.clone(),
     );
+    let connections = super::opcua_connections::routes(publisher.clone());
     let state = OpcUaSettingsAdminState {
         manager,
         publisher,
@@ -1027,6 +1028,7 @@ pub(crate) fn opcua_settings_router(
             certificates,
             super::opcua_certificates::RESOURCE,
         ))
+        .merge(admin_only(connections, super::opcua_connections::RESOURCE))
         .layer(middleware::from_fn_with_state(
             AuthGate {
                 auth,

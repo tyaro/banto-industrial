@@ -7,12 +7,13 @@
 	 */
 	import { tick } from 'svelte';
 	import { ConfirmDialog } from '@banto/ui';
+	import { AdminFeed } from '#lib/banto/opcuaAdminFeed.js';
 	import type { OpcUaSettings } from '#lib/banto/opcuaSettingsAdmin.js';
 	import type { OpcUaSavedDoubt } from '#lib/banto/opcuaSettingsForm.js';
 	import {
-		CertificateFeed,
 		changedWhileConfirming,
 		downloadOwnCertificate,
+		listCertificates,
 		operationConfirm,
 		ownCertificateWarning,
 		peerStateLabel,
@@ -63,7 +64,8 @@
 	const confirm = $derived(pending ? operationConfirm(pending) : null);
 	const plainNotice = $derived(plainEndpointNotice(saved, doubt));
 
-	const feed = new CertificateFeed({
+	const feed = new AdminFeed<CertificateList>({
+		load: listCertificates,
 		onList: (loaded) => {
 			list = loaded;
 			listReadAt = Date.now();
@@ -75,13 +77,10 @@
 
 	$effect(() => {
 		left = false;
-		const onVisibility = () => feed.setHidden(document.hidden);
-		document.addEventListener('visibilitychange', onVisibility);
-		feed.start(document.hidden);
+		const unfollow = feed.follow(document);
 		return () => {
 			left = true;
-			document.removeEventListener('visibilitychange', onVisibility);
-			feed.stop();
+			unfollow();
 		};
 	});
 
