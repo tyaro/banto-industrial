@@ -43,7 +43,10 @@ fn assert_refused(output: &Output, reason: &str) {
     let stderr = stderr(output);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(stderr.contains(reason), "{stderr}");
-    assert!(stderr.contains("何も変更していません"), "{stderr}");
+    assert!(
+        stderr.contains("設定 DB の中身は変更していません"),
+        "{stderr}"
+    );
     assert!(!stderr.contains("移行は済んで"), "{stderr}");
 }
 
@@ -125,6 +128,19 @@ fn copy_with_wal(from: &Path, to: &Path) {
     let wal = |path: &Path| PathBuf::from(format!("{}-wal", path.display()));
     let copied = std::fs::copy(wal(from), wal(to)).expect("copy the WAL");
     assert!(copied > 0, "the WAL must hold changes");
+}
+
+/// 監査の行を足せなくして、無効にする書込みを失敗させる。
+async fn refuse_audits(path: &Path) {
+    let pool = open_db(path).await;
+    sqlx::query(
+        "CREATE TRIGGER refuse BEFORE INSERT ON audit_log \
+         BEGIN SELECT RAISE(ABORT, 'refused'); END",
+    )
+    .execute(&pool)
+    .await
+    .expect("trigger");
+    pool.close().await;
 }
 
 fn stderr(output: &Output) -> String {
@@ -239,6 +255,30 @@ async fn a_db_of_another_profile_is_refused() {
     }
     assert!(!root.join("profiles").join(PROFILE_ID).exists());
     assert!(!other_root.exists());
+}
+
+/// 警告は書く前に出すので、書くのに失敗したときも出る。書く前に断ったときは出さない。
+#[tokio::test]
+async fn a_db_outside_the_layout_is_warned_about_even_when_the_write_fails() {
+    const PROFILE_ID: &str = "disable-opcua-outside-failure";
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("root");
+    let db = dir.path().join("elsewhere").join("hub.sqlite3");
+    create_enabled_db(&db).await;
+    refuse_audits(&db).await;
+
+    let output = disable_opcua_at(&root, PROFILE_ID, &db);
+    let printed = stderr(&output);
+    assert_eq!(output.status.code(), Some(1), "{printed}");
+    let warned = printed.find("警告").expect("warning");
+    let failed = printed.find("無効にできませんでした").expect("failure");
+    assert!(warned < failed, "{printed}");
+    assert_eq!(enabled_and_audits(&db).await, ("true".to_owned(), 0));
+
+    std::fs::write(&db, b"not a database").expect("overwrite");
+    let output = disable_opcua_at(&root, PROFILE_ID, &db);
+    assert_refused(&output, "読めません");
+    assert!(!stderr(&output).contains("警告"), "{}", stderr(&output));
 }
 
 #[tokio::test]
@@ -365,21 +405,16 @@ async fn a_failure_after_opening_says_the_migration_may_be_done() {
     let root = dir.path().join("root");
     let paths = resolve_profile_paths(&root, PROFILE_ID).expect("profile paths");
     create_enabled_db(&paths.db_path).await;
-    let pool = open_db(&paths.db_path).await;
-    sqlx::query(
-        "CREATE TRIGGER refuse BEFORE INSERT ON audit_log \
-         BEGIN SELECT RAISE(ABORT, 'refused'); END",
-    )
-    .execute(&pool)
-    .await
-    .expect("trigger");
-    pool.close().await;
+    refuse_audits(&paths.db_path).await;
 
     let output = disable_opcua(&root, PROFILE_ID, &[]);
     let stderr = stderr(&output);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(stderr.contains("移行は済んで"), "{stderr}");
-    assert!(!stderr.contains("何も変更していません"), "{stderr}");
+    assert!(
+        !stderr.contains("設定 DB の中身は変更していません"),
+        "{stderr}"
+    );
     assert_eq!(
         enabled_and_audits(&paths.db_path).await,
         ("true".to_owned(), 0)

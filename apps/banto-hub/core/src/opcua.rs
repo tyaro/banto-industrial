@@ -80,7 +80,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use banto_collect::Quality;
@@ -88,7 +88,9 @@ use banto_opcua_server::model::{
     publish_data_type, DataType, EngineeringUnits, EuRange, MessageSecurityMode, MetadataError,
     Quality as UaQuality, SampleTimestamps, SecurityPolicy, TagMetadata, TagType, ValueScaling,
 };
-use banto_opcua_server::{Error as UaError, OpcUaServer, RunningServer, ServerConfig, TagReading};
+use banto_opcua_server::{
+    Error as UaError, OpcUaServer, RunningServer, SecurityEvent, ServerConfig, TagReading,
+};
 use futures_util::future::{BoxFuture, FutureExt};
 use serde::Serialize;
 use tokio::sync::{watch, Mutex};
@@ -436,8 +438,7 @@ struct PublishedTag {
 }
 
 struct Inner {
-    server: Option<RunningServer>,
-    /// `server` が動く runtime。`server` と一緒に入れ、一緒に止める。
+    /// [`OpcUaPublisher::server`] が動く runtime。`server` と一緒に入れ、一緒に止める。
     runtime: Option<ServerRuntime>,
     /// `server` と一緒に持つ、握った置き場の木（サービスだけ。#623 PR6）。`server` を止めて
     /// から離す。
@@ -460,6 +461,10 @@ struct Inner {
 pub struct OpcUaPublisher {
     manager: Arc<CollectorManager>,
     inner: Mutex<Inner>,
+    /// 動いているサーバー。入れ替えは `inner` のロックの下でだけ行う。`inner` は停止を待つ数秒の間も
+    /// 握られるので、接続の記録（[`Self::security_events`]）が待たずに読めるように外に置く。
+    /// このロックは await をまたいで握らない。
+    server: RwLock<Option<RunningServer>>,
     /// 状態は `inner` のロックの下でだけ書く（世代の判定と同じ順序に乗せる）。
     status: watch::Sender<OpcUaStatus>,
     starter: Starter,
@@ -505,8 +510,8 @@ impl OpcUaPublisher {
     ) -> Arc<Self> {
         Arc::new(Self {
             manager,
+            server: RwLock::new(None),
             inner: Mutex::new(Inner {
-                server: None,
                 runtime: None,
                 pki_pin: None,
                 tags: HashMap::new(),
@@ -539,6 +544,23 @@ impl OpcUaPublisher {
     /// 今の listener の状態（`GET /api/opcua-status`）。
     pub fn status(&self) -> OpcUaStatus {
         self.status.borrow().clone()
+    }
+
+    /// 今の状態と、動いているサーバーが持つ接続の記録（古い順）。起動・停止を待たない。
+    /// 記録はサーバーと一緒に消えるので、動いていなければ空。
+    pub(crate) fn security_events(&self) -> (OpcUaState, Vec<SecurityEvent>) {
+        let server = self.server.read().unwrap_or_else(PoisonError::into_inner);
+        match (server.as_ref(), self.status.borrow().state) {
+            (Some(server), _) => (OpcUaState::Running, server.security_events()),
+            // 止めている途中。状態の書き換えは停止が終わってからなので、まだ `Running` と出る。
+            (None, OpcUaState::Running) => (OpcUaState::Stopped, Vec::new()),
+            (None, state) => (state, Vec::new()),
+        }
+    }
+
+    fn replace_server(&self, server: Option<RunningServer>) -> Option<RunningServer> {
+        let mut current = self.server.write().unwrap_or_else(PoisonError::into_inner);
+        std::mem::replace(&mut *current, server)
     }
 
     /// 設定を記録し、listener の停止・起動を始めてすぐ返る（#634）。起動の
@@ -605,7 +627,7 @@ impl OpcUaPublisher {
     async fn begin_start(self: &Arc<Self>, inner: &mut Inner, settings: &OpcUaSettings) -> u64 {
         inner.generation += 1;
         let generation = inner.generation;
-        Self::stop_listener(inner).await;
+        self.stop_listener(inner).await;
         inner.settings = Some(settings.clone());
         if !settings.enabled {
             self.status.send_replace(OpcUaStatus::stopped(generation));
@@ -743,7 +765,7 @@ impl OpcUaPublisher {
         };
         if settings.enabled {
             inner.generation += 1;
-            Self::stop_listener(&mut inner).await;
+            self.stop_listener(&mut inner).await;
             self.status
                 .send_replace(OpcUaStatus::starting(inner.generation));
         }
@@ -864,12 +886,11 @@ impl OpcUaPublisher {
             "banto-hub: OPC UA endpoint {}（{opened}）",
             server.endpoint()
         ));
-        self.status.send_replace(OpcUaStatus::running(
-            generation,
-            server.endpoint().to_owned(),
-        ));
-        inner.server = Some(server);
+        let running = OpcUaStatus::running(generation, server.endpoint().to_owned());
+        // 状態を見て待つ側は `inner` を取らずにサーバーを読むので、先にサーバーを入れる。
+        self.replace_server(Some(server));
         inner.runtime = Some(runtime);
+        self.status.send_replace(running);
         inner.pki_pin = pki_pin;
         self.reconcile(&mut inner);
         let publisher = self.clone();
@@ -886,12 +907,13 @@ impl OpcUaPublisher {
     }
 
     /// 動いている同期タスクと listener を止める（`inner` のロックの下で）。
-    async fn stop_listener(inner: &mut Inner) {
+    async fn stop_listener(&self, inner: &mut Inner) {
         if let Some(worker) = inner.worker.take() {
             worker.abort();
             let _ = worker.await;
         }
-        if let (Some(server), Some(runtime)) = (inner.server.take(), inner.runtime.take()) {
+        let server = self.replace_server(None);
+        if let (Some(server), Some(runtime)) = (server, inner.runtime.take()) {
             stop_server(server, runtime).await;
         }
         // 握った置き場の木は、listener を止めてから離す（#623 PR6）。
@@ -905,7 +927,8 @@ impl OpcUaPublisher {
     /// ServerTimestamp を進める（SourceTimestamp は機器の時刻か、無ければ採取の
     /// 時刻）。Stale・Bad の間は、品質か時刻が変わるまで更新を送らない。
     fn reconcile(&self, inner: &mut Inner) {
-        let Some(server) = inner.server.as_ref() else {
+        let server = self.server.read().unwrap_or_else(PoisonError::into_inner);
+        let Some(server) = server.as_ref() else {
             return;
         };
         // 公開を止めたタグは desired から外し、値や属性の更新に先立って削除する。
@@ -1062,7 +1085,7 @@ impl OpcUaPublisher {
             let _ = task.await;
         }
         let mut inner = self.inner.lock().await;
-        Self::stop_listener(&mut inner).await;
+        self.stop_listener(&mut inner).await;
         self.status
             .send_replace(OpcUaStatus::stopped(inner.generation));
     }
@@ -1079,10 +1102,9 @@ impl OpcUaPublisher {
 
     #[cfg(test)]
     pub(crate) async fn endpoint_and_namespace(&self) -> Option<(String, u16)> {
-        self.inner
-            .lock()
-            .await
-            .server
+        self.server
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .map(|server| (server.endpoint().to_owned(), server.namespace_index()))
     }
@@ -2763,10 +2785,20 @@ pub(crate) mod tests {
         wait_state(&publisher, OpcUaState::Running).await;
         let mut stalled = stalled_peer(port).await;
 
+        assert_eq!(publisher.security_events().0, OpcUaState::Running);
         let started = std::time::Instant::now();
-        let generation = publisher.restart().await;
+        // 停止を待つ間も、接続の記録は待たずに返り、動いていないことが分かる。
+        let while_stopping = async {
+            while publisher.security_events().0 == OpcUaState::Running {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let locked = publisher.inner.try_lock().is_err();
+            (locked, publisher.security_events())
+        };
+        let restart = async { (publisher.restart().await, started.elapsed()) };
+        let ((generation, elapsed), stopping) = tokio::join!(restart, while_stopping);
         assert!(generation.is_some());
-        let elapsed = started.elapsed();
+        assert_eq!(stopping, (true, (OpcUaState::Stopped, Vec::new())));
         // 上限まで待ったのは、送信が詰まっていた印。
         assert!(
             elapsed >= STOP_LIMIT && elapsed < STOP_LIMIT * 3,
@@ -2838,7 +2870,7 @@ pub(crate) mod tests {
             assert_eq!(current_thumbprint.as_ref(), Some(&own.thumbprint));
             let stopped = wait_state(&publisher, OpcUaState::Failed).await;
             assert!(stopped.error.is_some());
-            assert!(publisher.inner.lock().await.server.is_none());
+            assert!(publisher.server.read().unwrap().is_none());
             assert_eq!(publisher.restart().await, None);
             assert_eq!(publisher.status(), stopped);
 

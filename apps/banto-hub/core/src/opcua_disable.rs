@@ -61,20 +61,11 @@ pub async fn disable_opcua_and_audit_on(pool: &SqlitePool) -> Result<DisabledOpc
     })
 }
 
-/// CLI の `disable-opcua` の結果。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DisableOpcUaReport {
-    /// 実行の前に有効だったか。
-    pub previous_enabled: bool,
-    /// DB が profile の配置の外にあるか。このとき profile の排他では、その DB を使う Hub が
-    /// 止まっていることを確かめられない。
-    pub outside_profile: bool,
-}
-
 /// 失敗。DB を書ける形で開く前か後かで、利用者に言えることが違う。
 #[derive(Debug)]
 pub enum DisableOpcUaError {
-    /// 書く前に断った。DB は何も変わっていない。
+    /// 書く前に断った。DB の中身は変わっていない（読んで確かめるときに、SQLite の補助の
+    /// ファイル `-shm` ができることはある）。
     Refused(BantoError),
     /// `init_db` 以降の失敗。OPC UA の設定と監査は変わっていないが、migration は済んで
     /// いることがある。
@@ -92,7 +83,7 @@ impl DisableOpcUaError {
     /// 何が変わっていないか（利用者向けの 1 文）。
     pub fn unchanged(&self) -> &'static str {
         match self {
-            Self::Refused(_) => "何も変更していません",
+            Self::Refused(_) => "設定 DB の中身は変更していません",
             Self::AfterOpen(_) => {
                 "OPC UA の設定と監査ログは変更していません（DB の移行は済んでいることがあります）"
             }
@@ -101,26 +92,30 @@ impl DisableOpcUaError {
 }
 
 /// CLI の `disable-opcua` の本体。排他と DB は、返る前に閉じて離す。
+///
+/// `warn_outside_profile` は、DB が profile の配置の外にあるときに、確かめを終えて書き始める前に
+/// 1 回だけ呼ぶ（書くのに失敗しても伝わるように）。このとき profile の排他では、その DB を使う
+/// Hub が止まっていることを確かめられない。
 pub async fn run_disable_opcua(
     config: &crate::runtime::HubConfig,
-) -> Result<DisableOpcUaReport, DisableOpcUaError> {
+    warn_outside_profile: impl FnOnce(),
+) -> Result<DisabledOpcUa, DisableOpcUaError> {
     // 排他は profile のフォルダを作るので、場所の誤りはその前に断る。
     let outside_profile = check_db_location(config).map_err(DisableOpcUaError::Refused)?;
     let _lock = lock_profile_for_cli(config).map_err(DisableOpcUaError::Refused)?;
     require_hub_db(Path::new(&config.db_path))
         .await
         .map_err(DisableOpcUaError::Refused)?;
+    if outside_profile {
+        warn_outside_profile();
+    }
     let pool = crate::db::init_db_with_registry(&config.db_path, &config.drivers.registry)
         .await
         .map_err(|err| DisableOpcUaError::AfterOpen(err.into()))?;
     let result = disable_opcua_and_audit_on(&pool).await;
     // Windows は開いた SQLite のファイルを握るので、排他を離す前に閉じる。
     pool.close().await;
-    let disabled = result.map_err(DisableOpcUaError::AfterOpen)?;
-    Ok(DisableOpcUaReport {
-        previous_enabled: disabled.previous_enabled,
-        outside_profile,
-    })
+    result.map_err(DisableOpcUaError::AfterOpen)
 }
 
 /// DB のファイルがあり、選んでいる profile のものと食い違わないことを確かめる。返すのは

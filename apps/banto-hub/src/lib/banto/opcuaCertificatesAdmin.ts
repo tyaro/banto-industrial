@@ -9,11 +9,9 @@
  * - 応答が得られない・Hub のものと分からない 5xx は「失敗」と言い切らない（Hub は、相手が
  *   切れても操作を最後まで進める）。
  */
-import { ProviderError } from '@banto/admin-core';
-import { currentToken, isErrorBody, type OpcUaSettings } from './opcuaSettingsAdmin';
+import { adminHeaders, readAdminList, readFailure, refusalMessage } from './opcuaAdminFeed';
+import type { OpcUaSettings } from './opcuaSettingsAdmin';
 import type { OpcUaSavedDoubt } from './opcuaSettingsForm';
-import { createSerialPoller, PollTimeoutError, type SerialPoller } from './serialPoller';
-import { CSRF_HEADER } from './setup';
 import { sha1Hex } from './sha1';
 
 const BASE = '/api/opcua-certificates';
@@ -309,34 +307,8 @@ export async function prepareImport(
 
 // --- 通信 -------------------------------------------------------------------
 
-function headers(): Record<string, string> {
-	const token = currentToken();
-	return { ...CSRF_HEADER, ...(token ? { Authorization: `Bearer ${token}` } : {}) };
-}
-
-/** 断られた応答の文。Hub の文があればそれを使う。 */
-function refusalMessage(status: number, body: unknown): string {
-	if (isErrorBody(body)) return new ProviderError(body).message;
-	const message = (body as { message?: unknown } | null)?.message;
-	return typeof message === 'string' ? message : `Hub に断られました（${status}）`;
-}
-
-async function readFailure(response: Response): Promise<Error> {
-	const body: unknown = await response.json().catch(() => null);
-	return new Error(refusalMessage(response.status, body));
-}
-
-export async function listCertificates(signal?: AbortSignal): Promise<CertificateList> {
-	let response: Response;
-	try {
-		response = await fetch(BASE, { headers: headers(), cache: 'no-store', signal });
-	} catch {
-		throw new Error('サーバーに接続できません');
-	}
-	if (!response.ok) throw await readFailure(response);
-	const list = (await response.json().catch(() => null)) as CertificateList | null;
-	if (!list || !Array.isArray(list.peers)) throw new Error('Hub の応答を読めません');
-	return list;
+export function listCertificates(signal?: AbortSignal): Promise<CertificateList> {
+	return readAdminList<CertificateList>(BASE, (body) => Array.isArray(body.peers), signal);
 }
 
 /** Hub の証明書のファイルと、保存する名前。 */
@@ -344,7 +316,7 @@ export async function downloadOwnCertificate(): Promise<{ blob: Blob; fileName: 
 	let response: Response;
 	try {
 		response = await fetch(`${BASE}/own`, {
-			headers: headers(),
+			headers: adminHeaders(),
 			cache: 'no-store',
 			signal: AbortSignal.timeout(10_000)
 		});
@@ -566,7 +538,7 @@ export async function runCertificateOperation(
 	try {
 		response = await fetch(path, {
 			...init,
-			headers: { ...headers(), ...(init.headers as Record<string, string> | undefined) },
+			headers: { ...adminHeaders(), ...(init.headers as Record<string, string> | undefined) },
 			cache: 'no-store',
 			signal: AbortSignal.timeout(OPERATION_TIMEOUT_MS)
 		});
@@ -576,83 +548,4 @@ export async function runCertificateOperation(
 	const body: unknown = await response.json().catch(() => null);
 	if (!response.ok) return failureNotice(response.status, body);
 	return successNotice(op, body) ?? unconfirmed();
-}
-
-// --- 一覧の読み直し ------------------------------------------------------------
-
-export interface CertificateFeedOptions {
-	load?: (signal: AbortSignal) => Promise<CertificateList>;
-	onList: (list: CertificateList) => void;
-	onError: (message: string) => void;
-	/** 一覧が今のものと言えるか。普通の読み直しの間は変わらない。 */
-	onCurrent?: (current: boolean) => void;
-	intervalMs?: number;
-	timeoutMs?: number;
-}
-
-/**
- * 一覧を 10 秒ごとに読み直す（`serialPoller.ts` の上）。画面を開いていて、見えていて、操作中で
- * ないときだけ動く。止めた回の応答は捨てるので、操作の前に始まった古い一覧は届かない。
- *
- * 読み直しを止めたとき（操作中・隠れている間）と読み込みに失敗したときは「古い」にし、その後の
- * 読み込みの成功で戻す。
- */
-export class CertificateFeed {
-	private poller: SerialPoller | null = null;
-	private open = false;
-	private hidden = false;
-	private changing = false;
-
-	constructor(private readonly options: CertificateFeedOptions) {}
-
-	start(hidden: boolean): void {
-		this.open = true;
-		this.hidden = hidden;
-		this.sync();
-	}
-
-	stop(): void {
-		this.open = false;
-		this.sync();
-	}
-
-	setHidden(hidden: boolean): void {
-		this.hidden = hidden;
-		this.sync();
-	}
-
-	/** 操作を送る前に `true`、結果が出たら `false`（すぐ読み直す）。 */
-	setChanging(changing: boolean): void {
-		this.changing = changing;
-		this.sync();
-	}
-
-	private sync(): void {
-		if (!this.open || this.hidden || this.changing) {
-			this.poller?.stop();
-			this.poller = null;
-			// 止めている間に変わっていることがある。
-			this.options.onCurrent?.(false);
-			return;
-		}
-		this.poller ??= createSerialPoller({
-			intervalMs: this.options.intervalMs ?? 10_000,
-			timeoutMs: this.options.timeoutMs ?? 10_000,
-			run: this.options.load ?? listCertificates,
-			onResult: (list) => {
-				this.options.onList(list);
-				this.options.onCurrent?.(true);
-			},
-			onError: (error) => {
-				this.options.onCurrent?.(false);
-				this.options.onError(
-					error instanceof PollTimeoutError
-						? '時間内に応答がありませんでした'
-						: error instanceof Error
-							? error.message
-							: String(error)
-				);
-			}
-		});
-	}
 }

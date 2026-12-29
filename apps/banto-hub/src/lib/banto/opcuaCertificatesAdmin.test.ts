@@ -10,8 +10,8 @@ vi.mock('@banto/admin-core', () => ({
 	}
 }));
 
+import { AdminFeed } from './opcuaAdminFeed';
 import {
-	CertificateFeed,
 	changedWhileConfirming,
 	downloadOwnCertificate,
 	failureNotice,
@@ -418,7 +418,7 @@ describe('一覧の読み直し', () => {
 		const shown: CertificateList[] = [];
 		const errors: string[] = [];
 		const currents: boolean[] = [];
-		const feed = new CertificateFeed({
+		const feed = new AdminFeed<CertificateList>({
 			load: (signal) => {
 				signals.push(signal);
 				return new Promise((resolve) => replies.push(resolve));
@@ -435,21 +435,6 @@ describe('一覧の読み直し', () => {
 	}
 	const before = listOf(peer(A, 'pending'));
 	const after = listOf(peer(A, 'trusted'));
-
-	it('操作の前に始まった古い一覧は捨て、操作の後にすぐ読み直す', async () => {
-		const { feed, signals, shown, reply } = setup();
-		feed.start(false);
-		feed.setChanging(true);
-		expect(signals[0].aborted).toBe(true);
-		await vi.advanceTimersByTimeAsync(60_000);
-		expect(signals).toHaveLength(1);
-
-		feed.setChanging(false);
-		expect(signals).toHaveLength(2);
-		await reply(1, after);
-		await reply(0, before);
-		expect(shown).toEqual([after]);
-	});
 
 	it('操作の後は読み直せるまで古いまま。操作の前に始まった応答では戻らない', async () => {
 		const { feed, currents, reply } = setup();
@@ -475,7 +460,7 @@ describe('一覧の読み直し', () => {
 	});
 
 	/** 画面と同じ順で送り、続けて一覧を読み直す。 */
-	async function operate(feed: CertificateFeed, operation: CertificateOperation) {
+	async function operate(feed: AdminFeed<CertificateList>, operation: CertificateOperation) {
 		feed.setChanging(true);
 		const notice = await runCertificateOperation(operation);
 		feed.setChanging(false);
@@ -487,7 +472,7 @@ describe('一覧の読み直し', () => {
 		let list = before;
 		const shown: CertificateList[] = [];
 		const currents: boolean[] = [];
-		const feed = new CertificateFeed({
+		const feed = new AdminFeed<CertificateList>({
 			load: async () => list,
 			onList: (loaded) => shown.push(loaded),
 			onError: () => {},
@@ -516,7 +501,7 @@ describe('一覧の読み直し', () => {
 		let fail = false;
 		const errors: string[] = [];
 		const currents: boolean[] = [];
-		const feed = new CertificateFeed({
+		const feed = new AdminFeed<CertificateList>({
 			load: async () => {
 				if (fail) throw new Error('読めません');
 				return before;
@@ -561,38 +546,5 @@ describe('一覧の読み直し', () => {
 		await reply(3, after);
 		expect(currents.at(-1)).toBe(true);
 		feed.stop();
-	});
-
-	it('10 秒ごとに、前の応答を待ってから読み直す。期限は 10 秒', async () => {
-		const { feed, signals, errors, reply } = setup();
-		feed.start(false);
-		await vi.advanceTimersByTimeAsync(9_000);
-		expect(signals).toHaveLength(1);
-		await reply(0, before);
-		await vi.advanceTimersByTimeAsync(9_999);
-		expect(signals).toHaveLength(1);
-		await vi.advanceTimersByTimeAsync(1);
-		expect(signals).toHaveLength(2);
-		await vi.advanceTimersByTimeAsync(10_000);
-		expect(signals[1].aborted).toBe(true);
-		expect(errors).toEqual(['時間内に応答がありませんでした']);
-		feed.stop();
-	});
-
-	it('隠れている間は止め、戻ったらすぐ読む。離れた後の応答は届かない', async () => {
-		const { feed, signals, shown, reply } = setup();
-		feed.start(true);
-		await vi.advanceTimersByTimeAsync(60_000);
-		expect(signals).toHaveLength(0);
-		feed.setHidden(false);
-		expect(signals).toHaveLength(1);
-		feed.stop();
-		await reply(0, before);
-		// 離れた後に操作が終わっても、読み直しは再開しない。
-		feed.setChanging(true);
-		feed.setChanging(false);
-		await vi.advanceTimersByTimeAsync(60_000);
-		expect(shown).toEqual([]);
-		expect(signals).toHaveLength(1);
 	});
 });

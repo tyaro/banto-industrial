@@ -294,14 +294,18 @@ fn disable_opcua(args: &[String]) -> i32 {
     }
     let runtime = tokio::runtime::Runtime::new().expect("failed to build tokio runtime");
     let config = build_hub_config_from_env(HubHostKind::Console, hub_drivers());
-    match runtime.block_on(banto_hub_core::opcua_disable::run_disable_opcua(&config)) {
+    let warn_outside_profile = || {
+        eprintln!(
+            "banto-hub: 警告: この DB は profile の外にあるので、使っている Hub が止まっているかを確かめられません。\
+             同じ DB を使う Hub・サービスをすべて止め、そのサービスと同じ BANTO_HUB_ROOT・BANTO_HUB_PROFILE・BANTO_DB で実行してください"
+        );
+    };
+    let result = runtime.block_on(banto_hub_core::opcua_disable::run_disable_opcua(
+        &config,
+        warn_outside_profile,
+    ));
+    match result {
         Ok(disabled) => {
-            if disabled.outside_profile {
-                eprintln!(
-                    "banto-hub: 警告: この DB は profile の外にあるので、使っている Hub が止まっているかを確かめられません。\
-                     同じ DB を使う Hub・サービスをすべて止め、そのサービスと同じ BANTO_HUB_ROOT・BANTO_HUB_PROFILE・BANTO_DB で実行してください"
-                );
-            }
             let done = if disabled.previous_enabled {
                 "OPC UA を無効にしました"
             } else {
