@@ -26,6 +26,7 @@
 	 * `hubStatusStore.load()` を呼ぶ。
 	 */
 	import { ConfirmDialog } from '@banto/ui';
+	import { resolveAppPath } from '#lib/navigation.js';
 	import { isAdmin } from '#lib/permissions.js';
 	import { sessionStore } from '#lib/session.svelte.js';
 	import { saveMqttSettings } from '#lib/banto/mqttSettingsAdmin.js';
@@ -192,7 +193,6 @@
 		signOnlyEndpoint: false,
 		plainEndpoint: false
 	});
-	// 選ぶ所はまだ無い。読んだ値をそのまま保存で返す（保存は読めた後だけ）。
 	let opcUaRequireApiKey = $state(false);
 	const opcUaInput: OpcUaSettings = $derived({
 		enabled: opcUaEnabled,
@@ -617,6 +617,22 @@
 						</label>
 						<p class="note" id="opcua-plain-note">
 							認証も暗号化もありません。相手の証明書の信頼では止められません。
+						</p>
+						<!-- 一緒に選べない組み合わせでも無効にしない。保存済みがその組み合わせのとき、どちらも外せるように。 -->
+						<label class="field checkbox">
+							<input
+								type="checkbox"
+								bind:checked={opcUaRequireApiKey}
+								aria-describedby="opcua-api-key-note"
+							/>
+							API キーを求める
+						</label>
+						<p class="note" id="opcua-api-key-note">
+							暗号化した接続と署名だけの接続に効きます。平文の接続とは一緒に選べません。相手の利用者名にキーの名前、パスワードにキーの文字列を入れます。キーは「<a
+								href={resolveAppPath('/api-keys')}
+							>
+								API キー
+							</a>」の画面で発行します（スコープのある旧い方式のキーは使えません）。求めないときは、証明書を信頼した相手がキー無しで読めます。その場合も、送られてきたキーが違えば断ります。
 						</p>
 					</div>
 				</fieldset>

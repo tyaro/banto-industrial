@@ -2,7 +2,7 @@
  * OPC UA の直近の接続の記録（#1017、`GET /api/opcua-connections`、管理者のセッションだけ）。
  * 画面は `settings/OpcUaConnectionLog.svelte`、設計は docs/hub/opcua-security-design.md §4。
  *
- * 相手が送った利用者名は、秘密が入りうるので Hub が返さない。種類・理由は Hub の符号から文にし、
+ * 断った相手が送った利用者名は、秘密が入りうるので Hub が返さない。種類・理由は Hub の符号から文にし、
  * 知らない符号も黙って消さずに出す。
  */
 import { readAdminList } from './opcuaAdminFeed';
@@ -19,6 +19,8 @@ export interface ConnectionEvent {
 	/** `None`・`Sign`・`SignAndEncrypt`。 */
 	securityMode: string;
 	reason: string | null;
+	/** 照合に通った API キーの名前（DB の値）。ほかは `null`。 */
+	apiKeyName: string | null;
 }
 
 export interface ConnectionLog {
@@ -47,7 +49,8 @@ function isConnectionLog(body: Partial<ConnectionLog>): boolean {
 				!Number.isNaN(new Date(event.at).getTime()) &&
 				[event.outcome, event.kind, event.securityPolicy, event.securityMode].every(
 					(value) => typeof value === 'string'
-				)
+				) &&
+				(event.apiKeyName === null || typeof event.apiKeyName === 'string')
 		)
 	);
 }
@@ -91,12 +94,16 @@ export function protectionLabel(event: ConnectionEvent): string {
 	}
 }
 
+/** Hub の照合（`opcua_keys.rs`）が返す理由。失効などの細かい別は監査ログにだけ出る。 */
 const REASONS: Record<string, string> = {
-	unknown_user: '利用者名が登録されていません',
-	wrong_password: 'パスワードが違います',
-	not_permitted: 'この利用者には接続を許していません',
-	timed_out: '利用者の確認が時間切れになりました',
-	internal: 'Hub の中の問題で、利用者を確認できませんでした'
+	unknown_user:
+		'キーは合っていますが、利用者名がキーの名前と違います。相手の利用者名を、キーの名前と大文字・小文字まで同じにしてください',
+	wrong_password:
+		'パスワードに入れた文字列が、どの API キーとも合いません。相手のパスワードに、キーの文字列を入れ直してください',
+	not_permitted:
+		'この API キーは使えません（失効・一時停止・期限切れか、スコープのある旧い方式）。新しいキーを発行して、相手の設定を替えてください',
+	timed_out: 'API キーの照合が時間切れになりました。キーが正しいかは分かりません',
+	internal: 'Hub の側の問題で API キーを照合できませんでした。キーが正しいかは分かりません'
 };
 
 /** 受け付け方か、断った理由。 */
@@ -105,9 +112,11 @@ export function detailLabel(event: ConnectionEvent): string {
 		case 'anonymous_accepted':
 			return '匿名（利用者名なし）';
 		case 'anonymous_rejected':
-			return '匿名の接続は受けていません';
+			return '匿名の接続は受けていません。相手の利用者名に API キーの名前、パスワードにキーの文字列を入れてください';
 		case 'user_accepted':
-			return '利用者を確認しました';
+			return event.apiKeyName === null
+				? '利用者を確認しました'
+				: `API キー「${event.apiKeyName}」で確認しました`;
 		case 'user_rejected':
 			return (
 				REASONS[event.reason ?? ''] ?? `利用者の確認で断りました（${event.reason ?? '理由不明'}）`

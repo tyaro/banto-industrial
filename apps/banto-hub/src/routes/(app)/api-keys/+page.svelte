@@ -9,6 +9,14 @@
 
 	import { page } from '$app/state';
 	import { isProviderError } from '@banto/admin-core';
+	import { ConfirmDialog } from '@banto/ui';
+	import {
+		keyConfirm,
+		revokedNotice,
+		revokeFailedNotice,
+		type KeyOperation
+	} from '#lib/banto/apiKeyRevoke.js';
+	import type { CertificateNotice } from '#lib/banto/opcuaCertificatesAdmin.js';
 	import { toastStore } from '#lib/toast.svelte.js';
 	import { formatSqliteUtc } from '#lib/banto/sqliteTime.js';
 	import {
@@ -245,34 +253,44 @@
 		copied = false;
 	}
 
+	// --- 失効と削除の確認 ---
+	let pending: KeyOperation | null = $state.raw(null);
+	const confirm = $derived(pending ? keyConfirm(pending) : null);
+
+	function confirmPending(): void {
+		const operation = pending;
+		pending = null;
+		if (operation?.kind === 'revoke') void handleRevoke(operation.key);
+		else if (operation) void handleDelete(operation.key);
+	}
+
 	// --- revoke ---
 	let revokingId: number | null = $state(null);
+	/** 失効の結果のうち、閉じるまで画面に残すもの（#1017）。 */
+	let notice: CertificateNotice | null = $state.raw(null);
+	let noticeElement: HTMLElement | undefined = $state();
 
-	async function handleRevoke(key: ApiKeySummary): Promise<void> {
-		if (!window.confirm(`${key.name} を失効させますか？`)) return;
+	async function handleRevoke(key: KeyOperation['key']): Promise<void> {
 		revokingId = key.id;
+		notice = null;
 		try {
-			await revokeApiKey(key.id);
-			toastStore.push('success', '失効しました');
-			await reload();
+			const revoked = await revokeApiKey(key.id);
+			notice = revokedNotice(key.name, revoked.opcuaRestart);
+			if (!notice) toastStore.push('success', '失効しました');
 		} catch (err) {
-			toastStore.push('error', errorMessage(err));
-		} finally {
-			revokingId = null;
+			notice = revokeFailedNotice(key.name, errorMessage(err));
 		}
+		// 応答だけが失われて失効が済んでいることもあるので、失敗でも一覧を読み直す。
+		await reload();
+		revokingId = null;
+		await tick();
+		noticeElement?.focus();
 	}
 
 	// --- delete (#713: 失効済みのキーだけ。名前を使い直せるようにする) ---
 	let deletingId: number | null = $state(null);
 
-	async function handleDelete(key: ApiKeySummary): Promise<void> {
-		if (
-			!window.confirm(
-				`失効済みの ${key.name}（${key.prefix}）を削除しますか？
-削除すると同じ名前で発行し直せます。書込み監査にはキーの名前とプレフィックスが残ります。`
-			)
-		)
-			return;
+	async function handleDelete(key: KeyOperation['key']): Promise<void> {
 		deletingId = key.id;
 		try {
 			await deleteApiKey(key.id);
@@ -419,6 +437,20 @@
 			</span>{/if}
 	</section>
 
+	{#if notice}
+		<section
+			class="notice"
+			class:attention={notice.tone !== 'ok'}
+			role={notice.tone === 'ok' ? 'status' : 'alert'}
+			tabindex="-1"
+			bind:this={noticeElement}
+			data-testid="api-key-revoke-result"
+		>
+			{#each notice.lines as line, i (i)}<p>{line}</p>{/each}
+			<button type="button" class="secondary" onclick={() => (notice = null)}>閉じる</button>
+		</section>
+	{/if}
+
 	<section class="list">
 		<h3>一覧</h3>
 		{#if keys.length}
@@ -512,7 +544,7 @@
 									<button
 										type="button"
 										class="danger"
-										onclick={() => handleRevoke(key)}
+										onclick={() => (pending = { kind: 'revoke', key })}
 										disabled={busy || !!review}
 									>
 										失効
@@ -521,7 +553,7 @@
 									<button
 										type="button"
 										class="danger"
-										onclick={() => handleDelete(key)}
+										onclick={() => (pending = { kind: 'delete', key })}
 										disabled={busy || !!review}
 									>
 										削除
@@ -535,6 +567,17 @@
 		{/if}
 	</section>
 </div>
+
+<ConfirmDialog
+	open={confirm !== null}
+	title={confirm?.title ?? ''}
+	message={confirm?.message ?? ''}
+	danger
+	confirmLabel={confirm?.confirmLabel}
+	cancelLabel="キャンセル"
+	oncancel={() => (pending = null)}
+	onconfirm={confirmPending}
+/>
 
 {#if review}
 	<KeyUpgradeDialog
@@ -573,6 +616,19 @@
 
 	.list {
 		overflow-x: auto;
+	}
+
+	.notice {
+		font-size: 0.85rem;
+		overflow-wrap: anywhere;
+	}
+
+	.notice.attention {
+		border-color: var(--banto-danger);
+	}
+
+	.notice p {
+		margin: 0 0 0.35rem;
 	}
 	.impact {
 		font-size: 0.9rem;

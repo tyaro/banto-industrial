@@ -24,11 +24,11 @@ test('追加権限なしで公開範囲のキーを発行し、平文は一度�
 	await page.reload();
 	await expect(row).toBeVisible();
 	await expect(page.locator('.key-value')).toHaveCount(0);
-	page.once('dialog', (dialog) => dialog.accept());
 	await row.getByRole('button', { name: '失効' }).click();
+	await page.getByRole('alertdialog').getByRole('button', { name: '失効させる' }).click();
 	await expect(row).toContainText('失効済み');
-	page.once('dialog', (dialog) => dialog.accept());
 	await row.getByRole('button', { name: '削除' }).click();
+	await page.getByRole('alertdialog').getByRole('button', { name: '削除する' }).click();
 	await expect(row).toHaveCount(0);
 });
 

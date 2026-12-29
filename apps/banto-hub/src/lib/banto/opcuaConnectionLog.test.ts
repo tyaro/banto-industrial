@@ -27,6 +27,7 @@ const event = (over: Partial<ConnectionEvent> = {}): ConnectionEvent => ({
 	securityPolicy: 'None',
 	securityMode: 'None',
 	reason: null,
+	apiKeyName: null,
 	...over
 });
 
@@ -73,6 +74,19 @@ describe('表示', () => {
 		expect(detailLabel(event({ kind: 'other' }))).toContain('other');
 	});
 
+	it('照合に通ったキーの名前を出し、利用者名とキーのどちらを直すかを分ける', () => {
+		expect(detailLabel(event({ kind: 'user_accepted', apiKeyName: 'line-1' }))).toContain(
+			'「line-1」'
+		);
+		const rejected = (reason: string) => detailLabel(event({ kind: 'user_rejected', reason }));
+		expect(rejected('unknown_user')).toContain('相手の利用者名を');
+		expect(rejected('wrong_password')).toContain('相手のパスワードに');
+		expect(rejected('not_permitted')).toContain('失効');
+		for (const reason of ['timed_out', 'internal']) {
+			expect(rejected(reason)).toContain('正しいかは分かりません');
+		}
+	});
+
 	it('動いていないときと、接続が無かったときを分ける', () => {
 		expect(emptyLogNote('running')).not.toContain('動いていない');
 		for (const state of ['stopped', 'failed'] as const)
@@ -98,7 +112,9 @@ describe('読み込み', () => {
 			{ ...event(), outcome: 1 },
 			{ ...event(), kind: null },
 			{ ...event(), securityPolicy: undefined },
-			{ ...event(), securityMode: {} }
+			{ ...event(), securityMode: {} },
+			{ ...event(), apiKeyName: 1 },
+			{ ...event(), apiKeyName: undefined }
 		]) {
 			respond(200, { ...log, events: [event(), bad] });
 			await expect(readConnectionLog()).rejects.toThrow('読めません');

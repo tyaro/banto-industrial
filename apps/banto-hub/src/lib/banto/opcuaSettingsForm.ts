@@ -217,6 +217,17 @@ export function opcUaSaveConfirmReasons(saved: OpcUaSettings, input: OpcUaSettin
 			);
 		}
 	}
+	if (saved.enabled && input.enabled && !saved.requireApiKey && input.requireApiKey) {
+		reasons.push(
+			'API キーを求めます。キーを送らない相手（匿名の相手）はつながらなくなります。相手にキーを入れ、「直近の接続」にキーの名前が出ることを確かめてから保存してください。'
+		);
+	}
+	// 平文の公開と同じく、守りを緩めるので、保存済みが無効でも有効にするなら確かめる。
+	if (input.enabled && saved.requireApiKey && !input.requireApiKey) {
+		reasons.push(
+			'API キーを求めるのをやめます。証明書を信頼した相手は、キー無しでタグ値を読めるようになります。'
+		);
+	}
 	if (opcUaCertificateMayChange(saved, input)) {
 		reasons.push(
 			'公開ホスト・待受アドレスの変更で、次にサーバーが起動するとき Hub の証明書が作り直され、拇印が変わることがあります。変わった場合、暗号化した接続の相手は信頼し直しが必要です。'
@@ -257,6 +268,13 @@ export function validateOpcUaSettings(input: OpcUaSettings): string | null {
 	}
 	if (input.signOnlyEndpoint && !input.secureEndpoint) {
 		return '署名だけの接続は、暗号化した接続を開くときだけ選べます';
+	}
+	// 保存済みがこの組み合わせのこともある（壊れた値を Hub が「求める」と読む）。直す側は選んでもらう。
+	if (input.requireApiKey && input.plainEndpoint) {
+		return '「API キーを求める」と「平文・匿名の接続を受ける」は一緒に選べません。どちらかを外してください';
+	}
+	if (input.requireApiKey && !input.secureEndpoint) {
+		return 'API キーを求めるには、暗号化した接続を受ける必要があります。「暗号化した接続を受ける」を選ぶか、「API キーを求める」を外してください';
 	}
 	return null;
 }

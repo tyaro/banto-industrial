@@ -342,10 +342,16 @@ export interface CertificateNotice {
 	thumbprint?: string;
 }
 
-const CHECK_STATUS = '上の OPC UA の状態を確かめてください。';
-
-/** 起動し直しの結果の文。`failed` の前半は、何が済んだかを `done` で示す。 */
-export function restartNotice(restart: CertificateRestart, done: string): CertificateNotice {
+/**
+ * 起動し直しの結果の文（証明書の操作と、API キーの失効で共通）。`failed` の前半は、何が済んだかを
+ * `done` で示す。`place` は、その画面から見た OPC UA の設定と状態の場所。
+ */
+export function restartNotice(
+	restart: CertificateRestart,
+	done: string,
+	place = '上の OPC UA'
+): CertificateNotice {
+	const checkStatus = `${place} の状態を確かめてください。`;
 	switch (restart.result) {
 		case 'running':
 			return {
@@ -355,12 +361,12 @@ export function restartNotice(restart: CertificateRestart, done: string): Certif
 		case 'not_running':
 			return { tone: 'ok', lines: ['OPC UA サーバーは動いていないので、起動し直していません。'] };
 		case 'starting':
-			return { tone: 'warn', lines: [`OPC UA サーバーを起動し直しています。${CHECK_STATUS}`] };
+			return { tone: 'warn', lines: [`OPC UA サーバーを起動し直しています。${checkStatus}`] };
 		case 'superseded':
 			return {
 				tone: 'warn',
 				lines: [
-					`起動を待つ間に、設定の保存や Hub の終了など別の操作が引き継ぎました。前の接続は切れています。${CHECK_STATUS}`
+					`起動を待つ間に、設定の保存や Hub の終了など別の操作が引き継ぎました。${checkStatus}`
 				]
 			};
 		case 'failed':
@@ -369,11 +375,11 @@ export function restartNotice(restart: CertificateRestart, done: string): Certif
 				lines: [
 					`${done}、OPC UA は止まったままです。`,
 					`理由: ${restart.error || '不明'}`,
-					'原因を直してから、上の OPC UA の設定をもう一度保存してください。'
+					`原因を直してから、${place} の設定をもう一度保存してください。保存すると起動し直します。`
 				]
 			};
 		default:
-			return { tone: 'warn', lines: [`起動し直しの結果が分かりません。${CHECK_STATUS}`] };
+			return { tone: 'warn', lines: [`起動し直しの結果が分かりません。${checkStatus}`] };
 	}
 }
 

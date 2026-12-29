@@ -31,6 +31,7 @@
  */
 import { getAuthProvider, ProviderError, type ErrorBody } from '@banto/admin-core';
 import type { PublicationRoute } from './groupPublication.js';
+import type { CertificateRestart } from './opcuaCertificatesAdmin.js';
 import { CSRF_HEADER } from './setup';
 
 export {
@@ -168,9 +169,14 @@ export async function createApiKey(
 	return httpRequest<IssuedApiKey>('/api/api-keys', { method: 'POST', body: input, signal });
 }
 
+export interface RevokedApiKey extends ApiKeySummary {
+	/** OPC UA で使われていたキーの、起動し直しの結果。使われていなければ `null`、古い Hub には無い。 */
+	opcuaRestart?: CertificateRestart | null;
+}
+
 /** 失効（冪等）。行は残り、`revokedAt` が立つ（物理削除は `deleteApiKey`）。 */
-export async function revokeApiKey(id: number): Promise<ApiKeySummary> {
-	return httpRequest<ApiKeySummary>(`/api/api-keys/${id}/revoke`, { method: 'POST' });
+export async function revokeApiKey(id: number): Promise<RevokedApiKey> {
+	return httpRequest<RevokedApiKey>(`/api/api-keys/${id}/revoke`, { method: 'POST' });
 }
 
 /**

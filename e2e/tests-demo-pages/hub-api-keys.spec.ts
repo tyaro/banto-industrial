@@ -24,8 +24,8 @@ test('旧キーの権限を確認し、取消・同じキーの切替・失効�
 	await expect(recorder).toContainText('新方式');
 	await expect(page.locator('.key-value')).toHaveCount(0);
 	const old = page.getByRole('row').filter({ has: page.getByText('デモ・管理', { exact: true }) });
-	page.once('dialog', (d) => d.accept());
 	await old.getByRole('button', { name: '失効' }).click();
+	await page.getByRole('alertdialog').getByRole('button', { name: '失効させる' }).click();
 	await expect(old).toContainText('失効済み');
 	await old.getByRole('button', { name: '権限を確認' }).click();
 	await expect(dialog).toContainText(/追加 [1-9]/);

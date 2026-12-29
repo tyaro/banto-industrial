@@ -62,7 +62,8 @@
 	};
 
 	const originLabels: Record<string, string> = {
-		rest: 'REST'
+		rest: 'REST',
+		opcua: 'OPC UA'
 	};
 
 	function actionLabel(action: string): string {
