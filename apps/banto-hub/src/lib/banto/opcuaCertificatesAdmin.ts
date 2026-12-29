@@ -4,14 +4,17 @@
  * docs/hub/opcua-security-design.md §3.2・§3.4・§4。
  *
  * - 操作（{@link CertificateOperation}）は、確認を開いたときの値を持つ。一覧を読み直しても、
- *   送る相手は変わらない。
+ *   送る相手は変わらない。そのときの状態（作り直しは拇印）も必ず送り、違っていれば Hub が
+ *   何も変えずに断る（一覧は 10 秒ごとなので、画面だけでは間に合わない）。
  * - 応答が得られない・Hub のものと分からない 5xx は「失敗」と言い切らない（Hub は、相手が
  *   切れても操作を最後まで進める）。
  */
 import { ProviderError } from '@banto/admin-core';
 import { currentToken, isErrorBody, type OpcUaSettings } from './opcuaSettingsAdmin';
+import type { OpcUaSavedDoubt } from './opcuaSettingsForm';
 import { createSerialPoller, PollTimeoutError, type SerialPoller } from './serialPoller';
 import { CSRF_HEADER } from './setup';
+import { sha1Hex } from './sha1';
 
 const BASE = '/api/opcua-certificates';
 
@@ -144,9 +147,18 @@ export function peerValidityWarning(validity: CertificateValidity): string | nul
 	return 'Hub の時計では有効期間の外です。この間は、信頼していても断ります。Hub と相手の時計も確かめてください。';
 }
 
-/** 保存済みの設定で平文の接続が開いているときの注意。 */
-export function plainEndpointNotice(saved: OpcUaSettings | null): string | null {
-	if (!saved?.enabled || !saved.plainEndpoint) return null;
+/**
+ * 平文の接続が開いているときの注意。保存済みの表示が古いかもしれない間（`doubt`）は言い切らない。
+ */
+export function plainEndpointNotice(
+	saved: OpcUaSettings | null,
+	doubt: OpcUaSavedDoubt | null = null
+): string | null {
+	const open = (settings: OpcUaSettings | null) => !!settings?.enabled && settings.plainEndpoint;
+	if (doubt?.kind === 'changed' || (doubt && (open(saved) || open(doubt.sent)))) {
+		return '平文の接続が開いている可能性があります。上の OPC UA の設定を読み直して確かめてください。平文の接続は、この一覧では止められません。';
+	}
+	if (!open(saved)) return null;
 	return '平文の接続は、この一覧では止められません。止めるには、上の「平文・匿名の接続を受ける」を外して保存します。';
 }
 
@@ -164,8 +176,8 @@ export type CertificateOperation =
 			kind: 'import';
 			bytes: Uint8Array<ArrayBuffer>;
 			fileName: string;
-			/** この画面で計算した拇印。計算できない接続（http の LAN など）では `null`。 */
-			thumbprint: string | null;
+			/** この画面で計算した拇印。 */
+			thumbprint: string;
 	  }
 	| { kind: 'regenerate'; thumbprint: string | null };
 
@@ -199,14 +211,8 @@ export function operationConfirm(op: CertificateOperation): OperationConfirm {
 			title: 'この証明書を取り込んで信頼しますか？',
 			message: [
 				'取り込むと、すぐに信頼します。すでに拒否しているものも、信頼に変わります。',
-				...(op.thumbprint
-					? [
-							'相手の画面に出る拇印と、下の拇印を見比べましたか？ 同じときだけ信頼してください。',
-							`拇印: ${formatThumbprint(op.thumbprint)}`
-						]
-					: [
-							'この接続では、取り込む前に拇印を計算できません。取り込んだ後に、表示される拇印を相手の画面の拇印と必ず見比べ、違っていたら「信頼をやめる」を選んでください。'
-						])
+				'相手の画面に出る拇印と、下の拇印を見比べましたか？ 同じときだけ信頼してください。',
+				`拇印: ${formatThumbprint(op.thumbprint)}`
 			].join('\n\n'),
 			confirmLabel: '取り込んで信頼する',
 			danger: false,
@@ -261,7 +267,8 @@ export function operationConfirm(op: CertificateOperation): OperationConfirm {
 
 /**
  * 確認を開いている間に、対象の状態がほかの操作で変わったか。変わっていれば、確認で示した
- * 影響（全部の接続が切れるかなど）が違うので送らない。一覧から消えたものは Hub が断る。
+ * 影響（全部の接続が切れるかなど）が違うので送らない。一覧から消えたものと、まだ一覧に出て
+ * いない変更は Hub が断る。
  */
 export function changedWhileConfirming(
 	op: CertificateOperation,
@@ -275,8 +282,7 @@ export function changedWhileConfirming(
 
 /** 選んだファイルを読む。取り込めないと分かるものは、文つきの `Error` にする。 */
 export async function prepareImport(
-	file: Pick<File, 'name' | 'size' | 'arrayBuffer'>,
-	subtle: SubtleCrypto | undefined = globalThis.crypto?.subtle
+	file: Pick<File, 'name' | 'size' | 'arrayBuffer'>
 ): Promise<CertificateOperation> {
 	if (file.size > MAX_CERTIFICATE_BYTES) {
 		throw new Error('証明書のファイルは 16 KiB までです。取り込んでいません。');
@@ -293,15 +299,11 @@ export async function prepareImport(
 			'DER 形式の証明書ではありません（PEM は取り込めません）。DER 形式のファイル 1 枚を選んでください。'
 		);
 	}
-	const digest = await subtle?.digest('SHA-1', bytes).catch(() => null);
-	const thumbprint = digest
-		? [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('')
-		: null;
 	return {
 		kind: 'import',
 		bytes,
 		fileName: file.name,
-		thumbprint: thumbprint?.toUpperCase() ?? null
+		thumbprint: sha1Hex(bytes).toUpperCase()
 	};
 }
 
@@ -435,6 +437,14 @@ export function failureNotice(status: number, body: unknown): CertificateNotice 
 	if (status >= 500 && !(typeof error === 'string' && DEFINITE_FAILURES.has(error))) {
 		return unconfirmed(typeof message === 'string' ? message : undefined);
 	}
+	if (error === 'certificate_state_changed') {
+		return {
+			tone: 'warn',
+			lines: [
+				'確認している間に状態が変わったため、変更していません。一覧を見て、もう一度操作してください。'
+			]
+		};
+	}
 	const lines = [refusalMessage(status, body)];
 	if (restart) {
 		const done =
@@ -515,18 +525,11 @@ function successNotice(op: CertificateOperation, body: unknown): CertificateNoti
 		notice.tone = notice.tone === 'error' ? 'error' : 'warn';
 		notice.lines.push(warning);
 	}
-	if (op.kind === 'import') {
-		if (op.thumbprint === null) {
-			notice.tone = 'warn';
-			notice.lines.push(
-				'次の拇印を、相手の画面の拇印と必ず見比べてください。違っていたら、一覧で「信頼をやめる」を選んでください。'
-			);
-		} else if (op.thumbprint !== thumbprint) {
-			notice.tone = 'warn';
-			notice.lines.push(
-				'取り込んだ証明書の拇印が、確認で出したものと違います。次の拇印を相手の画面と見比べてください。'
-			);
-		}
+	if (op.kind === 'import' && op.thumbprint !== thumbprint) {
+		notice.tone = 'warn';
+		notice.lines.push(
+			'取り込んだ証明書の拇印が、確認で出したものと違います。次の拇印を相手の画面と見比べてください。'
+		);
 	}
 	return { ...notice, thumbprint };
 }
@@ -534,7 +537,10 @@ function successNotice(op: CertificateOperation, body: unknown): CertificateNoti
 function operationRequest(op: CertificateOperation): [path: string, init: RequestInit] {
 	switch (op.kind) {
 		case 'regenerate':
-			return [`${BASE}/own/regenerate`, { method: 'POST' }];
+			return [
+				`${BASE}/own/regenerate?expectedThumbprint=${op.thumbprint ?? 'none'}`,
+				{ method: 'POST' }
+			];
 		case 'import':
 			return [
 				BASE,
@@ -545,9 +551,9 @@ function operationRequest(op: CertificateOperation): [path: string, init: Reques
 				}
 			];
 		case 'delete':
-			return [`${BASE}/${op.thumbprint}`, { method: 'DELETE' }];
+			return [`${BASE}/${op.thumbprint}?expectedState=${op.state}`, { method: 'DELETE' }];
 		default:
-			return [`${BASE}/${op.thumbprint}/${op.kind}`, { method: 'POST' }];
+			return [`${BASE}/${op.thumbprint}/${op.kind}?expectedState=${op.state}`, { method: 'POST' }];
 	}
 }
 

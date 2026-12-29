@@ -5,11 +5,16 @@
 //! 管理者のログインのセッションだけが使える（API キーと MCP には口が無い。つないでよい相手を
 //! 決める操作なので、キーを持つ側に渡さない）。変更はどれも切り離したタスクで行い、クライアントが
 //! 切れても、保存・切断・監査まで進める。秘密鍵と、ファイルの絶対パスは応答・監査に出さない。
+//!
+//! 変更は、呼び出し側が確かめた状態（`expectedState`・`expectedThumbprint`）を受け、違えば何も
+//! 変えずに 409 `certificate_state_changed`。管理画面は必ず付ける。省略できるのは、API を直接使う
+//! 復旧の手順のため。
 
 use axum::body::Bytes;
-use axum::extract::rejection::BytesRejection;
-use axum::extract::{DefaultBodyLimit, Path};
+use axum::extract::rejection::{BytesRejection, QueryRejection};
+use axum::extract::{DefaultBodyLimit, Path, Query};
 use axum::http::{header, StatusCode};
+use serde::Deserialize;
 
 use super::{
     broadcast, get, json, post, record_as, shutting_down_response, Arc, AsyncMutex, AuditActor,
@@ -20,7 +25,8 @@ use crate::hub_log::log_err_line;
 use crate::opcua::OpcUaPublisher;
 use crate::opcua_certificates::{
     normalize_thumbprint, ChangeError, OpcUaCertificateChange, OpcUaCertificateRegenerated,
-    OpcUaCertificates, OpcUaCertificatesResponse, RegenerateFailure, MAX_CERTIFICATE_BYTES,
+    OpcUaCertificates, OpcUaCertificatesResponse, OpcUaPeerState, RegenerateFailure,
+    MAX_CERTIFICATE_BYTES,
 };
 
 /// 監査と SSE のリソース名。
@@ -81,6 +87,37 @@ fn invalid_thumbprint() -> Response {
     )
 }
 
+/// 確かめた状態の指定。名前の書き間違いを「指定なし」として通さない。
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ExpectedState {
+    expected_state: Option<OpcUaPeerState>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ExpectedThumbprint {
+    expected_thumbprint: Option<String>,
+}
+
+fn invalid_expected_state() -> Response {
+    problem(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "invalid_expected_state",
+        "expectedState は pending・trusted・rejected のどれかで指定してください",
+    )
+}
+
+/// `current` は、今の状態を示す項目の名前と値。
+fn state_changed(current: (&str, serde_json::Value)) -> Response {
+    let mut body = json!({
+        "error": "certificate_state_changed",
+        "message": "指定した状態から変わっているため、変更していません。一覧を見て、もう一度操作してください",
+    });
+    body[current.0] = current.1;
+    (StatusCode::CONFLICT, Json(body)).into_response()
+}
+
 fn change_failure(err: &ChangeError) -> Response {
     match err {
         ChangeError::NotFound => problem(
@@ -93,6 +130,7 @@ fn change_failure(err: &ChangeError) -> Response {
             "certificate_not_stored",
             "証明書のファイルが一覧に残っていません。相手にもう一度つないでもらうか、証明書のファイルを取り込んでください",
         ),
+        ChangeError::StateChanged(current) => state_changed(("currentState", json!(current))),
         ChangeError::Database(reason) => {
             log_err_line(&format!(
                 "banto-hub: OPC UA の証明書の記録を読み書きできません: {reason}"
@@ -209,45 +247,57 @@ async fn import(
 
 /// 一覧にある証明書を信頼する。次の接続から通る。
 #[utoipa::path(post, path = "/api/opcua-certificates/{thumbprint}/trust", tag = "opcua-certificates",
-    params(("thumbprint" = String, Path, description = "拇印（16 進 40 桁）")),
+    params(("thumbprint" = String, Path, description = "拇印（16 進 40 桁）"),
+        ("expectedState" = Option<OpcUaPeerState>, Query, description = "確かめた今の状態。違えば何も変えずに 409。省略すると照合しない（API を直接使う復旧の手順のため。管理画面は必ず付ける）")),
     responses((status = 200, body = OpcUaCertificateChange, description = "信頼した"),
-        (status = 404, description = "一覧に無い"), (status = 409, description = "断った記録だけがあり、証明書のファイルが無い"),
-        (status = 422, description = "拇印の形が違う"),
+        (status = 404, description = "一覧に無い"), (status = 409, description = "`certificate_not_stored`: 断った記録だけがあり、証明書のファイルが無い。`certificate_state_changed`: `expectedState` と違う（今の状態は `currentState`。何も変えていない）"),
+        (status = 422, description = "拇印か `expectedState` の形が違う"),
         (status = 500, description = "失敗。`certificate_change_incomplete` なら信頼はしていない（確認待ちか、断った扱い）。`certificate_files_failed` なら一覧で状態を確かめる")))]
 async fn trust(
     State(state): State<CertificatesState>,
     Extension(actor): Extension<AuditActor>,
     Path(thumbprint): Path<String>,
+    expected: Result<Query<ExpectedState>, QueryRejection>,
 ) -> Response {
     let Some(thumbprint) = normalize_thumbprint(&thumbprint) else {
         return invalid_thumbprint();
     };
+    let Ok(Query(ExpectedState { expected_state })) = expected else {
+        return invalid_expected_state();
+    };
     let certificates = state.certificates.clone();
     let target = thumbprint.clone();
     change(state, actor, "trust", thumbprint, async move {
-        certificates.trust(&target).await
+        certificates.trust(&target, expected_state).await
     })
     .await
 }
 
 /// 証明書を断る（信頼をやめる）。信頼していたなら、サーバーを起動し直して**全部の接続を切る**。
 #[utoipa::path(post, path = "/api/opcua-certificates/{thumbprint}/reject", tag = "opcua-certificates",
-    params(("thumbprint" = String, Path, description = "拇印（16 進 40 桁）")),
+    params(("thumbprint" = String, Path, description = "拇印（16 進 40 桁）"),
+        ("expectedState" = Option<OpcUaPeerState>, Query, description = "確かめた今の状態。違えば何も変えずに 409。省略すると照合しない（API を直接使う復旧の手順のため。管理画面は必ず付ける）")),
     responses((status = 200, body = OpcUaCertificateChange, description = "断った。`restart.result` が `failed` なら、信頼は外したが OPC UA は止まったまま"),
-        (status = 404, description = "一覧に無い"), (status = 422, description = "拇印の形が違う"),
+        (status = 404, description = "一覧に無い"),
+        (status = 409, description = "`certificate_state_changed`: `expectedState` と違う（今の状態は `currentState`。何も変えていない）"),
+        (status = 422, description = "拇印か `expectedState` の形が違う"),
         (status = 500, description = "失敗。`certificate_change_incomplete` なら信頼はしていない")))]
 async fn reject(
     State(state): State<CertificatesState>,
     Extension(actor): Extension<AuditActor>,
     Path(thumbprint): Path<String>,
+    expected: Result<Query<ExpectedState>, QueryRejection>,
 ) -> Response {
     let Some(thumbprint) = normalize_thumbprint(&thumbprint) else {
         return invalid_thumbprint();
     };
+    let Ok(Query(ExpectedState { expected_state })) = expected else {
+        return invalid_expected_state();
+    };
     let certificates = state.certificates.clone();
     let target = thumbprint.clone();
     change(state, actor, "reject", thumbprint, async move {
-        certificates.reject(&target).await
+        certificates.reject(&target, expected_state).await
     })
     .await
 }
@@ -255,37 +305,66 @@ async fn reject(
 /// 証明書を一覧と断った記録から消す。次に来たら確認待ちになる。信頼していたなら、サーバーを
 /// 起動し直して**全部の接続を切る**。
 #[utoipa::path(delete, path = "/api/opcua-certificates/{thumbprint}", tag = "opcua-certificates",
-    params(("thumbprint" = String, Path, description = "拇印（16 進 40 桁）")),
+    params(("thumbprint" = String, Path, description = "拇印（16 進 40 桁）"),
+        ("expectedState" = Option<OpcUaPeerState>, Query, description = "確かめた今の状態。違えば何も変えずに 409。省略すると照合しない（API を直接使う復旧の手順のため。管理画面は必ず付ける）")),
     responses((status = 200, body = OpcUaCertificateChange, description = "消した"),
-        (status = 404, description = "一覧に無い"), (status = 422, description = "拇印の形が違う"),
+        (status = 404, description = "一覧に無い"),
+        (status = 409, description = "`certificate_state_changed`: `expectedState` と違う（今の状態は `currentState`。何も変えていない）"),
+        (status = 422, description = "拇印か `expectedState` の形が違う"),
         (status = 500, description = "失敗。`certificate_change_incomplete` なら信頼はしていない")))]
 async fn remove(
     State(state): State<CertificatesState>,
     Extension(actor): Extension<AuditActor>,
     Path(thumbprint): Path<String>,
+    expected: Result<Query<ExpectedState>, QueryRejection>,
 ) -> Response {
     let Some(thumbprint) = normalize_thumbprint(&thumbprint) else {
         return invalid_thumbprint();
     };
+    let Ok(Query(ExpectedState { expected_state })) = expected else {
+        return invalid_expected_state();
+    };
     let certificates = state.certificates.clone();
     let target = thumbprint.clone();
     change(state, actor, "delete", thumbprint, async move {
-        certificates.delete(&target).await
+        certificates.delete(&target, expected_state).await
     })
     .await
 }
 
 /// 自分の鍵と証明書を作り直し、サーバーを起動し直す。拇印が変わるので、相手はすべて信頼し直す。
 #[utoipa::path(post, path = "/api/opcua-certificates/own/regenerate", tag = "opcua-certificates",
+    params(("expectedThumbprint" = Option<String>, Query, description = "確かめた今の拇印（16 進 40 桁。証明書が無い・読めないときは `none`）。違えば何も変えずに 409。省略すると照合しない（API を直接使う復旧の手順のため。管理画面は必ず付ける）")),
     responses((status = 200, body = OpcUaCertificateRegenerated, description = "作り直した"),
-        (status = 409, description = "OPC UA の設定が不正"), (status = 503, description = "Hub の起動・終了の途中"),
+        (status = 409, description = "`opcua_settings_invalid`: OPC UA の設定が不正。`certificate_state_changed`: `expectedThumbprint` と違う（今の拇印は `currentThumbprint`。何も変えていない）"),
+        (status = 422, description = "`expectedThumbprint` の形が違う"), (status = 503, description = "Hub の起動・終了の途中"),
         (status = 500, description = "失敗。`regenerate_unchanged` なら前の証明書のまま。`regenerate_inconsistent` なら鍵と証明書の組の状態が分からず、OPC UA は止まったまま")))]
 async fn regenerate_own(
     State(state): State<CertificatesState>,
     Extension(actor): Extension<AuditActor>,
+    expected: Result<Query<ExpectedThumbprint>, QueryRejection>,
 ) -> Response {
+    let expected = match expected {
+        Ok(Query(ExpectedThumbprint {
+            expected_thumbprint: None,
+        })) => Some(None),
+        Ok(Query(ExpectedThumbprint {
+            expected_thumbprint: Some(value),
+        })) if value == "none" => Some(Some(None)),
+        Ok(Query(ExpectedThumbprint {
+            expected_thumbprint: Some(value),
+        })) => normalize_thumbprint(&value).map(|value| Some(Some(value))),
+        Err(_) => None,
+    };
+    let Some(expected) = expected else {
+        return problem(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_expected_thumbprint",
+            "expectedThumbprint は 40 桁の 16 進か none で指定してください",
+        );
+    };
     detached(state, |state| async move {
-        let outcome = state.certificates.regenerate().await;
+        let outcome = state.certificates.regenerate(expected).await;
         let (detail, response) = match outcome {
             Ok(done) => (
                 Some((json!(done), "ok")),
@@ -302,6 +381,10 @@ async fn regenerate_own(
             Err(RegenerateFailure::InvalidSettings(reason)) => (
                 None,
                 problem(StatusCode::CONFLICT, "opcua_settings_invalid", &reason),
+            ),
+            Err(RegenerateFailure::ThumbprintChanged(current)) => (
+                None,
+                state_changed(("currentThumbprint", json!(current))),
             ),
             Err(RegenerateFailure::Unchanged { reason, restart }) => {
                 let body = json!({
@@ -374,9 +457,10 @@ async fn change(
                         "reason": reason,
                     })),
                     ChangeError::Files(reason) => Some(json!({ "reason": reason })),
-                    ChangeError::NotFound | ChangeError::NotStored | ChangeError::Database(_) => {
-                        None
-                    }
+                    ChangeError::NotFound
+                    | ChangeError::NotStored
+                    | ChangeError::StateChanged(_)
+                    | ChangeError::Database(_) => None,
                 };
                 if let Some(detail) = detail {
                     finish(&state, &actor, action, &thumbprint, detail, "failed").await;

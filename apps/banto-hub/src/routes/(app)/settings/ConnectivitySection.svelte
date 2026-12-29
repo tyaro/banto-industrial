@@ -666,7 +666,11 @@
 		{:else}
 			<p class="note">読み込み中...</p>
 		{/if}
-		<OpcUaCertificatesPanel saved={opcUaSaved} onchanged={() => void refreshOpcUaStatus()} />
+		<OpcUaCertificatesPanel
+			saved={opcUaSaved}
+			doubt={opcUaDoubt}
+			onchanged={() => void refreshOpcUaStatus()}
+		/>
 	</section>
 {/if}
 

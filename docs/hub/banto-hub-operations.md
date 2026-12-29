@@ -3998,8 +3998,11 @@ OPC UA（`GET/PUT /api/opcua-settings`、設計は
 4. 相手からもう一度つなぎます。
 
 相手の証明書のファイル（DER 1 枚、16 KiB まで）があれば、「証明書のファイルを取り込んで信頼する」で、
-つなぐ前に信頼できます。http で LAN からこの画面を開いているときは、取り込む前に拇印を計算できないので、
-取り込んだ後に出る拇印を必ず見比べ、違っていたら「信頼をやめる」を選んでください。
+つなぐ前に信頼できます。取り込むとすぐに信頼するので、**確認の窓に出る拇印を相手の画面の拇印と
+見比べ、同じときだけ**進めてください。
+
+「確認している間に状態が変わったため、変更していません」と出たら、別の人が先に操作しています。
+一覧を見て、もう一度操作してください。
 
 **信頼をやめる**
 
@@ -4043,6 +4046,11 @@ OPC UA（`GET/PUT /api/opcua-settings`、設計は
 
 - `trusted`（信頼）を `reject`・`DELETE` すると、**OPC UA サーバーを起動し直し、全部の接続がいったん
   切れます**。信頼している相手は自分でつなぎ直します。
+- `trust`・`reject`・`DELETE` には `?expectedState=pending`（`trusted`・`rejected`）、`own/regenerate` には
+  `?expectedThumbprint=<今の拇印>`（証明書が無い・読めないときは `none`）を付けられます。Hub の今の
+  状態と違えば、**何も変えずに** 409 `certificate_state_changed` を返し、`currentState`・
+  `currentThumbprint` で今の状態を示します。管理画面は必ず付けます。省略すると照合しないので、
+  復旧などで API を直接使うときも、一覧を見てから操作するなら付けてください。
 - 応答の `restart.result` を確かめてください。`running` は起動し直した、`not_running` は元から止まって
   いた、`starting` は 30 秒待っても起動の途中（`GET /api/opcua-status` で続きを確かめる）、
   `superseded` は後の設定の保存などが引き継いだ、`failed` は**信頼は外したが、OPC UA は止まったまま**

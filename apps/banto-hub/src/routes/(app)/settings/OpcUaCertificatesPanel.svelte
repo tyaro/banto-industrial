@@ -8,6 +8,7 @@
 	import { tick } from 'svelte';
 	import { ConfirmDialog } from '@banto/ui';
 	import type { OpcUaSettings } from '#lib/banto/opcuaSettingsAdmin.js';
+	import type { OpcUaSavedDoubt } from '#lib/banto/opcuaSettingsForm.js';
 	import {
 		CertificateFeed,
 		changedWhileConfirming,
@@ -33,10 +34,12 @@
 	interface Props {
 		/** 保存済みの OPC UA の設定（まだ読めていなければ `null`）。 */
 		saved: OpcUaSettings | null;
+		/** 保存済みの表示が古いかもしれない状態。 */
+		doubt: OpcUaSavedDoubt | null;
 		/** 操作の後に、OPC UA の状態を読み直す。 */
 		onchanged: () => void;
 	}
-	let { saved, onchanged }: Props = $props();
+	let { saved, doubt, onchanged }: Props = $props();
 
 	const uid = $props.id();
 	const STATES: PeerState[] = ['pending', 'trusted', 'rejected'];
@@ -58,7 +61,7 @@
 
 	const pendingCount = $derived(list?.peers.filter((peer) => peer.state === 'pending').length ?? 0);
 	const confirm = $derived(pending ? operationConfirm(pending) : null);
-	const plainNotice = $derived(plainEndpointNotice(saved));
+	const plainNotice = $derived(plainEndpointNotice(saved, doubt));
 
 	const feed = new CertificateFeed({
 		onList: (loaded) => {

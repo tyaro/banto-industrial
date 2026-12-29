@@ -701,6 +701,32 @@ impl OpcUaPublisher {
         }
     }
 
+    /// 始めた起動が全部終わるまで `limit` を上限に待つ。設定をまだ読んでいない・終了中・
+    /// 待ちきれないなら `false`。起動は自分の証明書を作り直すことがあるので、証明書を見て
+    /// 決める前に使う（無効にした後も前の起動は続くので、状態でなくタスクの終わりを見る）。
+    pub(crate) async fn wait_starts(&self, limit: Duration) -> bool {
+        tokio::time::timeout(limit, async {
+            loop {
+                {
+                    let inner = self.inner.lock().await;
+                    if inner.stopping || inner.settings.is_none() {
+                        return false;
+                    }
+                    if inner
+                        .start_task
+                        .as_ref()
+                        .is_none_or(JoinHandle::is_finished)
+                    {
+                        return true;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or(false)
+    }
+
     /// 自分の鍵と証明書を作り直し、OPC UA が有効なら続けて起動する（モジュール doc）。
     /// 失敗して止まっていたときも起動する（設定の保存と同じ再試行）。
     pub(crate) async fn regenerate(self: &Arc<Self>) -> Regeneration {
@@ -2557,7 +2583,7 @@ pub(crate) mod tests {
         assert_eq!(peers.len(), 1);
         assert_eq!(peers[0].state, OpcUaPeerState::Pending);
         let thumbprint = normalize_thumbprint(&peers[0].certificate.thumbprint).expect("40 桁");
-        certificates.trust(&thumbprint).await.expect("trust");
+        certificates.trust(&thumbprint, None).await.expect("trust");
         let client = OpcUaClient::connect_with(config.clone())
             .await
             .expect("trusted");
@@ -2565,14 +2591,17 @@ pub(crate) mod tests {
         let own = pki.join("own");
         let moved = pki.join("own-moved");
         assert!(std::fs::rename(&own, &moved).is_err(), "握っている");
-        let cut = certificates.reject(&thumbprint).await.expect("reject");
+        let cut = certificates
+            .reject(&thumbprint, None)
+            .await
+            .expect("reject");
         let restart = cut.restart.expect("restarted");
         assert_eq!(restart.result, OpcUaRestartResult::Running, "{restart:?}");
         assert!(client.read_server_state().await.is_err());
         OpcUaClient::connect_with(config)
             .await
             .expect_err("rejected");
-        let made = certificates.regenerate().await.expect("regenerate");
+        let made = certificates.regenerate(None).await.expect("regenerate");
         assert_eq!(made.restart.result, OpcUaRestartResult::Running);
         assert!(std::fs::rename(&own, &moved).is_err(), "握ったまま");
 
@@ -2588,8 +2617,8 @@ pub(crate) mod tests {
         junction(&own, &moved);
         for refused in [
             certificates.list().await.map(drop),
-            certificates.trust(&thumbprint).await.map(drop),
-            certificates.delete(&thumbprint).await.map(drop),
+            certificates.trust(&thumbprint, None).await.map(drop),
+            certificates.delete(&thumbprint, None).await.map(drop),
         ] {
             let reason = format!("{:?}", refused.expect_err("リンクの置き場"));
             assert!(!reason.contains("opcua-service-pin-manage"), "{reason}");
@@ -2793,7 +2822,10 @@ pub(crate) mod tests {
             let certificates = OpcUaCertificates::new(publisher.clone(), Arc::new(Mutex::new(())));
             let own = certificates.list().await.expect("list").own.expect("own");
 
-            let failure = certificates.regenerate().await.expect_err("inconsistent");
+            let failure = certificates
+                .regenerate(None)
+                .await
+                .expect_err("inconsistent");
             let RegenerateFailure::Inconsistent {
                 previous_thumbprint,
                 current_thumbprint,

@@ -105,6 +105,22 @@ describe('表示', () => {
 		expect(plainEndpointNotice({ enabled: true, plainEndpoint: false } as never)).toBeNull();
 		expect(plainEndpointNotice(null)).toBeNull();
 	});
+
+	it('保存済みの表示が古いかもしれない間は、平文が開いていると言い切らない', () => {
+		const open = { enabled: true, plainEndpoint: true } as never;
+		const closed = { enabled: true, plainEndpoint: false } as never;
+		const maybe = '可能性があります';
+		for (const [saved, sent] of [
+			[open, closed],
+			[closed, open],
+			[open, open]
+		]) {
+			expect(plainEndpointNotice(saved, { kind: 'unconfirmed', sent })).toContain(maybe);
+		}
+		expect(plainEndpointNotice(closed, { kind: 'unconfirmed', sent: closed })).toBeNull();
+		expect(plainEndpointNotice(closed, { kind: 'changed' })).toContain(maybe);
+		expect(plainEndpointNotice(open)).not.toContain(maybe);
+	});
 });
 
 describe('確認', () => {
@@ -162,18 +178,15 @@ describe('取り込むファイル', () => {
 		).rejects.toThrow('PEM');
 	});
 
-	it('拇印は DER の SHA-1。計算できない接続では、後で見比べるよう出す', async () => {
-		const bytes = [0x30, 1, 2, 3];
-		const sha1 = '2E34EAA7F13A6FADF3281E342B72D9D372A9596F';
-		const known = await prepareImport(fileOf(bytes));
-		expect(known).toMatchObject({ thumbprint: sha1, fileName: 'peer.der' });
-		expect(operationConfirm(known).message).toContain(formatThumbprint(sha1));
-
+	it('どの接続（crypto.subtle の無い http の LAN）でも、確認の窓に DER の SHA-1 を出す', async () => {
 		vi.stubGlobal('crypto', {});
-		const unknown = await prepareImport(fileOf(bytes));
-		expect(unknown).toMatchObject({ thumbprint: null });
-		expect(operationConfirm(unknown).message).toContain('取り込んだ後に');
-		expect(operationConfirm(unknown).name?.value).toBe('peer.der（4 バイト）');
+		const sha1 = '2E34EAA7F13A6FADF3281E342B72D9D372A9596F';
+		const op = await prepareImport(fileOf([0x30, 1, 2, 3]));
+		expect(op).toMatchObject({ thumbprint: sha1, fileName: 'peer.der' });
+		const confirm = operationConfirm(op);
+		expect(confirm.message).toContain(formatThumbprint(sha1));
+		expect(confirm.message).toContain('見比べましたか');
+		expect(confirm.name?.value).toBe('peer.der（4 バイト）');
 	});
 });
 
@@ -214,17 +227,19 @@ describe('操作', () => {
 		restart: null
 	});
 
-	it('確認したときの拇印で送る', async () => {
+	it('確認したときの拇印と状態で送る', async () => {
 		const mock = respond(200, changed('trusted'));
 		await runCertificateOperation(op('trust'));
-		await runCertificateOperation(op('reject'));
-		await runCertificateOperation(op('delete'));
+		await runCertificateOperation(op('reject', 'trusted'));
+		await runCertificateOperation(op('delete', 'rejected'));
 		await runCertificateOperation({ kind: 'regenerate', thumbprint: A });
+		await runCertificateOperation({ kind: 'regenerate', thumbprint: null });
 		expect(mock.mock.calls.map(([url, init]) => [init!.method, url])).toEqual([
-			['POST', `/api/opcua-certificates/${A}/trust`],
-			['POST', `/api/opcua-certificates/${A}/reject`],
-			['DELETE', `/api/opcua-certificates/${A}`],
-			['POST', '/api/opcua-certificates/own/regenerate']
+			['POST', `/api/opcua-certificates/${A}/trust?expectedState=pending`],
+			['POST', `/api/opcua-certificates/${A}/reject?expectedState=trusted`],
+			['DELETE', `/api/opcua-certificates/${A}?expectedState=rejected`],
+			['POST', `/api/opcua-certificates/own/regenerate?expectedThumbprint=${A}`],
+			['POST', '/api/opcua-certificates/own/regenerate?expectedThumbprint=none']
 		]);
 		expect(mock.mock.calls[0][1]!.headers).toMatchObject({
 			Authorization: 'Bearer test-token',
@@ -246,7 +261,7 @@ describe('操作', () => {
 
 	it('取り込みはファイルをそのまま送り、応答の拇印を出す', async () => {
 		const bytes = new Uint8Array([0x30, 1]);
-		const imported = (thumbprint: string | null): CertificateOperation => ({
+		const imported = (thumbprint: string): CertificateOperation => ({
 			kind: 'import',
 			bytes,
 			fileName: 'x.der',
@@ -256,10 +271,9 @@ describe('操作', () => {
 		expect(await runCertificateOperation(imported(A))).toMatchObject({ tone: 'ok', thumbprint: A });
 		expect(mock.mock.calls[0][1]!.body).toBe(bytes);
 
-		const unknown = await runCertificateOperation(imported(null));
-		expect(unknown).toMatchObject({ tone: 'warn', thumbprint: A });
-		expect(text(unknown)).toContain('必ず見比べて');
-		expect(text(await runCertificateOperation(imported(B)))).toContain('違います');
+		const other = await runCertificateOperation(imported(B));
+		expect(other).toMatchObject({ tone: 'warn', thumbprint: A });
+		expect(text(other)).toContain('違います');
 	});
 
 	it('作り直しは新しい拇印を出す。起動に失敗しても同じ', async () => {
@@ -313,6 +327,20 @@ describe('失敗の応答', () => {
 		const notice = failureNotice(status, { error, message: 'サーバーの文' });
 		expect(notice.tone).toBe('error');
 		expect(notice.lines[0]).toBe('サーバーの文');
+	});
+
+	it('確認の間に状態が変わっていたら、変更していないことを出す', () => {
+		for (const extra of [{ currentState: 'trusted' }, { currentThumbprint: B }]) {
+			const notice = failureNotice(409, {
+				error: 'certificate_state_changed',
+				message: 'サーバーの文',
+				...extra
+			});
+			expect(notice.tone).toBe('warn');
+			expect(notice.lines).toEqual([
+				'確認している間に状態が変わったため、変更していません。一覧を見て、もう一度操作してください。'
+			]);
+		}
 	});
 
 	it('途中の失敗には起動し直しの結果を、作り直しの失敗には今の拇印を添える', () => {
@@ -442,6 +470,73 @@ describe('一覧の読み直し', () => {
 		expect(currents.at(-1)).toBe(false);
 		await vi.advanceTimersByTimeAsync(10_000);
 		await reply(3, after);
+		expect(currents.at(-1)).toBe(true);
+		feed.stop();
+	});
+
+	/** 画面と同じ順で送り、続けて一覧を読み直す。 */
+	async function operate(feed: CertificateFeed, operation: CertificateOperation) {
+		feed.setChanging(true);
+		const notice = await runCertificateOperation(operation);
+		feed.setChanging(false);
+		await vi.advanceTimersByTimeAsync(0);
+		return notice;
+	}
+
+	it('一覧より速い変更は画面の照合を通るが、Hub が断り、読み直した状態になる', async () => {
+		let list = before;
+		const shown: CertificateList[] = [];
+		const currents: boolean[] = [];
+		const feed = new CertificateFeed({
+			load: async () => list,
+			onList: (loaded) => shown.push(loaded),
+			onError: () => {},
+			onCurrent: (value) => currents.push(value)
+		});
+		feed.start(false);
+		await vi.advanceTimersByTimeAsync(0);
+		const asked = op('delete', 'pending');
+		// 別の管理者が信頼した。画面の一覧はまだ「確認待ち」。
+		list = after;
+		expect(changedWhileConfirming(asked, shown.at(-1)!)).toBe(false);
+		const mock = respond(409, {
+			error: 'certificate_state_changed',
+			message: 'm',
+			currentState: 'trusted'
+		});
+		const notice = await operate(feed, asked);
+		expect(mock.mock.calls[0][0]).toContain('expectedState=pending');
+		expect(text(notice)).toContain('変更していません');
+		expect(shown.at(-1)).toBe(after);
+		expect(currents.at(-1)).toBe(true);
+		feed.stop();
+	});
+
+	it.each([500, 504])('%i で結果不明の後に読み直しも失敗したら、古いまま', async (status) => {
+		let fail = false;
+		const errors: string[] = [];
+		const currents: boolean[] = [];
+		const feed = new CertificateFeed({
+			load: async () => {
+				if (fail) throw new Error('読めません');
+				return before;
+			},
+			onList: () => {},
+			onError: (message) => errors.push(message),
+			onCurrent: (value) => currents.push(value)
+		});
+		feed.start(false);
+		await vi.advanceTimersByTimeAsync(0);
+		expect(currents.at(-1)).toBe(true);
+		fail = true;
+		respond(status, '');
+		expect(text(await operate(feed, op('trust')))).toContain('結果を確認できません');
+		expect(errors).toEqual(['読めません']);
+		expect(currents.at(-1)).toBe(false);
+		await vi.advanceTimersByTimeAsync(10_000);
+		expect(currents.at(-1)).toBe(false);
+		fail = false;
+		await vi.advanceTimersByTimeAsync(10_000);
 		expect(currents.at(-1)).toBe(true);
 		feed.stop();
 	});

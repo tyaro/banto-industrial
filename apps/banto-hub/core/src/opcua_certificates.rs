@@ -39,6 +39,15 @@
 //! 2. [`CertificateGate`] の鍵: DB とファイルの組を 1 つの操作として読み書きする。起動タスクも
 //!    [`CertificateGate::enforce`] で取るので、これを持ったまま起動・停止を待たない。
 //!
+//! ## 確かめた状態との照合
+//!
+//! 相手の証明書の変更は `expected`（呼び出し側が確かめた状態）を受け、2 つの鍵の中で、変える直前の
+//! 状態と違えば何も変えずに断る。比べるのは一覧に出すのと同じ状態（[`previous_state`]）。状態を
+//! 別の状態に変えるのは、この鍵を取る操作だけ。照合の後にも知らない相手の接続は割り込み、拒否の側に
+//! ファイルを足す・上限で押し出すことがあるが、信頼の側と DB の記録は変えないので、照合した状態は
+//! 別の状態にならない（確認待ちが一覧から消えることはある。`trust` は [`ChangeError::NotStored`] に
+//! なり、`reject` は断った記録が残り、`delete` は消えたままで、どれも確かめた意味と同じ）。
+//!
 //! ファイルの操作は blocking 用のスレッドで行う。同じ置き場のファイルどうしの順番は banto-opcua
 //! がプロセスの中で守るが、置き場を使う前の確かめ（[`crate::opcua_pki::open`]）は、サーバーが
 //! 止まっているときも動いているときも、操作のたびに行う。
@@ -52,7 +61,7 @@ use banto_opcua_server::model::CertificateInfo;
 use banto_opcua_server::{
     regenerate_own_certificate, RegenerateError, TrustList, TrustState, TrustedCertificate,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use tokio::sync::{Mutex, MutexGuard};
 use utoipa::ToSchema;
@@ -216,7 +225,7 @@ impl CertificateGate {
 // --- 応答の形 ---------------------------------------------------------------
 
 /// 相手の証明書の状態。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum OpcUaPeerState {
     /// 知らない相手。断っていて、管理者の判断を待つ。
@@ -323,6 +332,8 @@ pub(crate) enum ChangeError {
     NotFound,
     /// 断った記録だけがあり、証明書のファイルが無い。
     NotStored,
+    /// 呼び出し側が確かめた状態（`expectedState`）と違う。何も変えていない。
+    StateChanged(OpcUaPeerState),
     /// DB を読み書きできない。何も変えていない。
     Database(String),
     /// 証明書のファイルを読み書きできない。
@@ -341,6 +352,8 @@ pub(crate) enum ChangeError {
 pub(crate) enum RegenerateFailure {
     NotReady,
     InvalidSettings(String),
+    /// 呼び出し側が確かめた拇印（`expectedThumbprint`）と違う。何も変えていない。
+    ThumbprintChanged(Option<String>),
     /// 前の証明書のまま。
     Unchanged {
         reason: String,
@@ -429,10 +442,13 @@ impl OpcUaCertificates {
     pub(crate) async fn trust(
         &self,
         thumbprint: &str,
+        expected: Option<OpcUaPeerState>,
     ) -> Result<OpcUaCertificateChange, ChangeError> {
         let write = self.write_lock.lock().await;
         let guard = self.publisher.gate().lock().await;
         let (listed, denied) = self.find(thumbprint).await?;
+        let previous = previous_state(listed.as_ref(), denied.as_ref());
+        check_state(previous, expected)?;
         let Some(cert) = &listed else {
             return Err(if denied.is_some() {
                 ChangeError::NotStored
@@ -442,7 +458,6 @@ impl OpcUaCertificates {
         };
         let record = Denied::new(&cert.info);
         let wanted = thumbprint.to_owned();
-        let previous = previous_state(listed.as_ref(), denied.as_ref());
         self.grant((write, guard), record, previous, move |list| {
             list.trust(&wanted)
         })
@@ -559,12 +574,14 @@ impl OpcUaCertificates {
     pub(crate) async fn reject(
         &self,
         thumbprint: &str,
+        expected: Option<OpcUaPeerState>,
     ) -> Result<OpcUaCertificateChange, ChangeError> {
         let write = self.write_lock.lock().await;
         let guard = self.publisher.gate().lock().await;
         let gate = self.publisher.gate();
         let (listed, denied) = self.find(thumbprint).await?;
         let previous_state = previous_state(listed.as_ref(), denied.as_ref());
+        check_state(previous_state, expected)?;
         let record = match (&listed, denied) {
             (_, Some(denied)) => denied,
             (Some(cert), None) => Denied::new(&cert.info),
@@ -609,12 +626,14 @@ impl OpcUaCertificates {
     pub(crate) async fn delete(
         &self,
         thumbprint: &str,
+        expected: Option<OpcUaPeerState>,
     ) -> Result<OpcUaCertificateChange, ChangeError> {
         let write = self.write_lock.lock().await;
         let guard = self.publisher.gate().lock().await;
         let gate = self.publisher.gate();
         let (listed, denied) = self.find(thumbprint).await?;
         let previous_state = previous_state(listed.as_ref(), denied.as_ref());
+        check_state(previous_state, expected)?;
         let subject = match (&listed, &denied) {
             (Some(cert), _) => shown_subject(&cert.info.subject),
             (None, Some(denied)) => denied.subject.clone(),
@@ -678,12 +697,22 @@ impl OpcUaCertificates {
         OpcUaRestart { result, error }
     }
 
-    /// 自分の鍵と証明書を作り直し、続けてサーバーを起動し直す。
+    /// 自分の鍵と証明書を作り直し、続けてサーバーを起動し直す。`expected` は、呼び出し側が
+    /// 確かめた今の拇印（内側の `None` は、無い・読めない）。違えば、何も変えずに断る。
     pub(crate) async fn regenerate(
         &self,
+        expected: Option<Option<String>>,
     ) -> Result<OpcUaCertificateRegenerated, RegenerateFailure> {
         let write = self.write_lock.lock().await;
+        // 途中の起動が、照合の後に証明書を作り直すことがある。新しい起動は書込みの鍵が止めるので、
+        // 始まっている分の終わりを待ってから照合する。
+        if expected.is_some() && !self.publisher.wait_starts(RESTART_WAIT).await {
+            return Err(RegenerateFailure::NotReady);
+        }
         let previous_thumbprint = self.own_thumbprint().await;
+        if expected.is_some_and(|expected| expected != previous_thumbprint) {
+            return Err(RegenerateFailure::ThumbprintChanged(previous_thumbprint));
+        }
         let (outcome, generation) = match self.publisher.regenerate().await {
             Regeneration::Started {
                 outcome,
@@ -1165,6 +1194,19 @@ fn previous_state(
     match listed {
         Some(cert) => Some(state_for(cert.state, denied)),
         None => denied.map(|_| OpcUaPeerState::Rejected),
+    }
+}
+
+/// 一覧にも記録にも無い（`None`）ときは、呼び出し側が `NotFound` にする。
+fn check_state(
+    current: Option<OpcUaPeerState>,
+    expected: Option<OpcUaPeerState>,
+) -> Result<(), ChangeError> {
+    match (current, expected) {
+        (Some(current), Some(expected)) if current != expected => {
+            Err(ChangeError::StateChanged(current))
+        }
+        _ => Ok(()),
     }
 }
 
