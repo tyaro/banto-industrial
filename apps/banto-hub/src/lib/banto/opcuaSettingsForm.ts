@@ -67,30 +67,11 @@ export function isLanExposure(bind: string, advertisedHost: string): boolean {
 	);
 }
 
-/** どの接続を受けるかの選択（#1017）。選ぶ画面は後の段で作るので、今は値を保って説明だけ出す。 */
+/** どの接続を受けるかの選択（#1017）。 */
 export type OpcUaEndpoints = Pick<
 	OpcUaSettings,
 	'secureEndpoint' | 'signOnlyEndpoint' | 'plainEndpoint'
 >;
-
-/** 今の選択の説明。平文を LAN へ出すときの警告は {@link opcUaPlainLanWarning}。 */
-export function opcUaEndpointNote(endpoints: OpcUaEndpoints): string {
-	const sentences: string[] = [];
-	if (endpoints.secureEndpoint) {
-		sentences.push(
-			endpoints.signOnlyEndpoint
-				? '暗号化した接続と、署名だけの接続（値は暗号化されません）を受けます。'
-				: '暗号化した接続を受けます。',
-			'どちらの側も相手の証明書を信頼するまでつながりません。この Hub で相手の証明書を信頼する画面はまだありません。'
-		);
-	}
-	if (endpoints.plainEndpoint) {
-		sentences.push('平文・匿名の接続を受けます。認証も暗号化もありません。');
-	} else if (endpoints.secureEndpoint) {
-		sentences.push('平文の接続は受けません。');
-	}
-	return sentences.join('') || 'どの接続も受けない設定です。';
-}
 
 /** 平文の接続を LAN に出しているときの警告。出していなければ `null`。 */
 export function opcUaPlainLanWarning(
@@ -100,6 +81,85 @@ export function opcUaPlainLanWarning(
 ): string | null {
 	if (!endpoints.plainEndpoint || !isLanExposure(bind, advertisedHost)) return null;
 	return 'LAN への公開に注意: 平文・匿名の接続を受けるため、認証・暗号化なしでタグ値が読めます。信頼できる閉域網でのみ有効にしてください。';
+}
+
+/** 保存済みの設定が、有効で平文の接続を LAN に出している。 */
+function isPlainLanOpen(settings: OpcUaSettings): boolean {
+	return (
+		settings.enabled &&
+		settings.plainEndpoint &&
+		isLanExposure(settings.bind, settings.advertisedHost ?? '')
+	);
+}
+
+/**
+ * 画面に出し続ける平文の警告（1 つだけ）。保存済みが公開中なら、入力を変えている間も
+ * そちらを出す。そうでなければ入力中の値の警告。
+ */
+export function opcUaPlainLanNotice(saved: OpcUaSettings, input: OpcUaSettings): string | null {
+	if (isPlainLanOpen(saved)) {
+		return 'LAN への公開に注意: 保存済みの設定では、いまも平文・匿名の接続を LAN に公開しています。認証・暗号化なしでタグ値が読めます。信頼できる閉域網でのみ有効にしてください。';
+	}
+	return opcUaPlainLanWarning(input, input.bind, input.advertisedHost ?? '');
+}
+
+/** 保存済みが平文だけのときの、暗号化へ切り替える手順。 */
+export function opcUaSwitchHint(saved: OpcUaSettings): string | null {
+	if (!saved.enabled || !saved.plainEndpoint || saved.secureEndpoint) return null;
+	return '暗号化へ切り替えるには、平文を開いたまま暗号化した接続も選んで保存し、相手の証明書を信頼して、暗号化した接続でつながることを確かめてから平文を閉じます。';
+}
+
+/** Hub の証明書に必ず載るホストの表記をそろえる（banto-opcua の名乗りと同じ扱い）。 */
+function certificateHost(value: string): string {
+	return value
+		.trim()
+		.replace(/^\[(.*)\]$/, '$1')
+		.replace(/\.$/, '');
+}
+
+/** 起動のときに証明書に載っていることを求めるホスト。公開ホスト（無ければ bind）と、bind。 */
+function certificateHosts(settings: OpcUaSettings): string[] {
+	const bind = settings.bind.trim();
+	const advertised = settings.advertisedHost?.trim() || bind;
+	return [advertised, ...(isUnspecified(bind) ? [] : [bind])].map(certificateHost);
+}
+
+/**
+ * 証明書が作り直しになりうるか。Hub は、求めるホストが証明書に無いと起動のときに作り直す
+ * （ポート・パス・Namespace URI では作り直さない）。`localhost`・`127.0.0.1`・`::1` は常に
+ * 載る。証明書にはこの機械の名前と IP も載るが、画面からは分からないので「なりうる」まで。
+ */
+export function opcUaCertificateMayChange(saved: OpcUaSettings, input: OpcUaSettings): boolean {
+	const known = new Set(['localhost', '127.0.0.1', '::1', ...certificateHosts(saved)]);
+	return certificateHosts(input).some((host) => !known.has(host));
+}
+
+/** 保存の前に確かめる理由。空なら確認しない。 */
+export function opcUaSaveConfirmReasons(saved: OpcUaSettings, input: OpcUaSettings): string[] {
+	const reasons: string[] = [];
+	if (isPlainLanOpen(input)) {
+		reasons.push(
+			'平文・匿名の接続を LAN に公開します。閉域網の外から届くと、認証なしでタグ値を読まれます。'
+		);
+	}
+	const closed = (
+		[
+			['plainEndpoint', '平文・匿名の接続'],
+			['secureEndpoint', '暗号化した接続'],
+			['signOnlyEndpoint', '署名だけの接続']
+		] as const
+	)
+		.filter(([key]) => saved.enabled && saved[key] && !(input.enabled && input[key]))
+		.map(([, label]) => label);
+	if (closed.length > 0) {
+		reasons.push(`${closed.join('、')}を閉じます。使っている相手はつながらなくなります。`);
+	}
+	if (opcUaCertificateMayChange(saved, input)) {
+		reasons.push(
+			'公開ホスト・待受アドレスの変更で、次にサーバーが起動するとき Hub の証明書が作り直され、拇印が変わることがあります。変わった場合、暗号化した接続の相手は信頼し直しが必要です。'
+		);
+	}
+	return reasons;
 }
 
 /** UI で即座に案内するための検証。サーバー側でも同じ制約を検証する。 */
