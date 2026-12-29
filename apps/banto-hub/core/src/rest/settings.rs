@@ -14,6 +14,7 @@ use super::{
     MqttPublisher, MqttSettings, OperationKind, Response, Role, Router, Serialize, ServerEvent,
     SessionRoleGuard, SettingsService, State, StoreSettings, ToSchema,
 };
+use axum::http::{header, HeaderMap, StatusCode};
 
 // --- MQTT 設定 (T3、設計 §5.3): admin 限定、CSRF + bearer -------------------
 //
@@ -733,11 +734,62 @@ struct OpcUaSettingsAdminState {
     write_lock: Arc<AsyncMutex<()>>,
 }
 
+/// 設定と、その版（#1017）。
+#[derive(Serialize)]
+struct OpcUaSettingsBody {
+    #[serde(flatten)]
+    settings: crate::settings::OpcUaSettings,
+    revision: String,
+}
+
+fn opcua_settings_response(settings: crate::settings::OpcUaSettings) -> Response {
+    let revision = settings.revision();
+    (
+        [
+            (header::ETAG, format!("\"{revision}\"")),
+            (header::CACHE_CONTROL, "no-store".to_owned()),
+        ],
+        Json(OpcUaSettingsBody { settings, revision }),
+    )
+        .into_response()
+}
+
+fn opcua_precondition(status: StatusCode, code: &str, message: &str) -> Response {
+    (status, Json(json!({"error": code, "message": message}))).into_response()
+}
+
+/// `PUT` の `If-Match` から版を取り出す。強い ETag を 1 つだけ受ける（`*`・弱い ETag・
+/// 複数は受けない）。
+fn opcua_if_match(headers: &HeaderMap) -> Result<String, Box<Response>> {
+    let mut values = headers.get_all(header::IF_MATCH).iter();
+    let first = values.next().ok_or_else(|| {
+        Box::new(opcua_precondition(
+            StatusCode::PRECONDITION_REQUIRED,
+            "if_match_required",
+            "If-Match が必要です",
+        ))
+    })?;
+    first
+        .to_str()
+        .ok()
+        .and_then(|s| s.strip_prefix('"')?.strip_suffix('"'))
+        .filter(|s| s.len() == 64 && s.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')))
+        .filter(|_| values.next().is_none())
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            Box::new(opcua_precondition(
+                StatusCode::PRECONDITION_FAILED,
+                "invalid_etag",
+                "読んだ設定の版を If-Match に指定してください",
+            ))
+        })
+}
+
 async fn opcua_settings_get(
     State(state): State<OpcUaSettingsAdminState>,
-) -> Result<Json<crate::settings::OpcUaSettings>, ApiError> {
-    let settings = SettingsService::new(Db::Sqlite(state.manager.pool()));
-    Ok(Json(settings.opcua_config().await?))
+) -> Result<Response, ApiError> {
+    let settings = crate::settings::read_opcua_config(&state.manager.pool()).await?;
+    Ok(opcua_settings_response(settings))
 }
 
 /// listener の状態（#634）。`PUT /api/opcua-settings` は保存して起動を始めたら
@@ -855,8 +907,13 @@ pub(crate) fn validate_opcua_settings(config: &crate::settings::OpcUaSettings) -
 async fn opcua_settings_put(
     State(state): State<OpcUaSettingsAdminState>,
     Extension(actor): Extension<AuditActor>,
+    headers: HeaderMap,
     Json(mut config): Json<crate::settings::OpcUaSettings>,
 ) -> Result<Response, ApiError> {
+    let expected = match opcua_if_match(&headers) {
+        Ok(expected) => expected,
+        Err(refused) => return Ok(*refused),
+    };
     if config.advertised_host.as_deref() == Some("") {
         config.advertised_host = None;
     }
@@ -878,6 +935,11 @@ async fn opcua_settings_put(
         // 保存と適用を1つの順序にし、並行 PUT の古い設定が後から適用されることを
         // 防ぐ（起動どうしの順序と世代は `OpcUaPublisher` が守る）。
         let _write_guard = state.write_lock.lock().await;
+        // #1017: 版の照合は鍵の中で、保存の直前に行う。違えば何も変えない。
+        let current = crate::settings::read_opcua_config(&state.manager.pool()).await?;
+        if current.revision() != expected {
+            return Ok(None);
+        }
         SettingsService::new(Db::Sqlite(state.manager.pool()))
             .set_opcua_config(&config)
             .await?;
@@ -901,14 +963,21 @@ async fn opcua_settings_put(
         let _ = state.events.send(ServerEvent::ResourceChanged {
             resource: "opcua_settings".to_owned(),
         });
-        Ok::<_, BantoError>(config)
+        Ok::<_, BantoError>(Some(config))
     }) else {
         return Ok(shutting_down_response());
     };
     let applied = task
         .await
         .map_err(|err| ApiError(BantoError::Other(format!("OPC UA 設定タスク: {err}"))))??;
-    Ok(Json(applied).into_response())
+    Ok(match applied {
+        Some(applied) => opcua_settings_response(applied),
+        None => opcua_precondition(
+            StatusCode::PRECONDITION_FAILED,
+            "opcua_settings_changed",
+            "OPC UA の設定が、読んだ後に変わっています。読み直してください",
+        ),
+    })
 }
 
 /// HubRuntime から共通 publisher を渡す管理系の追加ルーター（設定・状態と、証明書の

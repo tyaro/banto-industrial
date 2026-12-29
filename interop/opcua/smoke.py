@@ -25,8 +25,10 @@ class Rest:
         self.token: str | None = None
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-    def call(self, method: str, path: str, body=None, *, admin=True, key=None, timeout=10):
+    def call(self, method: str, path: str, body=None, *, admin=True, key=None, timeout=10, if_match=None):
         headers = {"Accept": "application/json", "X-Banto-Client": "banto"}
+        if if_match is not None:
+            headers["If-Match"] = f'"{if_match}"'
         if body is not None:
             headers["Content-Type"] = "application/json"
         if admin and self.token:
@@ -47,8 +49,10 @@ class Rest:
                 detail = raw.decode(errors="replace")
             raise RuntimeError(f"REST {method} {path} returned {exc.code}: {detail}") from exc
 
-    def expect(self, method, path, body=None, *, admin=True, key=None, timeout=10):
-        status, value = self.call(method, path, body, admin=admin, key=key, timeout=timeout)
+    def expect(self, method, path, body=None, *, admin=True, key=None, timeout=10, if_match=None):
+        status, value = self.call(
+            method, path, body, admin=admin, key=key, timeout=timeout, if_match=if_match
+        )
         if not 200 <= status < 300:
             raise RuntimeError(f"REST {method} {path} returned {status}: {value}")
         return value
@@ -206,13 +210,15 @@ async def run(binary: Path):
                 })
                 api_key = issued["key"]
                 rest.expect("POST", f"/api/v1/values/{external_name}", {"v": 12.5}, admin=False, key=api_key)
+                # 保存は読んだ版を If-Match で送る。
+                revision = rest.expect("GET", "/api/opcua-settings")["revision"]
                 rest.expect("PUT", "/api/opcua-settings", {
                     "enabled": True, "bind": "127.0.0.1", "port": opcua_port,
                     "endpointPath": "/", "namespaceUri": "urn:banto:opcua:tags",
                     "advertisedHost": None,
                     # この試験の asyncua のクライアントは平文・匿名でつなぐ。
                     "secureEndpoint": False, "signOnlyEndpoint": False, "plainEndpoint": True,
-                })
+                }, if_match=revision)
                 endpoint = f"opc.tcp://127.0.0.1:{opcua_port}/"
                 running = wait_opcua_running(rest)
                 if running["endpoint"] != endpoint:

@@ -30,6 +30,7 @@ banto-industrial のリリースノート。日付は JST。バージョンは [
 
 変更
 
+- **破壊的変更（API の呼び出し側）:** `PUT /api/opcua-settings` は `If-Match: "<revision>"` が必須になりました。版は `GET`（と `PUT` の 200）の `revision` と `ETag` で返します。無ければ 428 `if_match_required`、形が違えば 412 `invalid_etag`、読んだ後に設定が変わっていれば 412 `opcua_settings_changed` で、何も保存しません。管理画面も、古い画面の保存を断って読み直しを促します（[運用](docs/hub/banto-hub-operations.md#22-opc-ua-の鍵と証明書)、#1017）。
 - **破壊的変更:** 新しく OPC UA を有効にすると、暗号化したエンドポイントだけを開きます。平文・匿名でつなぐ相手（今の ChronoGazer と、Hub の OPC UA の接続を含む）には、管理 API で `plainEndpoint: true` にしてください（選ぶ画面はまだありません）。`PUT /api/opcua-settings` では `secureEndpoint`・`signOnlyEndpoint`・`plainEndpoint` が必須になり、無ければ 422 で断ります（#1017）。
 - OPC UA の自分の証明書を、PC の時計が有効期間の外でも作り直さなくなりました（警告を出してそのまま使います）。拇印が変わらないので、相手に信頼し直してもらう必要がありません（banto-opcua v0.4.0）。
 

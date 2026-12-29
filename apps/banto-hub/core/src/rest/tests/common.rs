@@ -628,3 +628,43 @@ pub(super) async fn session_login(router: &Router, username: &str, remember: boo
         .unwrap_or_else(|| panic!("login for {username} returned no token: {body}"))
         .to_string()
 }
+
+/// 監査の `resource` ごとの行の数（503 の試験で「監査しない」を確かめる）。
+pub(super) async fn audit_rows_for(pool: &sqlx::SqlitePool, resource: &str) -> usize {
+    AuditLogService::new(Db::Sqlite(pool.clone()))
+        .list(ListParams::default())
+        .await
+        .unwrap()
+        .rows
+        .iter()
+        .filter(|row| row.resource == resource)
+        .count()
+}
+
+/// `PUT /api/opcua-settings`。`if_match` は `If-Match` の値（`None` は付けない）。
+pub(super) async fn put_opcua_settings(
+    router: &Router,
+    token: &str,
+    if_match: Option<&str>,
+    body: &serde_json::Value,
+) -> (StatusCode, axum::http::HeaderMap, serde_json::Value) {
+    let mut request = HttpRequest::put("/api/opcua-settings")
+        .header("Authorization", format!("Bearer {token}"))
+        .header(CLIENT_HEADER.0, CLIENT_HEADER.1)
+        .header("content-type", "application/json");
+    if let Some(if_match) = if_match {
+        request = request.header("If-Match", if_match);
+    }
+    let response = router
+        .clone()
+        .oneshot(request.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+    (status, headers, json)
+}

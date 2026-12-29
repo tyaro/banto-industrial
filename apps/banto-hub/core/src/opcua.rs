@@ -1535,7 +1535,6 @@ pub(crate) mod tests {
     /// 終わらないのを確かめる → lock を放す → 上限つきで待つ。
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_dropped_settings_put_still_audits_and_the_shutdown_waits_for_it() {
-        use crate::settings::{HubSettingsExt, SettingsService};
         use tower::ServiceExt;
 
         let (publisher, _calls) = gated_publisher().await;
@@ -1578,6 +1577,14 @@ pub(crate) mod tests {
         let request = axum::http::Request::put("/api/opcua-settings")
             .header("Authorization", format!("Bearer {token}"))
             .header("X-Banto-Client", "banto")
+            // 新しい DB なので、今の版は既定値のもの。
+            .header(
+                "If-Match",
+                format!(
+                    "\"{}\"",
+                    crate::settings::OpcUaSettings::default().revision()
+                ),
+            )
             .header("content-type", "application/json")
             .body(axum::body::Body::from(
                 serde_json::to_string(&disabled(port)).expect("body"),
@@ -1587,8 +1594,7 @@ pub(crate) mod tests {
         // 切り離したタスクが数えられ、保存を終えて publisher の lock の前で止まるまで待つ。
         let saved = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                let config = SettingsService::new(db())
-                    .opcua_config()
+                let config = crate::settings::read_opcua_config(&pool)
                     .await
                     .expect("read settings");
                 if manager.detached().pending() == 1 && config.port == port {

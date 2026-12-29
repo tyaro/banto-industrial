@@ -18,6 +18,24 @@ export interface OpcUaSettings {
 }
 
 /**
+ * 読んだ（保存した）設定と、その版（#1017）。保存では版を `If-Match` に入れ、読んだ後に
+ * 別の画面や API が変えていたら断られる。
+ */
+export interface LoadedOpcUaSettings extends OpcUaSettings {
+	revision: string;
+}
+
+/** 読んだ後に設定が変わっていて、保存していない（412 `opcua_settings_changed`）。 */
+export class OpcUaSettingsChangedError extends Error {
+	constructor() {
+		super(
+			'ほかの画面か API で OPC UA の設定が変わったため、保存していません。読み直してから、もう一度変更してください。'
+		);
+		this.name = 'OpcUaSettingsChangedError';
+	}
+}
+
+/**
  * listener の状態（#634、`GET /api/opcua-status`）。設定の保存（PUT）は起動の
  * 完了を待たずに返るので、起動中・起動済み・失敗（理由つき）・停止はここで見る。
  */
@@ -58,10 +76,12 @@ async function request<T>(
 	method: 'GET' | 'PUT',
 	path: '/api/opcua-settings' | '/api/opcua-status',
 	body?: OpcUaSettings,
-	signal?: AbortSignal
+	signal?: AbortSignal,
+	revision?: string
 ): Promise<T> {
 	const headers: Record<string, string> = { ...CSRF_HEADER };
 	if (body) headers['Content-Type'] = 'application/json';
+	if (revision !== undefined) headers['If-Match'] = `"${revision}"`;
 	const token = currentToken();
 	if (token) headers.Authorization = `Bearer ${token}`;
 
@@ -71,6 +91,7 @@ async function request<T>(
 			method,
 			headers,
 			body: body ? JSON.stringify(body) : undefined,
+			cache: 'no-store',
 			signal
 		});
 	} catch {
@@ -88,6 +109,14 @@ async function request<T>(
 			});
 		}
 		if (isErrorBody(error)) throw new ProviderError(error);
+		// 版の照合の応答は `{ error, message }`。
+		const { error: code, message } = (error ?? {}) as { error?: unknown; message?: unknown };
+		if (response.status === 412 && code === 'opcua_settings_changed') {
+			throw new OpcUaSettingsChangedError();
+		}
+		if (typeof code === 'string' && typeof message === 'string') {
+			throw new ProviderError({ kind: 'other', message });
+		}
 		throw new ProviderError({
 			kind: 'other',
 			message: `${response.status} ${response.statusText}`
@@ -102,16 +131,59 @@ async function request<T>(
 	}
 }
 
-export function getOpcUaSettings(): Promise<OpcUaSettings> {
-	return request<OpcUaSettings>('GET', '/api/opcua-settings');
+export function getOpcUaSettings(): Promise<LoadedOpcUaSettings> {
+	return request<LoadedOpcUaSettings>('GET', '/api/opcua-settings');
 }
 
 /**
  * 設定を保存する。サーバーは保存して listener の停止・起動を始めたらすぐ返る
  * （#634）。起動の結果は {@link getOpcUaStatus} で見る。
  */
-export function saveOpcUaSettings(input: OpcUaSettings): Promise<OpcUaSettings> {
-	return request<OpcUaSettings>('PUT', '/api/opcua-settings', input);
+export function saveOpcUaSettings(
+	input: OpcUaSettings,
+	revision: string
+): Promise<LoadedOpcUaSettings> {
+	return request<LoadedOpcUaSettings>('PUT', '/api/opcua-settings', input, undefined, revision);
+}
+
+/**
+ * 画面が持つ「読んだ版」。版は読み込み・保存に成功したときだけ進む（失敗では前のまま）。
+ * 読み込みと保存は重ねない。
+ */
+export class OpcUaSettingsSession {
+	private revision: string | null = null;
+	private loading: Promise<LoadedOpcUaSettings> | null = null;
+	private saving = false;
+
+	constructor(private readonly api = { get: getOpcUaSettings, save: saveOpcUaSettings }) {}
+
+	/** 読み込み中なら同じ結果を返す。保存中は何もせず `null`。 */
+	load(): Promise<LoadedOpcUaSettings | null> {
+		if (this.saving) return Promise.resolve(null);
+		this.loading ??= this.api
+			.get()
+			.then((loaded) => {
+				this.revision = loaded.revision;
+				return loaded;
+			})
+			.finally(() => {
+				this.loading = null;
+			});
+		return this.loading;
+	}
+
+	/** 読んだ版で保存する。読み込み中・保存中・読み込みの前は何もせず `null`。 */
+	async save(input: OpcUaSettings): Promise<LoadedOpcUaSettings | null> {
+		if (this.saving || this.loading || this.revision === null) return null;
+		this.saving = true;
+		try {
+			const saved = await this.api.save(input, this.revision);
+			this.revision = saved.revision;
+			return saved;
+		} finally {
+			this.saving = false;
+		}
+	}
 }
 
 /** `signal` で打ち切れる（画面は期限つきで呼ぶ。`opcuaStatusPoller.ts`）。 */

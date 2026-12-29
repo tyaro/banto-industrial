@@ -659,7 +659,8 @@ Hub と ChronoGazer の両方が同じ PLC へ SLMP・Modbus で直に読みに�
 1. Hub の管理画面の「設定 > 接続」の「OPC UA」で「OPC UA サーバーを有効にする」を入れて保存する（admin のみ）。
    同じ PC から読むなら Bind アドレスは既定の `127.0.0.1` のままにする（ループバックだけで待ち受ける）。
    ChronoGazer は平文・匿名でしかつなげないが、新しく有効にした Hub は暗号化した接続だけを開く（#1017）。選ぶ画面が
-   できるまでは、管理 API `PUT /api/opcua-settings` で `plainEndpoint` を `true` にする（`GET` で読んだ値を直して送る）。
+   できるまでは、管理 API `PUT /api/opcua-settings` で `plainEndpoint` を `true` にする（`GET` で読んだ値を直して送り、
+   読んだ `revision` を `If-Match: "<revision>"` に付ける。[手順](../../docs/hub/banto-hub-operations.md#22-opc-ua-の鍵と証明書)）。
    更新の前から OPC UA を有効にしていた Hub は平文のままなので、何もしなくてよい。
 2. 見出しの横の状態が「待受中」になり、「エンドポイント:」に実際の URL が出るのを待つ（初回は 10 秒ほどかかることが
    ある）。ポートを既定の 4840 から変えていれば、その番号になる。

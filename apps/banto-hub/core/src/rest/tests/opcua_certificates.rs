@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::super::*;
-use super::common::{admin_delete, admin_get, admin_post, admin_put, issue_api_key, test_env};
-use super::common::{TestEnv, CLIENT_HEADER};
+use super::common::{admin_delete, admin_get, admin_post, issue_api_key, put_opcua_settings};
+use super::common::{test_env, TestEnv, CLIENT_HEADER};
 use crate::opcua::tests::{client_config, free_port, secure_only, trust_server};
 use crate::opcua::{start_gate, OpcUaPublisher, OpcUaState};
 use crate::settings::OpcUaSettings;
@@ -68,8 +68,11 @@ impl Env {
 
     async fn save_settings(&self, settings: &OpcUaSettings) {
         let body = serde_json::to_value(settings).unwrap();
-        let (status, body) =
-            admin_put(&self.router, "/api/opcua-settings", &self.token, body).await;
+        let (status, current) = admin_get(&self.router, "/api/opcua-settings", &self.token).await;
+        assert_eq!(status, StatusCode::OK, "{current}");
+        let current = format!("\"{}\"", current["revision"].as_str().unwrap());
+        let (status, _, body) =
+            put_opcua_settings(&self.router, &self.token, Some(&current), &body).await;
         assert_eq!(status, StatusCode::OK, "{body}");
     }
 
