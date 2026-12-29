@@ -44,6 +44,8 @@
 	let list = $state.raw<CertificateList | null>(null);
 	let listReadAt: number | null = $state(null);
 	let listError: string | null = $state(null);
+	/** 一覧が今のものか。古い間は、一覧の状態を見て決める操作を送らない。 */
+	let current = $state(false);
 
 	let busy = $state(false);
 	let pending = $state.raw<CertificateOperation | null>(null);
@@ -64,7 +66,8 @@
 			listReadAt = Date.now();
 			listError = null;
 		},
-		onError: (message) => (listError = message)
+		onError: (message) => (listError = message),
+		onCurrent: (value) => (current = value)
 	});
 
 	$effect(() => {
@@ -106,6 +109,13 @@
 		const op = pending;
 		pending = null;
 		if (!op || busy) return;
+		if (!current && op.kind !== 'import') {
+			await show({
+				tone: 'warn',
+				lines: ['一覧を読めていないため送っていません。読み直せてから、もう一度操作してください。']
+			});
+			return;
+		}
 		if (changedWhileConfirming(op, list)) {
 			await show({
 				tone: 'warn',
@@ -221,7 +231,11 @@
 	<h3 id="{uid}-title">証明書</h3>
 
 	<div role="status">
-		{#if busy}<p class="note">処理しています。1 分ほどかかることがあります。</p>{/if}
+		{#if busy}
+			<p class="note">処理しています。1 分ほどかかることがあります。</p>
+		{:else if list && !current && !listError}
+			<p class="note">一覧を読み直しています。読み直せるまで操作できません。</p>
+		{/if}
 	</div>
 	{#if notice}
 		<div
@@ -247,7 +261,7 @@
 		<p class="error" role="alert">
 			証明書の一覧を読めません: {listError}{#if listReadAt !== null}。下の一覧は最新ではありません（{when(
 					listReadAt
-				)} の内容）{/if}
+				)} の内容）。読み直せるまで操作できません{/if}
 		</p>
 	{/if}
 
@@ -284,7 +298,7 @@
 			<button
 				type="button"
 				class="danger"
-				disabled={busy}
+				disabled={busy || !current}
 				onclick={() =>
 					(pending = { kind: 'regenerate', thumbprint: list?.own?.thumbprint ?? null })}
 			>
@@ -332,7 +346,7 @@
 								{#if peer.state !== 'trusted'}
 									<button
 										type="button"
-										disabled={busy || !peer.stored}
+										disabled={busy || !current || !peer.stored}
 										aria-describedby={peer.stored ? id : `${id} ${id}-missing`}
 										onclick={() => ask('trust', peer)}
 									>
@@ -343,7 +357,7 @@
 									<button
 										type="button"
 										class="plain"
-										disabled={busy}
+										disabled={busy || !current}
 										aria-describedby={id}
 										onclick={() => ask('reject', peer)}
 									>
@@ -353,7 +367,7 @@
 								<button
 									type="button"
 									class="plain"
-									disabled={busy}
+									disabled={busy || !current}
 									aria-describedby={id}
 									onclick={() => ask('delete', peer)}
 								>

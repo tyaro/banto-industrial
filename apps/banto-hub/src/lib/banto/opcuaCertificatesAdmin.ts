@@ -578,6 +578,8 @@ export interface CertificateFeedOptions {
 	load?: (signal: AbortSignal) => Promise<CertificateList>;
 	onList: (list: CertificateList) => void;
 	onError: (message: string) => void;
+	/** 一覧が今のものと言えるか。普通の読み直しの間は変わらない。 */
+	onCurrent?: (current: boolean) => void;
 	intervalMs?: number;
 	timeoutMs?: number;
 }
@@ -585,6 +587,9 @@ export interface CertificateFeedOptions {
 /**
  * 一覧を 10 秒ごとに読み直す（`serialPoller.ts` の上）。画面を開いていて、見えていて、操作中で
  * ないときだけ動く。止めた回の応答は捨てるので、操作の前に始まった古い一覧は届かない。
+ *
+ * 読み直しを止めたとき（操作中・隠れている間）と読み込みに失敗したときは「古い」にし、その後の
+ * 読み込みの成功で戻す。
  */
 export class CertificateFeed {
 	private poller: SerialPoller | null = null;
@@ -620,21 +625,28 @@ export class CertificateFeed {
 		if (!this.open || this.hidden || this.changing) {
 			this.poller?.stop();
 			this.poller = null;
+			// 止めている間に変わっていることがある。
+			this.options.onCurrent?.(false);
 			return;
 		}
 		this.poller ??= createSerialPoller({
 			intervalMs: this.options.intervalMs ?? 10_000,
 			timeoutMs: this.options.timeoutMs ?? 10_000,
 			run: this.options.load ?? listCertificates,
-			onResult: this.options.onList,
-			onError: (error) =>
+			onResult: (list) => {
+				this.options.onList(list);
+				this.options.onCurrent?.(true);
+			},
+			onError: (error) => {
+				this.options.onCurrent?.(false);
 				this.options.onError(
 					error instanceof PollTimeoutError
 						? '時間内に応答がありませんでした'
 						: error instanceof Error
 							? error.message
 							: String(error)
-				)
+				);
+			}
 		});
 	}
 }

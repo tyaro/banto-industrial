@@ -389,19 +389,21 @@ describe('一覧の読み直し', () => {
 		const signals: AbortSignal[] = [];
 		const shown: CertificateList[] = [];
 		const errors: string[] = [];
+		const currents: boolean[] = [];
 		const feed = new CertificateFeed({
 			load: (signal) => {
 				signals.push(signal);
 				return new Promise((resolve) => replies.push(resolve));
 			},
 			onList: (list) => shown.push(list),
-			onError: (message) => errors.push(message)
+			onError: (message) => errors.push(message),
+			onCurrent: (value) => currents.push(value)
 		});
 		const reply = async (index: number, list: CertificateList) => {
 			replies[index](list);
 			await vi.advanceTimersByTimeAsync(0);
 		};
-		return { feed, signals, shown, errors, reply };
+		return { feed, signals, shown, errors, currents, reply };
 	}
 	const before = listOf(peer(A, 'pending'));
 	const after = listOf(peer(A, 'trusted'));
@@ -419,6 +421,51 @@ describe('一覧の読み直し', () => {
 		await reply(1, after);
 		await reply(0, before);
 		expect(shown).toEqual([after]);
+	});
+
+	it('操作の後は読み直せるまで古いまま。操作の前に始まった応答では戻らない', async () => {
+		const { feed, currents, reply } = setup();
+		feed.start(false);
+		await reply(0, before);
+		expect(currents.at(-1)).toBe(true);
+		await vi.advanceTimersByTimeAsync(10_000);
+		feed.setChanging(true);
+		expect(currents.at(-1)).toBe(false);
+		await reply(1, before);
+		expect(currents.at(-1)).toBe(false);
+
+		// 信頼が成功した後の読み直し。遅い間は古いまま、時間切れでも古いまま。
+		feed.setChanging(false);
+		await vi.advanceTimersByTimeAsync(9_999);
+		expect(currents.at(-1)).toBe(false);
+		await vi.advanceTimersByTimeAsync(1);
+		expect(currents.at(-1)).toBe(false);
+		await vi.advanceTimersByTimeAsync(10_000);
+		await reply(3, after);
+		expect(currents.at(-1)).toBe(true);
+		feed.stop();
+	});
+
+	it('普通の読み直しの間は今のまま。読み込みの失敗で古くなり、次の成功で戻る', async () => {
+		const { feed, signals, currents, reply } = setup();
+		feed.start(false);
+		await reply(0, before);
+		await vi.advanceTimersByTimeAsync(10_000);
+		expect(signals).toHaveLength(2);
+		expect(currents).toEqual([true]);
+		await vi.advanceTimersByTimeAsync(10_000);
+		expect(currents).toEqual([true, false]);
+		await vi.advanceTimersByTimeAsync(10_000);
+		expect(currents).toEqual([true, false]);
+		await reply(2, after);
+		expect(currents).toEqual([true, false, true]);
+		// 隠れている間に変わっていることがあるので、戻っても読み直せるまで古い。
+		feed.setHidden(true);
+		feed.setHidden(false);
+		expect(currents.at(-1)).toBe(false);
+		await reply(3, after);
+		expect(currents.at(-1)).toBe(true);
+		feed.stop();
 	});
 
 	it('10 秒ごとに、前の応答を待ってから読み直す。期限は 10 秒', async () => {
