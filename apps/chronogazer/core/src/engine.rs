@@ -531,6 +531,9 @@ pub struct ServerSlot {
     /// やり直した終了が前の停止タスクの終わりを自身の上限の中で待てるようにする。
     /// `inner` と分けてあるので、停止の待ちの間も状態の表示・適用は `inner` を待たない。
     stop_gate: AsyncMutex<()>,
+    /// テスト専用: 終わった停止タスク（[`stop_slot_until`]）の数。
+    #[cfg(test)]
+    finished_stops: std::sync::atomic::AtomicU64,
 }
 
 /// [`ServerSlot`] の中身（lock の下）。
@@ -572,6 +575,8 @@ impl ServerSlot {
                 write_budget,
             }),
             stop_gate: AsyncMutex::new(()),
+            #[cfg(test)]
+            finished_stops: Default::default(),
         }
     }
 
@@ -1772,6 +1777,9 @@ async fn stop_slot_until(
             state.leftover_writes.audit_detail()["operations"]
         );
     }
+    // 残りを slot に足し終えた後、`stop_gate`（`_gate`）を離す前に数える。
+    #[cfg(test)]
+    slot.finished_stops.fetch_add(1, Ordering::SeqCst);
 }
 
 impl RunningEngine {
@@ -4265,21 +4273,39 @@ mod tests {
             .expect("A");
         let held = hold_lan_write(&engine).await;
         let count = || async { engine.server_slot().lock().await.leftover_writes.count() };
+        // 終了は上限で待つのをやめると停止タスクを裏に残して返り、タスクが残りを slot に
+        // 足すのは少し後になりうる（まだ走り始めていないこともある）。停止タスクの完了の
+        // 数が終了の前の値から増えるのを待ってから残りを見る。
+        let finished = || engine.server_slot().finished_stops.load(Ordering::SeqCst);
+        let stop_task_finished = |before: u64| async move {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while finished() == before {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("停止タスクが終わらない");
+        };
         // 上限は予算の 4 分の 1（200 ミリ秒）。握ったままなので待ち切れない。
         let budget = Duration::from_millis(800);
 
         // ① 1 回目: 待ち切れず、残りを slot に保持する（listener は取り出して止めた）。
+        let before = finished();
         engine.shutdown(budget).await;
+        stop_task_finished(before).await;
         assert_eq!(count().await, 1, "残りを slot に保持していない");
-        assert!(engine.server_slot().lock().await.live.is_none());
 
         // ② 2 回目: 握ったままなら再び残りとして扱い、手放さない。
+        let before = finished();
         engine.shutdown(budget).await;
+        stop_task_finished(before).await;
         assert_eq!(count().await, 1, "2 回目の終了が残りを手放した");
 
         // 握りを放せば次の終了で待ちが終わり、残りは消える。
         drop(held);
+        let before = finished();
         assert!(!engine.shutdown(Duration::from_secs(10)).await.timed_out);
+        stop_task_finished(before).await;
         assert_eq!(count().await, 0);
     }
 

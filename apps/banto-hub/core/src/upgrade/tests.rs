@@ -1637,7 +1637,7 @@ async fn removing_a_plain_secret_row_after_the_vacuum_is_vacuumed_by_the_next_st
             tags_cleanup_in(&mut tx).await > 0,
             "{removal:?}: counted inside"
         );
-        drop(tx);
+        tx.rollback().await.unwrap();
         assert_eq!(tags_cleanup(&pool).await, 0, "{removal:?}: rolled back");
         assert_eq!(secret_rows_of(&pool).await.len(), 1, "{removal:?}");
 

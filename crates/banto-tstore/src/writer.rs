@@ -1970,17 +1970,25 @@ mod tests {
             .await
             .unwrap();
         pool.close().await;
-        let before = file_set_snapshot(dir.path(), &name);
+        let body_before = std::fs::read(dir.path().join(&name)).unwrap();
 
         let err = TsWriter::open(dir.path(), two_group_config(), clock_at(DAY1_START_MS))
             .await
             .unwrap_err();
         assert!(matches!(err, TstoreError::Uninitialized(_)));
+        // 閉じた直後の SQLite は空の `-wal`・`-shm` を残すことがあるので、`-shm` の有無は
+        // 比べず、`-wal` は無いか空であることだけ確かめる（書かれていないことの確認）。
         assert_eq!(
-            file_set_snapshot(dir.path(), &name),
-            before,
+            std::fs::read(dir.path().join(&name)).unwrap(),
+            body_before,
             "他の表のあるファイルは変わらない"
         );
+        let wal = match std::fs::read(dir.path().join(format!("{name}-wal"))) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => panic!("-wal を読めない: {e}"),
+        };
+        assert!(wal.is_empty(), "何も書かれていない");
         assert_eq!(list_data_files(dir.path()).unwrap().len(), 1);
     }
 

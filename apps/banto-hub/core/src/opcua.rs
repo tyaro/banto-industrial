@@ -2906,10 +2906,15 @@ pub(crate) mod tests {
         }
 
         /// 要求の型（名前空間 0 の番号）と RequestHeader。
-        fn request(mut self, type_id: u16) -> Self {
+        fn request(self, type_id: u16) -> Self {
+            self.request_in_session(type_id, &[0, 0])
+        }
+
+        /// `session` は AuthenticationToken の NodeId（符号化したまま）。
+        fn request_in_session(mut self, type_id: u16, session: &[u8]) -> Self {
             self.0.extend([1, 0]);
             self.0.extend(type_id.to_le_bytes());
-            self.0.extend([0, 0]); // AuthenticationToken
+            self.0.extend(session); // AuthenticationToken
             self.0.extend([0; 8]); // Timestamp
             let mut next = self.u32(1).u32(0).string(None).u32(0);
             next.0.extend([0, 0, 0]); // AdditionalHeader
@@ -2936,11 +2941,20 @@ pub(crate) mod tests {
     }
 
     /// 平文でつなぎ、応答を受け取らずに要求を送り続けて、サーバーの送信を詰まらせる。
-    async fn stalled_peer(port: u16) -> tokio::net::TcpStream {
+    ///
+    /// 要求を書き終えただけでは、まだ OS のバッファにあってサーバーが読んでいないことがある
+    /// （起動し直しがすぐ済んでしまう）。サーバーは 1 本の接続の要求を順に処理するので、最後に
+    /// セッションを有効にする要求を送り、その記録が出るまで待つ。記録が出たときには、それより
+    /// 前の要求の応答は全部、送信に回っている。
+    async fn stalled_peer(publisher: &OpcUaPublisher, port: u16) -> tokio::net::TcpStream {
         use tokio::io::AsyncWriteExt;
         const NONE: &str = "http://opcfoundation.org/UA/SecurityPolicy#None";
         let url = format!("opc.tcp://127.0.0.1:{port}/");
-        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        let socket = tokio::net::TcpSocket::new_v4().expect("socket");
+        // 受け取れる量を小さくして、サーバーの送信を早く詰まらせる。
+        socket.set_recv_buffer_size(8 * 1024).expect("SO_RCVBUF");
+        let mut stream = socket
+            .connect(std::net::SocketAddr::from(([127, 0, 0, 1], port)))
             .await
             .expect("connect");
         let hello = Raw::default()
@@ -2974,13 +2988,38 @@ pub(crate) mod tests {
         let u32_at = |at: usize| u32::from_le_bytes(opened[at..at + 4].try_into().unwrap());
         assert_eq!(u32_at(token), u32_at(0), "ChannelSecurityToken の位置");
         let (channel, token) = (u32_at(0), u32_at(token + 4));
-        // 応答は 1 通 1.5 KB ほど。30 MB 分は OS の送受信のバッファに収まらない。
-        for request in 2..20_002 {
-            let message = Raw::default()
+        let message = |request: u32| {
+            Raw::default()
                 .u32(channel)
                 .u32(token)
                 .u32(request)
                 .u32(request)
+        };
+        // CreateSession。
+        let mut create = message(2).request(461).string(None).string(None);
+        create.0.extend([0; 5]); // ApplicationName（空）と ApplicationType
+        let mut create = create
+            .string(None)
+            .string(None)
+            .u32(0)
+            .string(None)
+            .string(Some(&url))
+            .string(Some("stalled"))
+            .string(None)
+            .string(None);
+        create.0.extend(600_000_f64.to_le_bytes());
+        let create = create.u32(0).framed(b"MSGF");
+        stream.write_all(&create).await.expect("CreateSession");
+        let created = read_message(&mut stream).await;
+        // AuthenticationToken は、名前空間 0 の 32 バイトの ByteString の NodeId。
+        let session = created
+            .windows(7 + 32)
+            .find(|bytes| bytes.starts_with(&[5, 0, 0, 32, 0, 0, 0]))
+            .expect("AuthenticationToken");
+        // 応答は 1 通 1.5 KB ほど。30 MB 分は OS の送受信のバッファに収まらない。
+        const LAST: u32 = 20_003;
+        for request in 3..LAST {
+            let message = message(request)
                 .request(428)
                 .string(Some(&url))
                 .string(None)
@@ -2988,6 +3027,23 @@ pub(crate) mod tests {
                 .framed(b"MSGF");
             stream.write_all(&message).await.expect("GetEndpoints");
         }
+        // ActivateSession（匿名）。
+        let mut activate = message(LAST)
+            .request_in_session(467, session)
+            .string(None)
+            .string(None)
+            .u32(0)
+            .u32(0);
+        activate.0.extend([0, 0, 0]); // UserIdentityToken（空は匿名）
+        let activate = activate.string(None).string(None).framed(b"MSGF");
+        stream.write_all(&activate).await.expect("ActivateSession");
+        let all_read = tokio::time::timeout(Duration::from_secs(60), async {
+            while publisher.security_events().1.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(all_read.is_ok(), "サーバーが要求を読み終えない");
         stream
     }
 
@@ -2999,7 +3055,7 @@ pub(crate) mod tests {
         let port = free_port();
         publisher.apply(&enabled(port)).await;
         wait_state(&publisher, OpcUaState::Running).await;
-        let mut stalled = stalled_peer(port).await;
+        let mut stalled = stalled_peer(&publisher, port).await;
 
         assert_eq!(publisher.security_events().0, ConnectionLogState::Running);
         let started = std::time::Instant::now();
@@ -3043,7 +3099,7 @@ pub(crate) mod tests {
         assert_eq!(restarted, (OpcUaRestartResult::Running, None));
 
         // 設定で無効にするときも、停止を待ち終えてから `Stopped` になる。
-        let _stalled = stalled_peer(port).await;
+        let _stalled = stalled_peer(&publisher, port).await;
         let started = std::time::Instant::now();
         let watch = async {
             loop {
