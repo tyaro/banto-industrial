@@ -6,7 +6,7 @@ from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from .sources import events, gaps, samples, save_until_stop
+from .sources import BREAKDOWN, events, gaps, samples, save_until_stop
 
 
 def make_tstore(path, rows, group="grp:1", period_ms=1000, table="samples_1"):
@@ -27,21 +27,33 @@ def make_tstore(path, rows, group="grp:1", period_ms=1000, table="samples_1"):
 ENTERED, CLEARED = "collection_late_entered", "collection_late_cleared"
 
 
-def entered_detail(group, late_ms):
-    return f"グループ {group} の読み始めが予定より {late_ms}ms 遅れました（境界 500ms）"
+def breakdown(plc, wake, other, pc, runtime):
+    """遅れの内訳。前の 3 つの合計が遅れ。pc が None は「測れず」。"""
+    pc = "測れず" if pc is None else f"{pc}ms"
+    return (f"PLC の応答待ち {plc}ms、起きるのが遅れた {wake}ms、そのほか {other}ms。"
+            f"同じ時間帯の見張りの遅れ: PC {pc}、収集の処理 {runtime}ms")
 
 
-def cleared_detail(group, over, max_ms, skipped, stopping=False):
+def entered_detail(group, late_ms, why=None):
+    """why が無ければ、内訳を残す前の版の文。"""
+    return (f"グループ {group} の読み始めが予定より {late_ms}ms 遅れました（境界 500ms）"
+            + (f"。内訳: {breakdown(*why)}" if why else ""))
+
+
+def cleared_detail(group, over, max_ms, skipped, stopping=False, why=None):
     how = "が続いたまま収集を止めました" if stopping else "が収まりました"
     return (f"グループ {group} の読み始めの遅れ{how}"
-            f"（超えた回数 {over}、最大 {max_ms}ms、飛ばした刻み {skipped}）")
+            f"（超えた回数 {over}、最大 {max_ms}ms、飛ばした刻み {skipped}）"
+            + (f"。最大のときの内訳: {breakdown(*why)}" if why else ""))
 
 
 # 同じ接続の 2 グループが、始まりと逆の順に復帰する。最長の継続は grp:1 の 200 ms。
+# grp:2 だけ内訳のある書式。
+FIRST_WHY, WORST_WHY = (600, 90, 10, None, 31), (30, 850, 20, 840, 870)
 TWO_GROUPS = [
     (1700, "conn:1", ENTERED, entered_detail("grp:1", 600)),
-    (1710, "conn:1", ENTERED, entered_detail("grp:2", 700)),
-    (1770, "conn:1", CLEARED, cleared_detail("grp:2", 2, 900, 3, stopping=True)),
+    (1710, "conn:1", ENTERED, entered_detail("grp:2", 700, FIRST_WHY)),
+    (1770, "conn:1", CLEARED, cleared_detail("grp:2", 2, 900, 3, True, WORST_WHY)),
     (1900, "conn:1", CLEARED, cleared_detail("grp:1", 4, 800, 1)),
 ]
 # 行の破棄の記録（収集全体の出来事で接続キーは無い）。理由の文は回収で持ち出さない。
@@ -51,7 +63,18 @@ DROPS = [
     (1970, None, "save_dropped_entered", "SECRET"),
     (1980, None, "save_dropped_cleared",
      "行を捨てる状態が終わりました（捨てた行 5。うち最後の書き出しの失敗で 3: SECRET）\n（SECRET）"),
+    (1981, None, "save_late_entered", "値の保存が遅れ始めました（待ち 1600ms、境界 1500ms、保存待ち 2 行）"),
+    (1982, None, "save_late_cleared",
+     "値の保存の遅れが収まりました（最大 2900ms、保存待ちの最大 4 行、捨てた行 0）"),
+    (1983, None, "save_late_entered", "値の保存が遅れ始めました（待ち 1700ms、境界 1500ms、保存待ち 9 行）"),
+    (1984, None, "save_late_cleared",
+     "値の保存の遅れが続いたまま収集を止めました（最大 1800ms、保存待ちの最大 9 行、捨てた行 1）"),
+    (1985, None, "save_late_entered", "値の保存が遅れ始めました（待ち 9999ms、境界 1500ms、保存待ち 9 行）SECRET"),
+    (1986, None, "save_late_cleared",
+     "値の保存の遅れが収まりました（最大 SECRETms、保存待ちの最大 4 行、捨てた行 0）"),
 ]
+SAVE_LATE = {"save_late": 3, "max_save_late_ms": 2900, "max_save_late_rows": 9,
+             "save_late_unreadable": 2}  # DROPS の分
 DROPPED_ROWS = (17, 3)  # DROPS の合計と、うち最後の書き出しの失敗
 
 
@@ -141,6 +164,14 @@ BAD_DETAILS = [
     (CLEARED, cleared_detail("grp:1", 1, "", 3)),
     (CLEARED, cleared_detail("grp:1", 1, 2, 3).replace("収まりました", "SECRET")),
     (CLEARED, "SECRET"),
+    (ENTERED, entered_detail("grp:1", 600, FIRST_WHY) + "SECRET"),
+    (ENTERED, entered_detail("grp:1", 600, (600, "SECRET", 0, 0, 0))),
+    (ENTERED, entered_detail("grp:1", 600, (600, 0, 0, 0, "SECRET"))),
+    (ENTERED, entered_detail("grp:1", 600, FIRST_WHY).replace("測れず", "測れずms")),
+    (ENTERED, entered_detail("grp:1", 600) + "。最大のときの内訳: " + breakdown(*FIRST_WHY)),
+    (CLEARED, cleared_detail("grp:1", 1, 2, 3, why=(1, 1, 0, "", 0))),
+    (CLEARED, cleared_detail("grp:1", 1, 2, 3, why=FIRST_WHY).replace("。最大の", "SECRET。最大の")),
+    (CLEARED, cleared_detail("grp:1", 1, 2, 3) + "。内訳: " + breakdown(*FIRST_WHY)),
 ]
 
 
@@ -272,6 +303,7 @@ class SourcesTest(unittest.TestCase):
                 self.assertEqual(saving["status"], "failed")
                 self.assertEqual((saving["dropped_rows"], saving["dropped_rows_at_final_flush"]),
                                  DROPPED_ROWS)
+                self.assertEqual({key: saving[key] for key in SAVE_LATE}, SAVE_LATE)
                 self.assertEqual(saving["unconfirmed_reasons"], ["収集停止の記録がありません"])
 
     def test_saving_is_followed_until_the_run_stops(self):
@@ -389,12 +421,26 @@ class SourcesTest(unittest.TestCase):
                 self.assertEqual([r[3] for r in rows[:len(bad)]], [None] * len(bad))
                 self.assertEqual([r[3] for r in rows[len(bad):]], [
                     {"group": "grp:1", "late_ms": 600},
-                    {"group": "grp:2", "late_ms": 700},
-                    {"group": "grp:2", "over_count": 2, "max_late_ms": 900, "skipped": 3},
+                    {"group": "grp:2", "late_ms": 700, "breakdown": dict(zip(BREAKDOWN, FIRST_WHY))},
+                    {"group": "grp:2", "over_count": 2, "max_late_ms": 900, "skipped": 3,
+                     "breakdown": dict(zip(BREAKDOWN, WORST_WHY))},
                     {"group": "grp:1", "over_count": 4, "max_late_ms": 800, "skipped": 1},
                 ])
                 self.assertNotIn("SECRET", repr(rows))
                 self.db.unlink()
+
+    def test_late_saving_does_not_change_the_verdict(self):
+        late = [(1500, None, "save_late_entered", DROPS[4][3]), (2400, None, "save_late_cleared", DROPS[5][3])]
+        for make in (make_hub, make_historian):
+            make(self.db, [(500, None, START), *late, (2500, None, STOP), (2600, None, START),
+                           (2700, None, "save_late_entered", DROPS[6][3])])
+            saving = save_until_stop(self.db, 1000, 2000)
+            self.assertEqual(saving["status"], "confirmed")
+            # 期間の後の停止までを含み、次の運転は含めない。
+            self.assertEqual((saving["save_late"], saving["max_save_late_ms"],
+                              saving["max_save_late_rows"]), (1, 2900, 4))
+            self.assertIn("期間中に保存の遅れが記録されています", events(self.db, 1000, 2000)[2])
+            self.db.unlink()
 
     def test_historian_excludes_other_sources_and_replaced_or_voided_events(self):
         make_historian(self.db, [(i, "conn:1", "plc_disconnected") for i in range(1, 6)])

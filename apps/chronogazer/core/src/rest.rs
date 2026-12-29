@@ -64,7 +64,7 @@
 //! | POST   | `/api/collect/start\|stop\|restart` | -     | `CollectOutcome` (editor+) |
 //! | GET    | `/api/collect/values` | -                   | `Readout<{[tagKey]: CurrentSampleView}>` + `serverNowMs` (viewer+, C-3a / D-3b) |
 //! | GET    | `/api/collect/connections` | -              | `Readout<{[connKey]: ConnectionView}>` (viewer+, C-3a / `simulation` = #413) |
-//! | GET    | `/api/collect/timing` | -                   | `Readout<{[groupKey]: GroupTimingView}>` (viewer+、収集の遅れの統計) |
+//! | GET    | `/api/collect/timing` | -                   | `Readout<{[groupKey]: GroupTimingView}>` + `save` (viewer+、収集の遅れと保存の状態) |
 //! | GET    | `/api/collect/events?offset=&limit=&asOfId=&fromMs=&toMs=` | -    | `Readout<CollectEventList>` (viewer+, C-3a / `asOfId` = #409) |
 //! | GET    | `/api/collect/history?tagIds=&fromMs=&toMs=&bins=` | - | `Readout<CollectHistory>` (viewer+, R1-D の D-3a。締めた日は 2 段目からも読み、系列ごとに `unreadable`・`gaps`・`unitSpans`、#1306 読み出し ③c-2a。欠測の範囲は `gaps` が正で、一部だけ欠測の区間の点は読めた値の包絡、画面は `gaps` で線を切り、欠測のある系列を注記する ③c-2b。単位が混ざった区間も値は保存したまま、点は両方の単位の区間に入る ③c-2) |
 //! | GET    | `/api/collect/state-intervals?tagId=&fromMs=&toMs=&runningValues=` | - | `Readout<StateIntervals>` (viewer+, #1554。ビット・整数タグの状態区間と稼働・停止・不明の時間。開始以上・終了未満、最長31日、最大10万区間) |
@@ -302,7 +302,7 @@ mod local_grant_tests;
 use crate::collect::{
     parse_tag_ids, validate_export_request, validate_history_request, CollectEventList,
     CollectExport, CollectHistory, CollectOutcome, CollectorService, CollectorStateView,
-    ConnectionView, EventPage, ExportRequest, GroupTimingView, HistoryRequest, Readout,
+    ConnectionView, EventPage, ExportRequest, HistoryRequest, Readout, TimingResponse,
     ValuesResponse, COLLECT_AUDIT_RESOURCE, COLLECT_OPERATION_ROLE, COLLECT_READ_ROLE,
 };
 use crate::collect::{ExclusionView, StateIntervals};
@@ -461,18 +461,16 @@ async fn collect_connections_handler(
     tag = "collect",
     operation_id = "collect_timing",
     summary = "グループごとの収集の遅れ",
-    description = "グループごとの収集の周期・遅れの境界・遅れの回数など。接続の収集を始めてからの値。読み取り（`read` キーで足りる）。",
+    description = "グループごとの収集の周期・遅れの境界・遅れの回数・最大の遅れの内訳など（接続の収集を始めてからの値）と、収集全体の値の保存の状態（`save`、収集を始めてからの値。収集していなければ `null`）。読み取り（`read` キーで足りる）。",
     responses(
-        (status = 200, description = "収集の遅れ（キーは `grp:<id>`）", body = Readout<HashMap<String, GroupTimingView>>),
+        (status = 200, description = "収集の遅れ（キーは `grp:<id>`）", body = TimingResponse),
         (status = 401, description = "API キーが無い・誤り・失効・期限切れ、またはログインのセッションが無い"),
         (status = 403, description = "ロールが足りない"),
     ),
     security(("api_key" = [])),
 )]
-async fn collect_timing_handler(
-    State(state): State<CollectState>,
-) -> Json<Readout<HashMap<String, GroupTimingView>>> {
-    Json(state.collect.timing())
+async fn collect_timing_handler(State(state): State<CollectState>) -> Json<TimingResponse> {
+    Json(state.collect.timing_response())
 }
 
 /// `GET /api/collect/events?offset=&limit=&asOfId=&fromMs=&toMs=` のクエリ（C-3a。

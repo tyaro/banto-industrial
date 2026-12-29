@@ -41,6 +41,11 @@
 //! 書き込みの失敗（`append_failure_*`）はグループごとに始まりと終わりを 1 件ずつ残す
 //! （[`AppendHealth`]）。行を捨てたこと（`save_dropped_*`）は書き手ごとに始まりと終わりを
 //! 残す。出来事は同じタスクの別の future が順に出す。
+//!
+//! 保存の遅れ（`save_late_*`）は収集全体で 1 組（[`SaveLateness`]）。測るのは、行を列に入れて
+//! から、その行の `append_queued`（中の書き出しを含む）が終わるまで。書き手のバッファに移って
+//! 次の書き出しを待っている行は、止まっていなくても周期の分だけ残るので数えない。終わって
+//! いない行も [`LATE_CHECK`] ごとに見るので、止まっている間に始まりが出る。
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::future::Future;
@@ -63,6 +68,16 @@ pub(crate) const MAX_QUEUED_CELLS: usize = 1_000_000;
 
 /// 1 行を渡す試みの上限。書き手へ移る前に処理が panic した行は、もう 1 回だけ渡す。
 const MAX_ATTEMPTS: u8 = 2;
+
+/// 行を列に入れてから渡し終えるまでが、これを超えたら保存の遅れ（書き出しの間隔 1 秒 +
+/// 500 ms、2026-12-28 オーナー決定）。
+const LATE_LIMIT: Duration = Duration::from_millis(1_500);
+
+/// 保存の遅れが、これだけの間 1 度も超えなければ終わり。
+const LATE_QUIET: Duration = Duration::from_secs(60);
+
+/// 終わっていない行の待ち時間を見る間隔。
+const LATE_CHECK: Duration = Duration::from_millis(250);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
@@ -101,6 +116,9 @@ struct QueueState {
     rows: VecDeque<Arc<Queued>>,
     /// 保存の処理が取り出し、まだ書き手のバッファに移っていない行。上限で捨てない。
     in_flight: Option<InFlight>,
+    /// 今渡している行を列に入れた時刻。書き手のバッファに移った後も、`append_queued` が終わる
+    /// まで残る。最後の書き出しの間は、それを始めた時刻。
+    saving_since: Option<Instant>,
     /// `in_flight` を含むセルの数。
     cells: usize,
     /// `in_flight` を含む、日付ごとの行の数。
@@ -312,6 +330,10 @@ impl SaveQueue {
         }
     }
 
+    fn set_saving(&self, since: Option<Instant>) {
+        lock(&self.state).saving_since = since;
+    }
+
     /// 書き手がバッファへ移した（`on_buffered`）。書き手のロックの中から呼ばれる。
     fn buffered(&self) {
         lock(&self.state).release_in_flight();
@@ -360,8 +382,10 @@ impl SaveQueue {
             queued_rows,
             unsaved_rows: queued_rows + writer.unsaved_rows,
             oldest_queued_at: earlier(oldest, writer.oldest_queued_at),
+            waiting_since: earlier(state.saving_since, oldest),
             dropped_rows: state.dropped + writer.dropped_rows,
             rejected_rows: state.rejected,
+            ..SaveStatus::default()
         }
     }
 
@@ -417,6 +441,15 @@ pub struct SaveStatus {
     /// 書き手が検証で断った行の累計（時計が約 1 日以上飛んだ間の行など）。`append_failure_*`
     /// の出来事にも残る。
     pub rejected_rows: u64,
+    /// 書き手がまだ渡し終えていない最も古い行を、列に入れた時刻。書き手が受け取り終えて次の
+    /// 書き出しを待っているだけの行は含まない（それも含むのは `oldest_queued_at`）。
+    pub waiting_since: Option<Instant>,
+    /// 最後に渡し終えた行の、列に入れてから渡し終えるまで（中の書き出しを含む）の時間。
+    pub last_save: Option<Duration>,
+    /// その最大。まだ終わっていない行の、今までの待ちも含む。
+    pub max_save: Duration,
+    /// 保存の遅れ（`save_late_entered`）が始まった回数。
+    pub late_count: u64,
 }
 
 impl SaveStatus {
@@ -425,10 +458,22 @@ impl SaveStatus {
         self.oldest_queued_at.map(|at| at.elapsed())
     }
 
+    /// [`Self::late_count`] が始まりとみなす境界（ms）。
+    pub fn late_threshold_ms() -> u64 {
+        LATE_LIMIT.as_millis() as u64
+    }
+
+    /// 書き手が渡し終えていない最も古い行の、今までの待ち時間。ふだんは `None`（無い）か、
+    /// ごく短い。1.5 秒を超えると保存の遅れになる。
+    pub fn current_wait(&self) -> Option<Duration> {
+        self.waiting_since.map(|at| at.elapsed())
+    }
+
     fn add(&mut self, other: SaveStatus) {
         self.queued_rows += other.queued_rows;
         self.unsaved_rows += other.unsaved_rows;
         self.oldest_queued_at = earlier(self.oldest_queued_at, other.oldest_queued_at);
+        self.waiting_since = earlier(self.waiting_since, other.waiting_since);
         self.dropped_rows += other.dropped_rows;
         self.rejected_rows += other.rejected_rows;
     }
@@ -461,6 +506,137 @@ impl SaveStatusHandle {
     }
 }
 
+/// 続いている保存の遅れ。
+#[derive(Debug, Clone, Copy)]
+struct LateEpisode {
+    max: Duration,
+    /// 保存待ち（列と書き手の中の未確定の行）の最大。
+    max_unsaved_rows: usize,
+    /// 始まる前までに捨てた行の累計。
+    dropped_before: u64,
+    last_over: Instant,
+}
+
+/// 保存の遅れの出来事の元。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LateReport {
+    Entered {
+        wait: Duration,
+        unsaved_rows: usize,
+    },
+    Cleared {
+        max: Duration,
+        max_unsaved_rows: usize,
+        dropped: u64,
+        /// 収まったのでなく、続いたまま（1 分たたずに）収集を止めた。
+        stopping: bool,
+    },
+}
+
+impl LateReport {
+    /// 詳細文は固定の書式（`scripts/soak_report`・`scripts/kt_soak` が全文一致で読む）。
+    fn event(self, now_ms: i64) -> CollectEvent {
+        let (kind, detail) = match self {
+            Self::Entered { wait, unsaved_rows } => (
+                EventKind::SaveLateEntered,
+                format!(
+                    "値の保存が遅れ始めました（待ち {}ms、境界 {}ms、保存待ち {unsaved_rows} 行）",
+                    wait.as_millis(),
+                    LATE_LIMIT.as_millis()
+                ),
+            ),
+            Self::Cleared {
+                max,
+                max_unsaved_rows,
+                dropped,
+                stopping,
+            } => {
+                let how = if stopping {
+                    "が続いたまま収集を止めました"
+                } else {
+                    "が収まりました"
+                };
+                (
+                    EventKind::SaveLateCleared,
+                    format!(
+                        "値の保存の遅れ{how}（最大 {}ms、保存待ちの最大 {max_unsaved_rows} 行、\
+                         捨てた行 {dropped}）",
+                        max.as_millis()
+                    ),
+                )
+            }
+        };
+        CollectEvent::collector(now_ms, kind, detail)
+    }
+}
+
+/// 収集全体の保存の遅れ。時刻と状態は外から渡す。
+#[derive(Debug, Default)]
+struct SaveLateness {
+    last: Option<Duration>,
+    max: Duration,
+    count: u64,
+    episode: Option<LateEpisode>,
+}
+
+impl SaveLateness {
+    /// 1 行を渡し終えた。
+    fn saved(&mut self, took: Duration, now: Instant, status: &SaveStatus) -> Option<LateReport> {
+        self.last = Some(took);
+        self.waited(took, now, status)
+    }
+
+    /// 終わっていない行を見て、遅れの始まりと終わりを判定する。
+    fn check(&mut self, now: Instant, status: &SaveStatus) -> Option<LateReport> {
+        let wait = status
+            .waiting_since
+            .map(|at| now.saturating_duration_since(at))
+            .unwrap_or_default();
+        if let Some(report) = self.waited(wait, now, status) {
+            return Some(report);
+        }
+        let quiet = now.saturating_duration_since(self.episode?.last_over) >= LATE_QUIET;
+        quiet.then(|| self.close(status, false)).flatten()
+    }
+
+    fn waited(&mut self, wait: Duration, now: Instant, status: &SaveStatus) -> Option<LateReport> {
+        self.max = self.max.max(wait);
+        if let Some(episode) = &mut self.episode {
+            episode.max = episode.max.max(wait);
+            episode.max_unsaved_rows = episode.max_unsaved_rows.max(status.unsaved_rows);
+        }
+        if wait <= LATE_LIMIT {
+            return None;
+        }
+        if let Some(episode) = &mut self.episode {
+            episode.last_over = now;
+            return None;
+        }
+        self.count += 1;
+        self.episode = Some(LateEpisode {
+            max: wait,
+            max_unsaved_rows: status.unsaved_rows,
+            dropped_before: status.dropped_rows,
+            last_over: now,
+        });
+        Some(LateReport::Entered {
+            wait,
+            unsaved_rows: status.unsaved_rows,
+        })
+    }
+
+    /// 続いている遅れを終わりにする。
+    fn close(&mut self, status: &SaveStatus, stopping: bool) -> Option<LateReport> {
+        let episode = self.episode.take()?;
+        Some(LateReport::Cleared {
+            max: episode.max,
+            max_unsaved_rows: episode.max_unsaved_rows,
+            dropped: status.dropped_rows.saturating_sub(episode.dropped_before),
+            stopping,
+        })
+    }
+}
+
 #[derive(Default)]
 struct BoardState {
     /// 保存を終えていない列。ふだんは 1 つで、設定の反映の間だけ前の書き手の分が加わる。
@@ -476,6 +652,8 @@ pub(crate) struct SaveBoard {
     /// 終わった書き手で失敗が続いたままのグループ。次の書き手が引き継ぎ、最初の成功で
     /// 終わりを残す。
     carried: Mutex<HashMap<String, AppendHealth>>,
+    /// 保存の遅れ。書き手が替わっても続く。ほかのロックを取りながら持たない。
+    late: Mutex<SaveLateness>,
 }
 
 impl SaveBoard {
@@ -484,6 +662,7 @@ impl SaveBoard {
             max_cells,
             state: Mutex::default(),
             carried: Mutex::default(),
+            late: Mutex::default(),
         })
     }
 
@@ -494,12 +673,44 @@ impl SaveBoard {
     }
 
     pub fn status(&self) -> SaveStatus {
+        let mut total = self.rows();
+        let late = lock(&self.late);
+        total.last_save = late.last;
+        total.max_save = late.max.max(total.current_wait().unwrap_or_default());
+        total.late_count = late.count;
+        total
+    }
+
+    /// 行の数と待ち（[`Self::status`] のうち、列と書き手から分かるもの）。
+    fn rows(&self) -> SaveStatus {
         let state = lock(&self.state);
         let mut total = state.retired;
         for queue in &state.live {
             total.add(queue.status());
         }
         total
+    }
+
+    /// 渡し終えた・見回った・全部の書き手が終わったことを、保存の遅れに入れる。
+    fn note_lateness(
+        &self,
+        queue: &SaveQueue,
+        note: impl FnOnce(&mut SaveLateness, Instant, &SaveStatus) -> Option<LateReport>,
+    ) {
+        let rows = self.rows();
+        let report = note(&mut lock(&self.late), Instant::now(), &rows);
+        if let Some(report) = report {
+            let event = report.event(queue.clock.now_ms());
+            let _ = queue.reports.send(Report::Event(event, true));
+        }
+    }
+
+    /// 保存が終わらない間も遅れの始まりを出し、静かになったら終わりを出す。自分では終わらない。
+    async fn watch_lateness(&self, queue: &SaveQueue) {
+        loop {
+            tokio::time::sleep(LATE_CHECK).await;
+            self.note_lateness(queue, SaveLateness::check);
+        }
     }
 
     /// [`TsWriter::with_held_dates`] に登録する口。
@@ -514,7 +725,8 @@ impl SaveBoard {
         })
     }
 
-    fn retire(&self, queue: &Arc<SaveQueue>) {
+    /// 書き手を閉じ終えた。最後の 1 つなら `true`（収集が終わる）。
+    fn retire(&self, queue: &Arc<SaveQueue>) -> bool {
         let mut state = lock(&self.state);
         let left = {
             // 閉じた後に入った行があれば（入れる側がいなくなってから閉じるので、通常は
@@ -526,6 +738,7 @@ impl SaveBoard {
             queued.dropped += left as u64;
             queued.rows.clear();
             queued.in_flight = None;
+            queued.saving_since = None;
             queued.cells = 0;
             queued.dates.clear();
             left
@@ -537,6 +750,7 @@ impl SaveBoard {
         state.live.retain(|live| !Arc::ptr_eq(live, queue));
         state.retired.dropped_rows += last.dropped_rows;
         state.retired.rejected_rows += last.rejected_rows;
+        state.live.is_empty()
     }
 }
 
@@ -564,6 +778,7 @@ impl SaveWorker {
             state: Mutex::new(QueueState {
                 rows: VecDeque::new(),
                 in_flight: None,
+                saving_since: None,
                 cells: 0,
                 dates: BTreeMap::new(),
                 dropped: 0,
@@ -585,7 +800,14 @@ impl SaveWorker {
             health: HashMap::new(),
         };
         let handle = tokio::spawn(async move {
-            let (result, ()) = tokio::join!(saver.run(), report_loop(report_rx, events));
+            let (board, queue) = (Arc::clone(&saver.board), Arc::clone(&saver.queue));
+            let saving = async {
+                tokio::select! {
+                    result = saver.run() => result,
+                    () = board.watch_lateness(&queue) => unreachable!("見回りは終わらない"),
+                }
+            };
+            let (result, ()) = tokio::join!(saving, report_loop(report_rx, events));
             result
         });
         let input = Arc::new(SaveInput {
@@ -675,6 +897,7 @@ impl Saver {
 
     async fn save(&mut self, queued: &Queued) {
         let row = &queued.row;
+        self.queue.set_saving(Some(queued.queued_at));
         let append = self.writer.append_queued(
             QueuedRow {
                 group_key: &row.group_key,
@@ -695,12 +918,21 @@ impl Saver {
             // 書き手のバッファにあり、次の書き出しで書かれる。
             Err(panic) => Some(format!("保存の処理が異常終了しました: {panic}")),
         };
+        self.finish_waiting(queued.queued_at);
         let saved = failure.is_none();
         self.record(row, failure);
         self.queue.note_writer_drops();
         if saved {
             self.queue.note_saved();
         }
+    }
+
+    /// `since` からの待ちが終わった。
+    fn finish_waiting(&self, since: Instant) {
+        self.queue.set_saving(None);
+        self.board.note_lateness(&self.queue, |late, now, status| {
+            late.saved(now.saturating_duration_since(since), now, status)
+        });
     }
 
     /// 1 行の結果をグループの失敗の続きに入れ、始まりと終わりだけを出来事にする
@@ -750,6 +982,9 @@ impl Saver {
 
     /// 書き手を閉じる（最後の書き出し）。書けなかった行の数と理由を残す。
     async fn finish(self) -> Result<(), TstoreError> {
+        // バッファの行がいつからあるかは周期によるので、書き出しを始めた時から測る。
+        let closing = Instant::now();
+        self.queue.set_saving(Some(closing));
         let Self {
             writer,
             queue,
@@ -789,7 +1024,13 @@ impl Saver {
             queue.close_drop_episode(&mut state, &note);
         }
         lock(&board.carried).extend(health.into_iter().filter(|(_, h)| h.failing));
-        board.retire(&queue);
+        queue.set_saving(None);
+        board.note_lateness(&queue, |late, now, status| {
+            late.saved(now.saturating_duration_since(closing), now, status)
+        });
+        if board.retire(&queue) {
+            board.note_lateness(&queue, |late, _, status| late.close(status, true));
+        }
         queue.emptied.notify_waiters();
         result
     }

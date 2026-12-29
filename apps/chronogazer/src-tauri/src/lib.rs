@@ -107,8 +107,8 @@ use chronogazer_core::ui_settings::{UiSetting, UiSettingRevision, UiSettingsOwne
 use chronogazer_core::collect::{
     registry_exclusions, validate_export_request, validate_history_request, CollectEventList,
     CollectExport, CollectHistory, CollectOutcome, CollectorStateView, ConnectionView, EventPage,
-    ExclusionView, GroupTimingView, Readout, StateIntervals, ValuesResponse,
-    COLLECT_AUDIT_RESOURCE, COLLECT_OPERATION_ROLE, COLLECT_READ_ROLE,
+    ExclusionView, Readout, StateIntervals, TimingResponse, ValuesResponse, COLLECT_AUDIT_RESOURCE,
+    COLLECT_OPERATION_ROLE, COLLECT_READ_ROLE,
 };
 // #393: 表示グループ。検証・保存は REST と同じ `DisplayGroupService`。
 use chronogazer_core::display_groups::{
@@ -4387,19 +4387,15 @@ async fn collect_connections(
 }
 
 /// Body of [`collect_timing`]（spec M14 split-function pattern）。
-async fn collect_timing_body(
-    state: &AppState,
-) -> Result<Readout<HashMap<String, GroupTimingView>>, BantoError> {
+async fn collect_timing_body(state: &AppState) -> Result<TimingResponse, BantoError> {
     require_collect_reader(state).await?;
-    Ok(state.services.collect.timing())
+    Ok(state.services.collect.timing_response())
 }
 
-/// `GET`-ish command: グループごとの収集の遅れ。**`viewer` 以上**。
+/// `GET`-ish command: グループごとの収集の遅れと、値の保存の状態。**`viewer` 以上**。
 /// [`collect_values`] と同じくキューを通らない。
 #[tauri::command]
-async fn collect_timing(
-    state: State<'_, AppState>,
-) -> Result<Readout<HashMap<String, GroupTimingView>>, BantoError> {
+async fn collect_timing(state: State<'_, AppState>) -> Result<TimingResponse, BantoError> {
     collect_timing_body(&state).await
 }
 
@@ -7450,7 +7446,7 @@ mod tests {
         let timing = collect_timing_body(&state)
             .await
             .expect("viewer は収集の遅れを読めること");
-        assert_eq!(timing, Readout::NotRunning, "{timing:?}");
+        assert_eq!(timing.readout, Readout::NotRunning, "{timing:?}");
 
         // イベント一覧は走っていなくても読める（0 件という事実が返る）。
         let events = collect_events_list_body(&state, EventPage::default())

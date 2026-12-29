@@ -98,8 +98,8 @@ for role, group, offset in (("hub", "grp:1", 100), ("chrono", "grp:2", 600)):
               (origin+3600000, "conn:1", "plc_disconnected"),
               (origin+3601250, "conn:1", "plc_reconnected"),
               (origin+length*1000, "conn:1", "plc_disconnected"),
-              (origin+7200000, "conn:1", "collection_late_entered", entered_detail(group, 600)),
-              (origin+7262000, "conn:1", "collection_late_cleared", cleared_detail(group, 1, 600, 0))]
+              (origin+7200000, "conn:1", "collection_late_entered", entered_detail(group, 600, (590, 0, 10, 0, 0))),
+              (origin+7262000, "conn:1", "collection_late_cleared", cleared_detail(group, 1, 600, 0, why=(590, 0, 10, 0, 0)))]
     if role == "hub":
         make_hub(p / "settings.sqlite3", events)
     else:
@@ -126,7 +126,7 @@ for role, group, offset in (("hub", "grp:1", 100), ("chrono", "grp:2", 600)):
         Assert-Contains $parts[1] @("| 行数 | $($seconds - 2) |", "D10001 は $($seconds - 4) 回変化", "| 最長欠測の開始 (UTC epoch ms) | $($origins[0]) |")
         Assert-Contains $parts[2] @("| 行数 | $seconds |", "D10001 は $($seconds - 1) 回変化")
         foreach ($part in $parts[1..2]) {
-            Assert-Contains $part @("| 枠数 | $seconds |", '| 遅れが始まった回数 | 1 |', '| 復帰が記録された遅れの最長の継続時間 (ms) | 62000 |', '| 切断回数 | 1 |', '| 再接続回数 | 1 |', '| 最長切断時間 (ms) | 1250 |')
+            Assert-Contains $part @("| 枠数 | $seconds |", '| 遅れが始まった回数 | 1 |', '| 最大の遅れのうち PLC の応答待ち (ms) | 590 |', '| 復帰が記録された遅れの最長の継続時間 (ms) | 62000 |', '| 切断回数 | 1 |', '| 再接続回数 | 1 |', '| 最長切断時間 (ms) | 1250 |')
         }
         # 最終 CSV は確定したが、進捗 JSON が 1 回前のまま置換に失敗した場合。
         $json = "$root\measure\measurement.json"

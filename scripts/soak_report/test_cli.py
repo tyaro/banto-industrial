@@ -171,7 +171,20 @@ class CliTest(unittest.TestCase):
                                  (900, 6, 4))
                 output = self.cli("--events", path).stdout
                 self.assertIn("最大の遅れ (ms) | 900", output)
+                self.assertIn("最大の遅れのうち起きるのが遅れた分 (ms) | 850", output)
+                self.assertIn("最大の遅れのときの見張りの遅れ PC (ms) | 840", output)
                 self.assertNotIn("未測定", output.split("## 収集の遅れ", 1)[1])
+
+    def test_an_unmeasured_pc_watch_is_shown_as_such_not_as_zero(self):
+        why = (600, 90, 10, None, 31)
+        make_historian(self.events, [
+            (START + 100, "conn:1", ENTERED, entered_detail("grp:1", 700, why)),
+            (START + 200, "conn:1", CLEARED, cleared_detail("grp:1", 1, 700, 0, why=why)),
+        ])
+        data = json.loads(self.cli("--events", self.events, "--format", "json").stdout)
+        self.assertIsNone(data["lateness"]["max_late_breakdown"]["pc_stall_ms"])
+        self.assertIn("最大の遅れのときの見張りの遅れ PC (ms) | 測れず",
+                      self.cli("--events", self.events).stdout)
 
     def test_gap_before_the_window_makes_lateness_incomplete(self):
         make_historian(self.events, [

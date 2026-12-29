@@ -126,6 +126,16 @@ pub enum EventKind {
     /// was waiting has been handed over again, or the data file was closed.
     /// `detail` carries how many rows were dropped.
     SaveDroppedCleared,
+    /// Saving values takes too long (2026-12-28 オーナー決定,
+    /// docs/crates/banto-collect-save-queue-design.md §4): more than 1.5 s from
+    /// queueing a row until the writer was done with it, or not done yet after
+    /// that long. No row is missing because of it. Collector-wide, emitted once
+    /// per episode; `detail` carries the wait and the rows not saved yet.
+    SaveLateEntered,
+    /// The companion edge to [`EventKind::SaveLateEntered`]: a minute passed
+    /// without another late row, or collection stopped. `detail` carries the
+    /// longest wait, the most rows not saved yet, and how many were dropped.
+    SaveLateCleared,
     /// Events could not be saved and are missing from `collect_events`
     /// (2026-12-29, docs/crates/banto-collect-save-queue-design.md §9). One row
     /// for the whole gap, inserted once saving works again: `detail` carries
@@ -154,6 +164,8 @@ impl EventKind {
             EventKind::CollectionLateCleared => "collection_late_cleared",
             EventKind::SaveDroppedEntered => "save_dropped_entered",
             EventKind::SaveDroppedCleared => "save_dropped_cleared",
+            EventKind::SaveLateEntered => "save_late_entered",
+            EventKind::SaveLateCleared => "save_late_cleared",
             EventKind::EventsDropped => "events_dropped",
         }
     }
@@ -230,7 +242,7 @@ impl CollectEvent {
     }
 
     /// A collector-wide event with a `detail` (`save_dropped_*`,
-    /// `events_dropped`).
+    /// `save_late_*`, `events_dropped`).
     pub(crate) fn collector(ts_ms: i64, kind: EventKind, detail: String) -> Self {
         Self {
             detail: Some(detail),

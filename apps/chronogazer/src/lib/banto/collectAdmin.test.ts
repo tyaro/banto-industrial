@@ -78,6 +78,8 @@ const EVENT_KINDS = [
 	'collection_late_cleared',
 	'save_dropped_entered',
 	'save_dropped_cleared',
+	'save_late_entered',
+	'save_late_cleared',
 	'events_dropped',
 	'abnormal_end',
 	'archive_rewritten',
@@ -397,6 +399,8 @@ describe('eventKindLabel', () => {
 		expect(eventKindLabel('collection_late_cleared')).toBe('収集の遅れ復帰');
 		expect(eventKindLabel('save_dropped_entered')).toBe('記録の欠落');
 		expect(eventKindLabel('save_dropped_cleared')).toBe('記録の欠落の終わり');
+		expect(eventKindLabel('save_late_entered')).toBe('保存の遅れ');
+		expect(eventKindLabel('save_late_cleared')).toBe('保存の遅れ復帰');
 		expect(eventKindLabel('events_dropped')).toBe('出来事の保存の欠け');
 	});
 

@@ -11,6 +11,12 @@ banto-industrial のリリースノート。日付は JST。バージョンは [
 - PLC の読取りと値の保存を分けました。ディスクの待ち、日付の切り替え、保持期間の削除が長引いても、次の刻みの読取りは続きます。保存を待つ行はメモリに溜め、上限（値の数で約 100 万）を超えたときだけ古い行から捨てます。捨てたときと、最後の書き出しに失敗したときは、出来事 `save_dropped_entered`・`save_dropped_cleared` に数を残します。保存が止まっている最中に電源が落ちると、溜まった行は失われます（[設計](docs/crates/banto-collect-save-queue-design.md)）。
 - Hub の接続などの出来事の保存も、PLC の読取りと分けました。設定 DB が長くロックされても、次の刻みの読取りは続き、出来事はロックが外れてから順に保存されます。保存できずに失った出来事があれば、件数と時刻の範囲を新しい出来事 `events_dropped` に残します（`GET /api/v1/events` の `kind` が 1 つ増えます）。WebSocket・gRPC への配信は、保存が 1 秒より長引くと保存より先になります（[設計](docs/crates/banto-collect-save-queue-design.md)）。
 
+追加
+
+- 「収集の遅れ」の出来事に、遅れの内訳（PLC の応答待ち・起きるのが遅れた分・そのほか）と、同じ時間帯に PC・収集の処理が動けなかった時間を残します。PLC の側と PC の側のどちらを疑うかの目印です。PC の側を測れなかったときは「PC 測れず」（API の `pcStallMs` は null）です。
+- 値の保存に 1.5 秒を超えて掛かると、出来事に「保存の遅れ」を残します（`save_late_entered`・`save_late_cleared`。`GET /api/v1/events` の `kind` が 2 つ増えます）。記録は遅れて保存され、欠けません。
+- Hub の `GET /api/collection/timing` と ChronoGazer の `GET /api/collect/timing` に、最大の遅れの内訳（`maxLateBreakdown`）、読取りの応答時間（`lastReadMs`・`maxReadMs`）、値の保存の状態（`save`）を足しました。画面にはまだ出ません（[設計](docs/crates/banto-collect-save-queue-design.md)）。
+
 ### Hub
 
 追加

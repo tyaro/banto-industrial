@@ -1328,6 +1328,98 @@ pub struct GroupTimingView {
     pub over_count: u64,
     /// 遅れて飛ばした刻みの数。
     pub skipped: u64,
+    /// 最大の遅れの内訳。まだ遅れたことが無ければ `null`。
+    pub max_late_breakdown: Option<LateBreakdownView>,
+    /// 直近の読取りに相手が答えるまでの時間（ms）。まだ読んでいないグループと、読取りをしない
+    /// 接続（Hub 経由など）は `null`。
+    pub last_read_ms: Option<u64>,
+    /// その最大（ms）。
+    pub max_read_ms: Option<u64>,
+}
+
+/// 読み始めの遅れの内訳の公開用の形（[`banto_collect::LateBreakdown`]）。`plcMs`・`wakeMs`・
+/// `otherMs` の合計が遅れ。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct LateBreakdownView {
+    /// 同じ接続の前の読取りの応答を待っていた時間（ms）。
+    pub plc_ms: u64,
+    /// 予定の時刻より遅く起きた時間（ms）。
+    pub wake_ms: u64,
+    /// そのほか（ms）。
+    pub other_ms: u64,
+    /// 同じ時間帯に、PC の見張り（何もしないスレッド）が動けなかった最大の時間（ms）。合計には
+    /// 入らない。`null` は測れなかった（スレッドを起動できなかった）。
+    #[schema(required = true)]
+    pub pc_stall_ms: Option<u64>,
+    /// 同じ時間帯に、収集の処理の見張りが動けなかった最大の時間（ms）。合計には入らない。
+    pub runtime_stall_ms: u64,
+}
+
+impl From<banto_collect::LateBreakdown> for LateBreakdownView {
+    fn from(from: banto_collect::LateBreakdown) -> Self {
+        Self {
+            plc_ms: from.plc_ms,
+            wake_ms: from.wake_ms,
+            other_ms: from.other_ms,
+            pc_stall_ms: from.pc_stall_ms,
+            runtime_stall_ms: from.runtime_stall_ms,
+        }
+    }
+}
+
+/// 値の保存の状態の公開用の形（[`banto_collect::SaveStatus`]）。収集を始めてからの値で、
+/// グループごとでなく収集全体で 1 つ。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveStatusView {
+    /// 保存待ちの列にある行の数。
+    pub queued_rows: u64,
+    /// まだ確定していない行の数（列と書き手の中）。次の書き出しを待つ分があるので、ふだんも
+    /// 0 とは限らない。
+    pub unsaved_rows: u64,
+    /// 捨てた行の累計（記録に残らない）。
+    pub dropped_rows: u64,
+    /// 書き手が断った行の累計（記録に残らない）。
+    pub rejected_rows: u64,
+    /// 保存に掛かる時間がこれ（ms）を超えたら「保存の遅れ」。
+    pub late_threshold_ms: u64,
+    /// 今、保存が終わるのを待っている最も古い行の待ち時間（ms）。待っていなければ `null`。
+    pub current_wait_ms: Option<u64>,
+    /// 直近の行の保存に掛かった時間（ms）。まだ無ければ `null`。
+    pub last_save_ms: Option<u64>,
+    /// その最大（ms）。今待っている分も含む。
+    pub max_save_ms: u64,
+    /// 保存の遅れが始まった回数。
+    pub late_count: u64,
+}
+
+impl From<banto_collect::SaveStatus> for SaveStatusView {
+    fn from(from: banto_collect::SaveStatus) -> Self {
+        let ms = |time: std::time::Duration| time.as_millis() as u64;
+        Self {
+            queued_rows: from.queued_rows as u64,
+            unsaved_rows: from.unsaved_rows as u64,
+            dropped_rows: from.dropped_rows,
+            rejected_rows: from.rejected_rows,
+            late_threshold_ms: banto_collect::SaveStatus::late_threshold_ms(),
+            current_wait_ms: from.current_wait().map(ms),
+            last_save_ms: from.last_save.map(ms),
+            max_save_ms: ms(from.max_save),
+            late_count: from.late_count,
+        }
+    }
+}
+
+/// 収集の遅れの応答（[`CollectorService::timing_response`]）。JSON は [`Readout`] の形に `save` を
+/// 足しただけで、既存の項目は変えない（[`ValuesResponse`] と同じ `flatten`）。
+#[derive(Debug, Clone, PartialEq, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TimingResponse {
+    #[serde(flatten)]
+    pub readout: Readout<HashMap<String, GroupTimingView>>,
+    /// 値の保存の状態。走っていなければ `null`。
+    pub save: Option<SaveStatusView>,
 }
 
 impl From<GroupTiming> for GroupTimingView {
@@ -1341,6 +1433,9 @@ impl From<GroupTiming> for GroupTimingView {
             max_late_ms: timing.max_late_ms,
             over_count: timing.over_count,
             skipped: timing.skipped,
+            max_late_breakdown: timing.max_late_breakdown.map(Into::into),
+            last_read_ms: timing.last_read_ms,
+            max_read_ms: timing.max_read_ms,
         }
     }
 }
@@ -2634,17 +2729,23 @@ impl CollectorService {
     }
 
     /// **収集の遅れの統計**（`GET /api/collect/timing` / `collect_timing`）。
-    /// キーは `grp:<id>`。[`Self::values`] と同じくキューを通らないので、
-    /// [`Readout::Unavailable`] は返らない。
-    pub fn timing(&self) -> Readout<HashMap<String, GroupTimingView>> {
+    /// グループごとの読取りの遅れ（キーは `grp:<id>`）と、収集全体の保存の状態。
+    /// [`Self::values`] と同じくキューを通らないので、[`Readout::Unavailable`] は返らない。
+    pub fn timing_response(&self) -> TimingResponse {
         match self.inner.ctx.timing() {
-            None => Readout::NotRunning,
-            Some(handle) => Readout::Ready {
-                data: handle
-                    .snapshot()
-                    .into_iter()
-                    .map(|(key, timing)| (key, GroupTimingView::from(timing)))
-                    .collect(),
+            None => TimingResponse {
+                readout: Readout::NotRunning,
+                save: None,
+            },
+            Some(handle) => TimingResponse {
+                readout: Readout::Ready {
+                    data: handle
+                        .snapshot()
+                        .into_iter()
+                        .map(|(key, timing)| (key, GroupTimingView::from(timing)))
+                        .collect(),
+                },
+                save: Some(handle.save_status().into()),
             },
         }
     }
@@ -4547,11 +4648,15 @@ mod tests {
         let dir = TempDir::new();
         let (pool, svc) = service(&dir).await;
         seed_one_tag(&pool, "40001").await;
-        assert_eq!(svc.timing(), Readout::NotRunning);
+        let stopped = TimingResponse {
+            readout: Readout::NotRunning,
+            save: None,
+        };
+        assert_eq!(svc.timing_response(), stopped);
 
         svc.start().await.expect("start");
-        let timing = svc.timing();
-        let data = timing.data().expect("ready");
+        let timing = svc.timing_response();
+        let data = timing.readout.data().expect("ready");
         assert_eq!(data.len(), 1, "{data:?}");
         let (key, view) = data.iter().next().expect("one group");
         assert!(key.starts_with("grp:"), "{key}");
@@ -4569,8 +4674,11 @@ mod tests {
             [
                 "connectionKey",
                 "lastLateMs",
+                "lastReadMs",
                 "lateThresholdMs",
+                "maxLateBreakdown",
                 "maxLateMs",
+                "maxReadMs",
                 "overCount",
                 "periodMs",
                 "recorded",
@@ -4578,8 +4686,17 @@ mod tests {
             ]
         );
 
+        let json = serde_json::to_value(&timing).expect("serialize");
+        assert_eq!(json["state"], "ready", "{json}");
+        assert_eq!(json["save"]["lateThresholdMs"], 1500, "{json}");
+        assert_eq!(json["save"]["droppedRows"], 0, "{json}");
+
         svc.stop().await.expect("stop");
-        assert_eq!(svc.timing(), Readout::NotRunning);
+        assert_eq!(svc.timing_response(), stopped);
+        assert_eq!(
+            serde_json::to_value(&stopped).expect("serialize"),
+            serde_json::json!({ "state": "notRunning", "save": null })
+        );
     }
 
     /// 収集の遅れの接続は動いている構成のもの: 登録だけを別の接続へ移しても、
@@ -4594,8 +4711,8 @@ mod tests {
             .await
             .expect("connection a");
         let connection_key = |svc: &CollectorService| {
-            let timing = svc.timing();
-            let data = timing.data().expect("ready");
+            let timing = svc.timing_response();
+            let data = timing.readout.data().expect("ready");
             assert_eq!(data.len(), 1, "{data:?}");
             data.values()
                 .next()
@@ -4967,6 +5084,14 @@ mod tests {
     }
 
     // --- 無応答への上限と `Starting`（C-2） -------------------------------
+
+    /// 測れなかった PC の見張りは、キーを省かず `null` で出る。
+    #[test]
+    fn an_unmeasured_pc_watch_is_null_in_the_timing_response() {
+        let why = LateBreakdownView::from(banto_collect::LateBreakdown::default());
+        let json = serde_json::to_value(why).expect("serialize");
+        assert_eq!(json.get("pcStallMs"), Some(&serde_json::Value::Null));
+    }
 
     /// **C-2 の一番大事な受入条件**: 起動が解決しないとき、呼び出し側は
     /// [`COLLECT_OPERATION_TIMEOUT`] で**待つのをやめる**が、

@@ -26,8 +26,23 @@ class LatenessMetrics(unittest.TestCase):
         ], 100), {
             "entered": 3, "open_at_start": 1, "max_duration_ms": 120,
             "unclosed_since_ms": [170, 190], "unmatched_cleared": 1, "cleared_from_before": 1,
-            "max_late_ms": 1000, "over_count": 4, "skipped": 3, "incomplete_reasons": [],
+            "max_late_ms": 1000, "max_late_breakdown": None, "over_count": 4, "skipped": 3,
+            "incomplete_reasons": [],
         })
+
+    def test_breakdown_is_that_of_the_latest_read(self):
+        def with_why(row, name):
+            return *row[:3], {**row[3], "breakdown": name}
+
+        rows = [with_why(entered(110, late=600), "first"), cleared(150, max_ms=600),
+                with_why(entered(160, late=700), "start"), with_why(cleared(190, max_ms=900), "worst"),
+                with_why(entered(200, late=800), "later")]
+        self.assertEqual(summarize_lateness(rows, 100)["max_late_breakdown"], "worst")
+        self.assertEqual(summarize_lateness(rows[:2], 100)["max_late_breakdown"], "first")
+        self.assertEqual(summarize_lateness(
+            [entered(110, late=600), with_why(cleared(150, max_ms=600), "end")],
+            100)["max_late_breakdown"], "end")
+        self.assertIsNone(summarize_lateness([cleared(150)], 100)["max_late_breakdown"])
 
     def test_groups_on_one_connection_are_paired_separately(self):
         result = summarize_lateness([

@@ -81,8 +81,22 @@ function collectionTimingOf(registry: HubRegistry): CollectionTimingResponse {
 			lastLateMs: 0,
 			maxLateMs: 0,
 			overCount: 0,
-			skipped: 0
-		}))
+			skipped: 0,
+			maxLateBreakdown: null,
+			lastReadMs: null,
+			maxReadMs: null
+		})),
+		save: {
+			queuedRows: 0,
+			unsavedRows: 0,
+			droppedRows: 0,
+			rejectedRows: 0,
+			lateThresholdMs: 1500,
+			currentWaitMs: null,
+			lastSaveMs: null,
+			maxSaveMs: 0,
+			lateCount: 0
+		}
 	};
 }
 

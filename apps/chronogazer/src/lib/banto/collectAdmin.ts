@@ -614,6 +614,41 @@ export async function getCollectConnections(
 }
 
 /**
+ * 読み始めの遅れの内訳。`plcMs`・`wakeMs`・`otherMs` の合計が遅れ。見張り（何もしない処理）の
+ * 遅れは合計に入らず、同じ時間帯に PC・収集の処理が動けていたかの目印。
+ */
+export interface LateBreakdown {
+	/** 同じ接続の前の読取りの応答を待っていた時間。 */
+	plcMs: number;
+	/** 予定より遅く起きた時間。 */
+	wakeMs: number;
+	otherMs: number;
+	/** `null` は測れなかった。 */
+	pcStallMs: number | null;
+	runtimeStallMs: number;
+}
+
+/** 値の保存の状態（収集全体で 1 つ。収集を始めてからのもの）。 */
+export interface CollectSaveStatus {
+	/** 保存待ちの列にある行。 */
+	queuedRows: number;
+	/** まだ確定していない行（列と書き手の中）。ふだんも 0 とは限らない。 */
+	unsavedRows: number;
+	/** 捨てた行の累計（記録に残らない）。 */
+	droppedRows: number;
+	/** 書き手が断った行の累計（記録に残らない）。 */
+	rejectedRows: number;
+	/** これを超えたら保存の遅れ。 */
+	lateThresholdMs: number;
+	/** 今、保存が終わるのを待っている最も古い行の待ち時間。 */
+	currentWaitMs: number | null;
+	lastSaveMs: number | null;
+	maxSaveMs: number;
+	/** 保存の遅れが始まった回数。 */
+	lateCount: number;
+}
+
+/**
  * グループ 1 件の収集の遅れ。値はその接続の収集を始めてからのもの
  * （接続の構成を変えると 0 から）。
  */
@@ -632,15 +667,25 @@ export interface CollectTiming {
 	overCount: number;
 	/** 遅れで記録できなかった（欠測にした）回数。 */
 	skipped: number;
+	/** 最大の遅れの内訳。遅れたことが無ければ `null`。 */
+	maxLateBreakdown: LateBreakdown | null;
+	/** 読取りの応答に掛かった時間。まだ読んでいない・読取りをしない接続は `null`。 */
+	lastReadMs: number | null;
+	maxReadMs: number | null;
 }
 
-/** グループ（`grp:<id>`）ごとの収集の遅れ（`viewer` 以上）。 */
-export async function getCollectTiming(
-	signal?: AbortSignal
-): Promise<Readout<Record<string, CollectTiming>>> {
-	if (getBantoMode() === 'tauri')
-		return invokeCommand<Readout<Record<string, CollectTiming>>>('collect_timing');
-	return httpJson<Readout<Record<string, CollectTiming>>>('/api/collect/timing', 'GET', signal);
+/**
+ * `chronogazer_core::collect::TimingResponse`: 収集の遅れの [`Readout`] に、値の保存の状態を
+ * 足した形。`save` は収集していなければ `null`。
+ */
+export type CollectTimingResponse = Readout<Record<string, CollectTiming>> & {
+	save: CollectSaveStatus | null;
+};
+
+/** グループ（`grp:<id>`）ごとの収集の遅れと、値の保存の状態（`viewer` 以上）。 */
+export async function getCollectTiming(signal?: AbortSignal): Promise<CollectTimingResponse> {
+	if (getBantoMode() === 'tauri') return invokeCommand<CollectTimingResponse>('collect_timing');
+	return httpJson<CollectTimingResponse>('/api/collect/timing', 'GET', signal);
 }
 
 /**
@@ -1437,6 +1482,8 @@ const eventKindLabels: Record<string, string> = {
 	collection_late_cleared: '収集の遅れ復帰',
 	save_dropped_entered: '記録の欠落',
 	save_dropped_cleared: '記録の欠落の終わり',
+	save_late_entered: '保存の遅れ',
+	save_late_cleared: '保存の遅れ復帰',
 	events_dropped: '出来事の保存の欠け',
 	abnormal_end: '異常終了',
 	archive_rewritten: 'アーカイブ再作成',

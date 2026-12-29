@@ -541,6 +541,77 @@ struct AdminGroupTiming {
     max_late_ms: u64,
     over_count: u64,
     skipped: u64,
+    /// 最大の遅れの内訳。まだ遅れたことが無ければ `null`。
+    max_late_breakdown: Option<AdminLateBreakdown>,
+    /// PLC の応答に掛かった時間。読んだことが無いグループと push の接続は `null`。
+    last_read_ms: Option<u64>,
+    max_read_ms: Option<u64>,
+}
+
+/// 読み始めの遅れの内訳（[`banto_collect::LateBreakdown`]）。`plcMs`・`wakeMs`・
+/// `otherMs` の合計が遅れ。`pcStallMs`・`runtimeStallMs` は合計に入らない、同じ
+/// 時間帯の見張りの遅れ。
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct AdminLateBreakdown {
+    plc_ms: u64,
+    wake_ms: u64,
+    other_ms: u64,
+    /// `null` は測れなかった（見張りのスレッドを起動できなかった）。
+    pc_stall_ms: Option<u64>,
+    runtime_stall_ms: u64,
+}
+
+impl From<banto_collect::LateBreakdown> for AdminLateBreakdown {
+    fn from(from: banto_collect::LateBreakdown) -> Self {
+        Self {
+            plc_ms: from.plc_ms,
+            wake_ms: from.wake_ms,
+            other_ms: from.other_ms,
+            pc_stall_ms: from.pc_stall_ms,
+            runtime_stall_ms: from.runtime_stall_ms,
+        }
+    }
+}
+
+/// 収集全体の値の保存の状態（[`banto_collect::SaveStatus`]）。収集を始めてからの値。
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct AdminSaveStatus {
+    /// 保存待ちの列にある行。
+    queued_rows: u64,
+    /// まだ確定していない行（列と書き手の中）。ふだんも 0 とは限らない。
+    unsaved_rows: u64,
+    /// 捨てた行の累計。
+    dropped_rows: u64,
+    /// 書き手が断った行の累計。
+    rejected_rows: u64,
+    /// これを超えたら保存の遅れ。
+    late_threshold_ms: u64,
+    /// 今、保存が終わるのを待っている最も古い行の待ち時間。無ければ `null`。
+    current_wait_ms: Option<u64>,
+    /// 最後の行を保存し終えるまでの時間。まだ無ければ `null`。
+    last_save_ms: Option<u64>,
+    max_save_ms: u64,
+    /// 保存の遅れ（`save_late_entered`）が始まった回数。
+    late_count: u64,
+}
+
+impl From<banto_collect::SaveStatus> for AdminSaveStatus {
+    fn from(from: banto_collect::SaveStatus) -> Self {
+        let ms = |time: std::time::Duration| time.as_millis() as u64;
+        Self {
+            queued_rows: from.queued_rows as u64,
+            unsaved_rows: from.unsaved_rows as u64,
+            dropped_rows: from.dropped_rows,
+            rejected_rows: from.rejected_rows,
+            late_threshold_ms: banto_collect::SaveStatus::late_threshold_ms(),
+            current_wait_ms: from.current_wait().map(ms),
+            last_save_ms: from.last_save.map(ms),
+            max_save_ms: ms(from.max_save),
+            late_count: from.late_count,
+        }
+    }
 }
 
 /// `GET /api/collection/timing` の応答。収集していなければ `running: false` と
@@ -550,6 +621,9 @@ struct AdminGroupTiming {
 struct AdminCollectionTimingResponse {
     running: bool,
     groups: Vec<AdminGroupTiming>,
+    /// 値の保存の状態。グループや接続ごとでなく、収集全体で 1 つ。収集して
+    /// いなければ `null`。
+    save: Option<AdminSaveStatus>,
 }
 
 /// `GET /api/collection/timing` - グループごとの収集の遅れ（管理系のみ）。
@@ -561,6 +635,7 @@ async fn admin_collection_timing(
         return Ok(Json(AdminCollectionTimingResponse {
             running: false,
             groups: Vec::new(),
+            save: None,
         }));
     };
     let groups = state
@@ -599,6 +674,9 @@ async fn admin_collection_timing(
                 max_late_ms: timing.max_late_ms,
                 over_count: timing.over_count,
                 skipped: timing.skipped,
+                max_late_breakdown: timing.max_late_breakdown.map(Into::into),
+                last_read_ms: timing.last_read_ms,
+                max_read_ms: timing.max_read_ms,
             })
         })
         .collect();
@@ -606,6 +684,7 @@ async fn admin_collection_timing(
     Ok(Json(AdminCollectionTimingResponse {
         running: true,
         groups: rows,
+        save: Some(handle.save_status().into()),
     }))
 }
 
@@ -950,4 +1029,17 @@ pub(super) async fn v1_events(
         .collect();
 
     Ok(Json(EventsResponse { events }))
+}
+
+#[cfg(test)]
+mod timing_tests {
+    use super::AdminLateBreakdown;
+
+    /// 測れなかった PC の見張りは、キーを省かず `null` で出る。
+    #[test]
+    fn an_unmeasured_pc_watch_is_null_in_the_timing_response() {
+        let why = AdminLateBreakdown::from(banto_collect::LateBreakdown::default());
+        let json = serde_json::to_value(why).expect("serialize");
+        assert_eq!(json.get("pcStallMs"), Some(&serde_json::Value::Null));
+    }
 }

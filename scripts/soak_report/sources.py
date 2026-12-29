@@ -142,14 +142,22 @@ LATE = ("collection_late_entered", "collection_late_cleared")
 # 同じ書式の解釈が scripts/kt_soak/Export-Soak.ps1 にもある。
 _NUM = "([0-9]{1,18})"
 _GROUP = "グループ (grp:[0-9]{1,18}) "
+# 遅れの内訳（banto-collect の schedule.rs の LateBreakdown）。2026-12-29 より前の版の文には無い。
+# PC の見張りは、測れなかったら数値の代わりに「測れず」。breakdown の pc_stall_ms は None にする
+# （0 とは別）。回収は pc_stall_ms の列だけを NULL にする。
+_WHY = (f"PLC の応答待ち {_NUM}ms、起きるのが遅れた {_NUM}ms、そのほか {_NUM}ms。"
+        f"同じ時間帯の見張りの遅れ: PC (?:{_NUM}ms|測れず)、収集の処理 {_NUM}ms")
+BREAKDOWN = ("plc_ms", "wake_ms", "other_ms", "pc_stall_ms", "runtime_stall_ms")
 _DETAIL = {
     "collection_late_entered": (
-        re.compile(f"{_GROUP}の読み始めが予定より {_NUM}ms 遅れました（境界 [0-9]{{1,18}}ms）"),
+        re.compile(f"{_GROUP}の読み始めが予定より {_NUM}ms 遅れました（境界 [0-9]{{1,18}}ms）"
+                   f"(?:。内訳: {_WHY})?"),
         ("late_ms",),
     ),
     "collection_late_cleared": (
         re.compile(f"{_GROUP}の読み始めの遅れ(?:が収まりました|が続いたまま収集を止めました)"
-                   f"（超えた回数 {_NUM}、最大 {_NUM}ms、飛ばした刻み {_NUM}）"),
+                   f"（超えた回数 {_NUM}、最大 {_NUM}ms、飛ばした刻み {_NUM}）"
+                   f"(?:。最大のときの内訳: {_WHY})?"),
         ("over_count", "max_late_ms", "skipped"),
     ),
 }
@@ -162,22 +170,47 @@ _DROPPED = re.compile(
     f"(?:。うち最後の書き出しの失敗で {_NUM}(?:: .*)?)?）", re.DOTALL)
 
 
+# 保存の遅れ（banto-collect の save.rs の LateReport）。回収は同じ文を save_late_detail 列に入れる。
+_SAVE_LATE = {
+    "save_late_entered": re.compile(
+        f"値の保存が遅れ始めました（待ち {_NUM}ms、境界 [0-9]{{1,18}}ms、保存待ち {_NUM} 行）"),
+    "save_late_cleared": re.compile(
+        f"値の保存の遅れ(?:が収まりました|が続いたまま収集を止めました)"
+        f"（最大 {_NUM}ms、保存待ちの最大 {_NUM} 行、捨てた行 [0-9]{{1,18}}）"),
+}
+
+
 def _late_info(kind: str, values: tuple) -> dict | None:
-    """回収で取り出した列、または詳細文 1 列から、遅れのグループと数値を作る。"""
+    """回収で取り出した列、または詳細文 1 列から、遅れのグループと数値を作る。
+
+    内訳のある文なら breakdown も入れる。
+    """
     pattern, names = _DETAIL[kind]
     if len(values) == 1:
         match = pattern.fullmatch(values[0]) if isinstance(values[0], str) else None
         if match is None:
             return None
         group, *numbers = match.groups()
-        return {"group": group, **dict(zip(names, map(int, numbers)))}
-    row = dict(zip(_EXPORTED, values))
+        info = {"group": group, **dict(zip(names, map(int, numbers)))}
+        why = numbers[len(names):]
+        if why[0] is not None:
+            info["breakdown"] = {name: None if value is None else int(value)
+                                 for name, value in zip(BREAKDOWN, why)}
+        return info
+    row = dict(zip(_EXPORTED + BREAKDOWN, values))
     group = row["group_key"]
     if not isinstance(group, str) or not re.fullmatch(r"grp:[0-9]+", group):
         return None
     if any(type(row[name]) is not int or row[name] < 0 for name in names):
         return None
-    return {"group": group, **{name: row[name] for name in names}}
+    info = {"group": group, **{name: row[name] for name in names}}
+    why = {name: row[name] for name in BREAKDOWN}
+    if any(value is not None for value in why.values()):
+        if any(type(value) is not int or value < 0 for name, value in why.items()
+               if not (name == "pc_stall_ms" and value is None)):
+            return None
+        info["breakdown"] = why
+    return info
 
 
 _HUB = """
@@ -202,6 +235,8 @@ _WARN = {
     "collection_late_cleared": "期間中に収集の遅れからの復帰が記録されています",
     "save_dropped_entered": "期間中に行の破棄が記録されています",
     "save_dropped_cleared": "期間中に行の破棄の終わりが記録されています",
+    "save_late_entered": "期間中に保存の遅れが記録されています",
+    "save_late_cleared": "期間中に保存の遅れからの復帰が記録されています",
     "abnormal_end": "期間中に異常終了が記録されています",
 }
 
@@ -221,7 +256,10 @@ def _layout(conn: sqlite3.Connection) -> tuple[str, str, bool]:
     has_drops = True
     if "group_key" in columns:
         has_drops = "dropped_detail" in columns
-        extra = ", ".join(_EXPORTED) + (", dropped_detail" if has_drops else ", NULL")
+        # 旧い回収には無い列は NULL にする。最後の 1 列は行の破棄か保存の遅れの文。
+        late = [*_EXPORTED, *(name if name in columns else "NULL" for name in BREAKDOWN)]
+        texts = [name for name in ("dropped_detail", "save_late_detail") if name in columns]
+        extra = ", ".join([*late, f"COALESCE({', '.join(texts)}, NULL)" if texts else "NULL"])
         # Hub の出来事の欠けを持ち出さない回収でも、確かめられない。
         has_drops = has_drops and (source != "hub" or "lost_detail" in columns)
     else:
@@ -233,7 +271,7 @@ def events(db: Path, start_ms: int,
            end_ms: int) -> tuple[str, list[tuple[int, str | None, str]], list[str], bool]:
     """初回接続・切断・復帰、収集の遅れと収集の境界を同じ順序で返す。欠けの有無は警告文と分離する。
 
-    収集の遅れの行だけは 4 列目にグループと数値を持つ。取り出せなければ None。
+    収集の遅れの行だけは 4 列目にグループと数値（と内訳）を持つ。取り出せなければ None。
     捨てた行の数は save_until_stop で見る。
     """
     rows = []
@@ -253,7 +291,8 @@ def events(db: Path, start_ms: int,
             elif kind in LATE:
                 if not isinstance(key, str) or not re.fullmatch(r"conn:[0-9]+", key):
                     raise ValueError("出来事の接続キーが不正です")
-                rows.append((timestamp, key, kind, _late_info(kind, tuple(values[:len(_EXPORTED)]))))
+                rows.append((timestamp, key, kind, _late_info(
+                    kind, tuple(values[:len(_EXPORTED) + len(BREAKDOWN)]))))
             elif kind in ("collection_started", "collection_stopped", "abnormal_end"):
                 rows.append((timestamp, None, kind))
             if kind in _WARN and _WARN[kind] not in warnings:
@@ -268,6 +307,7 @@ def save_until_stop(db: Path, start_ms: int, end_ms: int) -> dict:
     停止。止まった後に始まった別の運転は含めない。`Collector::stop` は最後の書き出しに成功した
     ときだけ収集停止を記録する（banto-collect の collector.rs）ので、停止の記録は、その時点で
     未確定の行が無いことの証拠になる。停止の記録なしに次の収集が始まった所があれば確かめられない。
+    同じ範囲の保存の遅れ（save_late_*）も数えるが、行は失われていないので status には使わない。
 
     期間内の停止より後から end_ms までに出来事の欠けがあれば、起動し直しの記録が失われたかも
     しれないので、その停止で打ち切らず、次の記録まで読む。欠けを調べる範囲も、少なくとも
@@ -278,6 +318,8 @@ def save_until_stop(db: Path, start_ms: int, end_ms: int) -> dict:
     stop_seen = -(2**62)  # 最後に止まったと記録された時刻
     unclean = entered = cleared = rows = final = unreadable = failures = recoveries = 0
     carried = 0  # 期間の開始の時点で続いている書き込みの失敗
+    late = late_unreadable = 0
+    late_ms = late_rows = None
     with _open(db) as conn:
         _, query, has_drops = _layout(conn)
         ranges = list(_gap_ranges(conn, end_ms))
@@ -321,6 +363,15 @@ def save_until_stop(db: Path, start_ms: int, end_ms: int) -> dict:
                     final += int(match[2] or 0)
                 else:
                     unreadable += 1
+            elif kind in _SAVE_LATE:
+                late += kind == "save_late_entered"
+                match = (_SAVE_LATE[kind].fullmatch(values[-1])
+                         if isinstance(values[-1], str) else None)
+                if match:
+                    late_ms = max(late_ms or 0, int(match[1]))
+                    late_rows = max(late_rows or 0, int(match[2]))
+                else:
+                    late_unreadable += 1
             elif kind == "append_failure_entered":
                 failures += 1
             elif kind == "append_failure_cleared":
@@ -353,5 +404,9 @@ def save_until_stop(db: Path, start_ms: int, end_ms: int) -> dict:
         "append_failures_open_at_start": carried,
         "append_failures": failures,
         "append_recoveries": recoveries,
+        "save_late": late,
+        "max_save_late_ms": late_ms,
+        "max_save_late_rows": late_rows,
+        "save_late_unreadable": late_unreadable,
         "unconfirmed_reasons": reasons,
     }

@@ -563,6 +563,41 @@ export async function getHubStatus(signal?: AbortSignal): Promise<StatusResponse
 	return fromRawStatus(raw);
 }
 
+/**
+ * 読み始めの遅れの内訳。`plcMs`・`wakeMs`・`otherMs` の合計が遅れ。見張り（何もしない処理）の
+ * 遅れは合計に入らず、同じ時間帯に PC・収集の処理が動けていたかの目印。
+ */
+export interface LateBreakdown {
+	/** 同じ接続の前の読取りの応答を待っていた時間。 */
+	plcMs: number;
+	/** 予定より遅く起きた時間。 */
+	wakeMs: number;
+	otherMs: number;
+	/** `null` は測れなかった。 */
+	pcStallMs: number | null;
+	runtimeStallMs: number;
+}
+
+/** 値の保存の状態（収集全体で 1 つ。収集を始めてからのもの）。 */
+export interface CollectSaveStatus {
+	/** 保存待ちの列にある行。 */
+	queuedRows: number;
+	/** まだ確定していない行（列と書き手の中）。ふだんも 0 とは限らない。 */
+	unsavedRows: number;
+	/** 捨てた行の累計（記録に残らない）。 */
+	droppedRows: number;
+	/** 書き手が断った行の累計（記録に残らない）。 */
+	rejectedRows: number;
+	/** これを超えたら保存の遅れ。 */
+	lateThresholdMs: number;
+	/** 今、保存が終わるのを待っている最も古い行の待ち時間。 */
+	currentWaitMs: number | null;
+	lastSaveMs: number | null;
+	maxSaveMs: number;
+	/** 保存の遅れが始まった回数。 */
+	lateCount: number;
+}
+
 /** `GET /api/collection/timing` のグループ 1 件分。値はその接続の収集を始めてからのもの。 */
 export interface CollectionTimingGroup {
 	groupId: number;
@@ -582,12 +617,19 @@ export interface CollectionTimingGroup {
 	overCount: number;
 	/** 遅れで記録できなかった（欠測にした）回数。 */
 	skipped: number;
+	/** 最大の遅れの内訳。遅れたことが無ければ `null`。 */
+	maxLateBreakdown: LateBreakdown | null;
+	/** 読取りの応答に掛かった時間。まだ読んでいない・読取りをしない接続は `null`。 */
+	lastReadMs: number | null;
+	maxReadMs: number | null;
 }
 
 export interface CollectionTimingResponse {
 	running: boolean;
 	/** 並びはサーバーが決める。 */
 	groups: CollectionTimingGroup[];
+	/** 収集していなければ `null`。 */
+	save: CollectSaveStatus | null;
 }
 
 /** 収集グループごとの収集の遅れ。 */

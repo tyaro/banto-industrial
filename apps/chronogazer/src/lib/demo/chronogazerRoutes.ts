@@ -229,7 +229,7 @@ export function createChronoGazerRoutes(
 		{
 			method: 'GET',
 			path: '/api/collect/timing',
-			handle: () => json({ state: 'notRunning' })
+			handle: () => json({ state: 'notRunning', save: null })
 		},
 		// `/monitor` が最初のグループで読む。
 		{
