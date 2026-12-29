@@ -573,7 +573,8 @@ export interface LateBreakdown {
 	/** 予定より遅く起きた時間。 */
 	wakeMs: number;
 	otherMs: number;
-	pcStallMs: number;
+	/** `null` は測れなかった。 */
+	pcStallMs: number | null;
 	runtimeStallMs: number;
 }
 

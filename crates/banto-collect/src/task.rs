@@ -466,8 +466,8 @@ impl<'a> GroupTimer<'a> {
         }
     }
 
-    /// Something that waited for the data source from `started` until now, and
-    /// so may have held up the next group's read.
+    /// A read that waited for the PLC from `started` until now, and so may have
+    /// held up the next group's read.
     fn note_source(&mut self, started: Instant) -> Duration {
         let now = Instant::now();
         self.spent.add(SpentOn::Plc, started, now);
@@ -498,7 +498,7 @@ impl<'a> GroupTimer<'a> {
         let (mut breakdown, since) = self.spent.split(deadline, mono, due.late_ms);
         if due.late_ms > 0 {
             let (pc, runtime) = self.ctx.stall.longest(since.into_std(), mono.into_std());
-            breakdown.pc_stall_ms = u64::try_from(pc.as_millis()).unwrap_or(u64::MAX);
+            breakdown.pc_stall_ms = pc.map(|pc| u64::try_from(pc.as_millis()).unwrap_or(u64::MAX));
             breakdown.runtime_stall_ms = u64::try_from(runtime.as_millis()).unwrap_or(u64::MAX);
         }
         self.breakdown[i] = breakdown;
@@ -1069,9 +1069,9 @@ pub(crate) async fn run_external_connection(
                             snapshot
                         }
                         _ => {
-                            let started = Instant::now();
+                            // A copy of values held in this process, not an
+                            // answer waited for: not the PLC's time.
                             let snapshot = source.snapshot(&conn_key);
-                            timer.note_source(started);
                             observe_link(&ctx, &conn_key, &snapshot, &mut link, due.tick_ms);
                             &mut taken.insert((generation, due.tick_ms, snapshot)).2
                         }

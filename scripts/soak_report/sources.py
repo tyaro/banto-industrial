@@ -143,8 +143,10 @@ LATE = ("collection_late_entered", "collection_late_cleared")
 _NUM = "([0-9]{1,18})"
 _GROUP = "グループ (grp:[0-9]{1,18}) "
 # 遅れの内訳（banto-collect の schedule.rs の LateBreakdown）。2026-12-29 より前の版の文には無い。
+# PC の見張りは、測れなかったら数値の代わりに「測れず」。breakdown の pc_stall_ms は None にする
+# （0 とは別）。回収は pc_stall_ms の列だけを NULL にする。
 _WHY = (f"PLC の応答待ち {_NUM}ms、起きるのが遅れた {_NUM}ms、そのほか {_NUM}ms。"
-        f"同じ時間帯の見張りの遅れ: PC {_NUM}ms、収集の処理 {_NUM}ms")
+        f"同じ時間帯の見張りの遅れ: PC (?:{_NUM}ms|測れず)、収集の処理 {_NUM}ms")
 BREAKDOWN = ("plc_ms", "wake_ms", "other_ms", "pc_stall_ms", "runtime_stall_ms")
 _DETAIL = {
     "collection_late_entered": (
@@ -192,7 +194,8 @@ def _late_info(kind: str, values: tuple) -> dict | None:
         info = {"group": group, **dict(zip(names, map(int, numbers)))}
         why = numbers[len(names):]
         if why[0] is not None:
-            info["breakdown"] = dict(zip(BREAKDOWN, map(int, why)))
+            info["breakdown"] = {name: None if value is None else int(value)
+                                 for name, value in zip(BREAKDOWN, why)}
         return info
     row = dict(zip(_EXPORTED + BREAKDOWN, values))
     group = row["group_key"]
@@ -203,7 +206,8 @@ def _late_info(kind: str, values: tuple) -> dict | None:
     info = {"group": group, **{name: row[name] for name in names}}
     why = {name: row[name] for name in BREAKDOWN}
     if any(value is not None for value in why.values()):
-        if any(type(value) is not int or value < 0 for value in why.values()):
+        if any(type(value) is not int or value < 0 for name, value in why.items()
+               if not (name == "pc_stall_ms" and value is None)):
             return None
         info["breakdown"] = why
     return info

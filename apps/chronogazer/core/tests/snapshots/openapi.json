@@ -1728,7 +1728,10 @@
           "pcStallMs": {
             "format": "int64",
             "minimum": 0,
-            "type": "integer"
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "plcMs": {
             "format": "int64",

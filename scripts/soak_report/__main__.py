@@ -197,6 +197,8 @@ def markdown(data):
             unclosed = f"未復帰 {'、'.join(map(str, starts))}" if starts else "なし"
         values = {**late, "unclosed": unclosed,
                   **(late["max_late_breakdown"] or dict.fromkeys(sources.BREAKDOWN))}
+        if late["max_late_breakdown"] and values["pc_stall_ms"] is None:
+            values["pc_stall_ms"] = "測れず"
         if missing:
             values = {key: missing if value is None else value for key, value in values.items()}
         table(title + "の回数・時間・大きさ", values, {

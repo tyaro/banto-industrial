@@ -1770,7 +1770,8 @@ mod tests {
         let timing = wait_late(&collector, "grp:2").await;
         let why = assert_adds_up(&timing);
         assert!(why.plc_ms * 2 > timing.max_late_ms, "{timing:?}");
-        assert!(why.pc_stall_ms * 2 < why.plc_ms, "{timing:?}");
+        let pc = why.pc_stall_ms.expect("measured");
+        assert!(pc * 2 < why.plc_ms, "{timing:?}");
         assert!(why.runtime_stall_ms * 2 < why.plc_ms, "{timing:?}");
 
         let slow = collector.timing()["grp:1"].clone();
@@ -1809,7 +1810,8 @@ mod tests {
         let why = assert_adds_up(&timing);
         assert!(why.wake_ms * 2 > timing.max_late_ms, "{timing:?}");
         assert!(why.runtime_stall_ms * 2 > why.wake_ms, "{timing:?}");
-        assert!(why.pc_stall_ms < why.runtime_stall_ms, "{timing:?}");
+        let pc = why.pc_stall_ms.expect("measured");
+        assert!(pc < why.runtime_stall_ms, "{timing:?}");
         collector.stop().await.expect("stop");
     }
 
@@ -1875,6 +1877,8 @@ mod tests {
         struct MockSource {
             snapshot: Mutex<ExternalSnapshot>,
             samples: AtomicUsize,
+            /// How long each sampling takes.
+            delay_ms: std::sync::atomic::AtomicU64,
         }
 
         impl MockSource {
@@ -1882,6 +1886,7 @@ mod tests {
                 Arc::new(Self {
                     snapshot: Mutex::new(snapshot),
                     samples: AtomicUsize::new(0),
+                    delay_ms: Default::default(),
                 })
             }
 
@@ -1907,6 +1912,8 @@ mod tests {
         impl ExternalSource for MockSource {
             fn snapshot(&self, _connection_key: &str) -> ExternalSnapshot {
                 self.samples.fetch_add(1, Ordering::SeqCst);
+                let delay = self.delay_ms.load(Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(delay));
                 self.snapshot.lock().unwrap().clone()
             }
         }
@@ -2130,6 +2137,21 @@ mod tests {
                     )
                 })
                 .collect()
+        }
+
+        /// A push connection's sampling is a copy of values held here, not a
+        /// PLC's answer: what a slow one delays counts as "the rest".
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_slow_sampling_does_not_count_as_waiting_for_the_plc() {
+            let dir = TempDir::new();
+            let source = MockSource::new(ExternalSnapshot::live(held_values()));
+            source.delay_ms.store(800, Ordering::SeqCst);
+            let (collector, _rx, keys) = start(&dir, source).await;
+            let timing = wait_late(&collector, &keys.ext_group).await;
+            let why = assert_adds_up(&timing);
+            assert_eq!(why.plc_ms, 0, "{timing:?}");
+            assert!(why.other_ms >= 500, "{timing:?}");
+            collector.stop().await.expect("stop");
         }
 
         /// The mapping table end to end, and **a steady value stays Good and

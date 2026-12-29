@@ -114,6 +114,9 @@ for product, original in (('hub', p/'settings.sqlite3'), ('chrono', p/'chrono/ev
     assert len(exported) == len(TWO_GROUPS) + len(BAD_DETAILS)
     assert [r[3]['group'] for r in exported[:4]] == ['grp:1','grp:2','grp:2','grp:1'], exported
     assert all(r[3] is None for r in exported[4:]), exported
+    # 「PC 測れず」は回収の後も内訳として読め、0 にはならない。
+    assert exported[1][3]['breakdown']['pc_stall_ms'] is None, exported
+    assert exported[2][3]['breakdown']['pc_stall_ms'] == WORST_WHY[3], exported
     # 集計まで通す。書式外の記録を含む期間は不完全になる。
     def lateness(end):
         args = Namespace(data=out/product/'data', events=out/product/'events.sqlite3',

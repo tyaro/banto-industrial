@@ -28,9 +28,10 @@ ENTERED, CLEARED = "collection_late_entered", "collection_late_cleared"
 
 
 def breakdown(plc, wake, other, pc, runtime):
-    """遅れの内訳。前の 3 つの合計が遅れ。"""
+    """遅れの内訳。前の 3 つの合計が遅れ。pc が None は「測れず」。"""
+    pc = "測れず" if pc is None else f"{pc}ms"
     return (f"PLC の応答待ち {plc}ms、起きるのが遅れた {wake}ms、そのほか {other}ms。"
-            f"同じ時間帯の見張りの遅れ: PC {pc}ms、収集の処理 {runtime}ms")
+            f"同じ時間帯の見張りの遅れ: PC {pc}、収集の処理 {runtime}ms")
 
 
 def entered_detail(group, late_ms, why=None):
@@ -48,7 +49,7 @@ def cleared_detail(group, over, max_ms, skipped, stopping=False, why=None):
 
 # 同じ接続の 2 グループが、始まりと逆の順に復帰する。最長の継続は grp:1 の 200 ms。
 # grp:2 だけ内訳のある書式。
-FIRST_WHY, WORST_WHY = (600, 90, 10, 0, 31), (30, 850, 20, 840, 870)
+FIRST_WHY, WORST_WHY = (600, 90, 10, None, 31), (30, 850, 20, 840, 870)
 TWO_GROUPS = [
     (1700, "conn:1", ENTERED, entered_detail("grp:1", 600)),
     (1710, "conn:1", ENTERED, entered_detail("grp:2", 700, FIRST_WHY)),
@@ -166,6 +167,7 @@ BAD_DETAILS = [
     (ENTERED, entered_detail("grp:1", 600, FIRST_WHY) + "SECRET"),
     (ENTERED, entered_detail("grp:1", 600, (600, "SECRET", 0, 0, 0))),
     (ENTERED, entered_detail("grp:1", 600, (600, 0, 0, 0, "SECRET"))),
+    (ENTERED, entered_detail("grp:1", 600, FIRST_WHY).replace("測れず", "測れずms")),
     (ENTERED, entered_detail("grp:1", 600) + "。最大のときの内訳: " + breakdown(*FIRST_WHY)),
     (CLEARED, cleared_detail("grp:1", 1, 2, 3, why=(1, 1, 0, "", 0))),
     (CLEARED, cleared_detail("grp:1", 1, 2, 3, why=FIRST_WHY).replace("。最大の", "SECRET。最大の")),
