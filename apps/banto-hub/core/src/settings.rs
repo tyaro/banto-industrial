@@ -674,9 +674,16 @@ impl HubSettingsExt for SettingsService {
 /// 足さない）。読み方が後の有効化で変わらないよう、Hub の起動で
 /// [`HubSettingsExt::fix_opcua_endpoints`] が保存する。
 pub async fn read_opcua_config(pool: &SqlitePool) -> Result<OpcUaSettings, BantoError> {
+    read_opcua_config_with(pool).await
+}
+
+/// [`read_opcua_config`] の本体。トランザクションの中でも読めるように executor を受ける。
+async fn read_opcua_config_with<'e>(
+    executor: impl sqlx::SqliteExecutor<'e>,
+) -> Result<OpcUaSettings, BantoError> {
     let rows: Vec<(String, String)> =
         sqlx::query_as("SELECT key, value FROM settings WHERE key LIKE 'opcua.%'")
-            .fetch_all(pool)
+            .fetch_all(executor)
             .await
             .map_err(banto_storage::storage_error)?;
     let mut stored: HashMap<String, String> = rows.into_iter().collect();
@@ -702,6 +709,35 @@ pub async fn read_opcua_config(pool: &SqlitePool) -> Result<OpcUaSettings, Banto
         sign_only_endpoint: endpoint(sign_only, !before_update && defaults.sign_only_endpoint),
         plain_endpoint: endpoint(plain, before_update || defaults.plain_endpoint),
     })
+}
+
+/// 呼ぶ側のトランザクションで OPC UA を無効にし、無効にする前の設定を返す
+/// （[`crate::opcua_disable`]）。
+///
+/// `enabled` だけを偽にすると、選択の 3 キーが無い DB は次に「暗号化だけ」と読まれて変わる
+/// （[`read_opcua_config`]）。無い選択キーは、無効にする前の読み方で一緒に保存する
+/// （あるキーは書き換えない）。
+pub(crate) async fn disable_opcua_on(
+    conn: &mut sqlx::SqliteConnection,
+) -> Result<OpcUaSettings, BantoError> {
+    let previous = read_opcua_config_with(&mut *conn).await?;
+    for (key, value) in opcua_endpoint_pairs(&previous) {
+        sqlx::query("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING")
+            .bind(key)
+            .bind(value)
+            .execute(&mut *conn)
+            .await
+            .map_err(banto_storage::storage_error)?;
+    }
+    sqlx::query(
+        "INSERT INTO settings (key, value) VALUES (?, 'false') \
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    )
+    .bind(KEY_OPCUA_ENABLED)
+    .execute(&mut *conn)
+    .await
+    .map_err(banto_storage::storage_error)?;
+    Ok(previous)
 }
 
 /// OPC UA のエンドポイントの選択の、保存するキーと値。

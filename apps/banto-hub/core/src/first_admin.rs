@@ -78,27 +78,9 @@ pub async fn create_admin_and_lock_down_on(
         .execute(&mut *tx)
         .await
         .map_err(banto_storage::storage_error)?;
-    // 組み込みの行は `kind` で引く（名前では引かない）。無い DB（直に書き換えた DB）は
-    // ここでは直さない。行は id なしで残り、次の起動の検査がその DB を断る。
-    let builtin_admin_id: Option<i64> =
-        sqlx::query_scalar("SELECT id FROM users WHERE kind = 'builtin' ORDER BY id LIMIT 1")
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(banto_storage::storage_error)?;
+    let builtin_admin_id = builtin_admin_id(&mut tx).await?;
     let entity_id = user.id.to_string();
-    let entry = |action: &'static str, resource: &'static str| AuditEntry {
-        actor_username: Some(BUILTIN_ADMIN_USERNAME),
-        actor_id: builtin_admin_id,
-        actor_uid: None,
-        actor_role: Some(Role::Admin.as_str()),
-        actor_kind: Some(ACTOR_KIND_CLI),
-        action,
-        resource,
-        entity_id: None,
-        detail: None,
-        origin: ORIGIN_CLI,
-        result: "ok",
-    };
+    let entry = |action, resource| cli_audit_entry(builtin_admin_id, action, resource);
     crate::audit::record_on_sqlite(
         &mut tx,
         &AuditEntry {
@@ -121,6 +103,62 @@ pub async fn create_admin_and_lock_down_on(
     Ok(CreatedAdmin { user })
 }
 
+/// 組み込みの `admin` の行の id。`kind` で引く（名前では引かない）。無い DB（直に書き換えた
+/// DB）はここでは直さない。監査の行は id なしで残り、次の起動の検査がその DB を断る。
+pub(crate) async fn builtin_admin_id(
+    conn: &mut sqlx::SqliteConnection,
+) -> Result<Option<i64>, BantoError> {
+    sqlx::query_scalar("SELECT id FROM users WHERE kind = 'builtin' ORDER BY id LIMIT 1")
+        .fetch_optional(conn)
+        .await
+        .map_err(banto_storage::storage_error)
+}
+
+/// CLI の操作の監査の行（組み込みの `admin` が行った操作として）。`entity_id` と
+/// `detail` は呼ぶ側が足す。
+pub(crate) fn cli_audit_entry(
+    builtin_admin_id: Option<i64>,
+    action: &'static str,
+    resource: &'static str,
+) -> AuditEntry<'static> {
+    AuditEntry {
+        actor_username: Some(BUILTIN_ADMIN_USERNAME),
+        actor_id: builtin_admin_id,
+        actor_uid: None,
+        actor_role: Some(Role::Admin.as_str()),
+        actor_kind: Some(ACTOR_KIND_CLI),
+        action,
+        resource,
+        entity_id: None,
+        detail: None,
+        origin: ORIGIN_CLI,
+        result: "ok",
+    }
+}
+
+/// 停止中の Hub の DB を書き換える CLI が、起動と同じ profile の排他を取る
+/// （`config.skip_profile_lock` でなければ）。Hub が動いていれば取れないので失敗する。
+pub(crate) fn lock_profile_for_cli(
+    config: &crate::runtime::HubConfig,
+) -> Result<Option<crate::profile_lock::ProfileLockGuard>, BantoError> {
+    if config.skip_profile_lock {
+        return Ok(None);
+    }
+    // 起動（`HubRuntime::start`）と同じ root の解き方（同じ関数）。`config` は起動と
+    // 同じ `build_hub_config_from_env` で組む（bin）。
+    let root = crate::profile_paths::resolve_hub_root_from_env();
+    let paths = crate::profile_paths::resolve_profile_paths(&root, &config.profile_id)
+        .map_err(|err| BantoError::Other(format!("profile の場所を決められません: {err}")))?;
+    crate::profile_lock::try_acquire_profile_lock(&paths, config.host_kind)
+        .map(Some)
+        .map_err(|err| {
+            BantoError::Other(format!(
+                "Hub の profile を使えません（Hub・サービスが動いているなら止めてから、\
+                 もう一度実行してください）。何も変更していません: {err}"
+            ))
+        })
+}
+
 /// CLI の `create-admin` の本体（`banto-hub` の bin が引数とパスワードを読んでから呼ぶ）。
 ///
 /// 1. 起動と同じ profile の排他を取る（`config.skip_profile_lock` でなければ）。Hub が動いて
@@ -133,25 +171,7 @@ pub async fn run_create_admin(
     config: &crate::runtime::HubConfig,
     admin: NewAdmin<'_>,
 ) -> Result<CreatedAdmin, BantoError> {
-    let _lock = if config.skip_profile_lock {
-        None
-    } else {
-        // 起動（`HubRuntime::start`）と同じ root の解き方（同じ関数）。`config` は起動と
-        // 同じ `build_hub_config_from_env` で組む（bin の `create_admin`）。
-        let root = crate::profile_paths::resolve_hub_root_from_env();
-        let paths = crate::profile_paths::resolve_profile_paths(&root, &config.profile_id)
-            .map_err(|err| BantoError::Other(format!("profile の場所を決められません: {err}")))?;
-        Some(
-            crate::profile_lock::try_acquire_profile_lock(&paths, config.host_kind).map_err(
-                |err| {
-                    BantoError::Other(format!(
-                        "Hub の profile を使えません（Hub・サービスが動いているなら止めてから、\
-                         もう一度実行してください）。何も変更していません: {err}"
-                    ))
-                },
-            )?,
-        )
-    };
+    let _lock = lock_profile_for_cli(config)?;
     let pool = crate::db::init_db_with_registry(&config.db_path, &config.drivers.registry)
         .await
         .map_err(BantoError::from)?;
