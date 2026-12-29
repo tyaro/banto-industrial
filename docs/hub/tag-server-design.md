@@ -1270,7 +1270,7 @@ API キーの名前、パスワードにキーの文字列を入れると照合�
 **banto-opcua v0.3.4（2026-11-26、#1332）**: v0.3 で既定のエンドポイントが署名・暗号化のものだけになり、
 SecurityPolicy None / Anonymous は `ServerConfig::with_none_endpoint(true)` を付けたときだけ開く。
 Hub は当時、None のエンドポイントだけを開いていた（2026-12-28 から上のとおり設定で選ぶ）。
-async-opcua は banto-opcua の固定（2026-12-28 の v0.4.0 では fork の `87b1280`）にそろえ、`rsa` は 0.10 に上がった。RUSTSEC-2023-0071（rsa 0.9 の
+async-opcua は banto-opcua の固定（2026-12-29 の v0.4.1 でも fork の `87b1280`）にそろえ、`rsa` は 0.10 に上がった。RUSTSEC-2023-0071（rsa 0.9 の
 タイミングサイドチャネル）は木から消えたので、`deny.toml` の期限付きの除外は外した。
 async-opcua の固定の根拠は [banto-opcua ADR-0001](https://github.com/tyaro/banto-opcua/blob/42328ea2698979472241645b4cab2f8e3ee1d5a5/docs/adr/0001-async-opcua-base.md) に記録する。
 

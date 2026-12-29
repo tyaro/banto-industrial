@@ -12,8 +12,10 @@ use axum::body::Body;
 use axum::http::Request as HttpRequest;
 use banto_opcua_client::{ConnectedClient, Error as ClientError, OpcUaClient};
 use banto_opcua_server::model::MessageSecurityMode::{self, Sign, SignAndEncrypt};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tower::ServiceExt;
+use tracing::{field, span, Event, Level, Metadata, Subscriber};
 
 struct Key {
     id: i64,
@@ -540,7 +542,8 @@ const LOGGED_NAME: &str = "dummy-name-7c1f-from-the-peer";
 const LOGGED_KEY: &str = "bh_dummy7c1_dummy-key-from-the-peer";
 
 /// 断った相手が送った名前とキーは、Hub のログに出ない。ログの向け先はプロセスに 1 つなので、
-/// 断るのは子プロセス（下の試験）で行う。tracing の行は見ない（土台の `banto-opcua` で直す）。
+/// 断るのは子プロセス（下の試験）で行う。本物の Hub は tracing の受け手を入れないので、土台の
+/// 行はどこにも出ない。受け手を足しても出ないように、子プロセスでは [`PrintTracing`] で出させて見る。
 #[test]
 fn refused_names_and_keys_do_not_reach_the_hub_log() {
     let dir = crate::test_support::TempDir::new("opcua-keys-log");
@@ -566,10 +569,47 @@ fn refused_names_and_keys_do_not_reach_the_hub_log() {
         logged.contains("断った記録を監査に書けません"),
         "ログを捕まえていない: {logged}"
     );
+    assert!(
+        printed.contains("OPC UA の利用者の照合で断りました"),
+        "土台の行を捕まえていない: {printed}"
+    );
     for secret in [LOGGED_NAME, LOGGED_KEY] {
         assert!(!logged.contains(secret), "{logged}");
         assert!(!printed.contains(secret), "{printed}");
     }
+}
+
+/// info 以上の tracing の行と span の欄を、target を問わず標準出力へ出す。
+struct PrintTracing(AtomicU64);
+
+struct PrintFields;
+
+impl field::Visit for PrintFields {
+    fn record_debug(&mut self, field: &field::Field, value: &dyn std::fmt::Debug) {
+        print!("{}={value:?};", field.name());
+    }
+}
+
+impl Subscriber for PrintTracing {
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        *metadata.level() <= Level::INFO
+    }
+    fn new_span(&self, attributes: &span::Attributes<'_>) -> span::Id {
+        attributes.record(&mut PrintFields);
+        println!();
+        span::Id::from_u64(self.0.fetch_add(1, Ordering::Relaxed) + 1)
+    }
+    fn record(&self, _: &span::Id, values: &span::Record<'_>) {
+        values.record(&mut PrintFields);
+        println!();
+    }
+    fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+    fn event(&self, event: &Event<'_>) {
+        event.record(&mut PrintFields);
+        println!();
+    }
+    fn enter(&self, _: &span::Id) {}
+    fn exit(&self, _: &span::Id) {}
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -578,6 +618,7 @@ async fn refusals_in_a_child_process() {
     let Some(log) = std::env::var_os(LOG_CHILD) else {
         return;
     };
+    tracing::subscriber::set_global_default(PrintTracing(AtomicU64::new(0))).unwrap();
     crate::hub_log::enable_service_log_file(std::path::Path::new(&log)).unwrap();
     let rig = Rig::new("opcua-keys-log-child").await;
     rig.env
