@@ -1197,6 +1197,7 @@ dependencies = [
  "tonic-prost",
  "tonic-prost-build",
  "tower",
+ "tracing",
  "utoipa",
  "utoipa-swagger-ui",
  "windows-sys 0.101.0",
@@ -1407,8 +1408,8 @@ dependencies = [
 
 [[package]]
 name = "banto-opcua-client"
-version = "0.4.0"
-source = "git+https://github.com/tyaro/banto-opcua?tag=v0.4.0#eeb4caf1e988938309f5f954242150bf49886a4d"
+version = "0.4.1"
+source = "git+https://github.com/tyaro/banto-opcua?tag=v0.4.1#fc131d59a7208beb785f2f25caffeedd8d1ff7c8"
 dependencies = [
  "async-opcua",
  "banto-opcua-core",
@@ -1421,13 +1422,13 @@ dependencies = [
 
 [[package]]
 name = "banto-opcua-core"
-version = "0.4.0"
-source = "git+https://github.com/tyaro/banto-opcua?tag=v0.4.0#eeb4caf1e988938309f5f954242150bf49886a4d"
+version = "0.4.1"
+source = "git+https://github.com/tyaro/banto-opcua?tag=v0.4.1#fc131d59a7208beb785f2f25caffeedd8d1ff7c8"
 
 [[package]]
 name = "banto-opcua-pki"
-version = "0.4.0"
-source = "git+https://github.com/tyaro/banto-opcua?tag=v0.4.0#eeb4caf1e988938309f5f954242150bf49886a4d"
+version = "0.4.1"
+source = "git+https://github.com/tyaro/banto-opcua?tag=v0.4.1#fc131d59a7208beb785f2f25caffeedd8d1ff7c8"
 dependencies = [
  "async-opcua",
  "banto-opcua-core",
@@ -1437,8 +1438,8 @@ dependencies = [
 
 [[package]]
 name = "banto-opcua-server"
-version = "0.4.0"
-source = "git+https://github.com/tyaro/banto-opcua?tag=v0.4.0#eeb4caf1e988938309f5f954242150bf49886a4d"
+version = "0.4.1"
+source = "git+https://github.com/tyaro/banto-opcua?tag=v0.4.1#fc131d59a7208beb785f2f25caffeedd8d1ff7c8"
 dependencies = [
  "async-opcua",
  "async-trait",
