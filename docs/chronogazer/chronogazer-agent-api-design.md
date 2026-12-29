@@ -156,7 +156,7 @@ HUB の `apps/banto-hub/core/src/mcp.rs` から骨組みを移す。
 | `start_collection` / `stop_collection` / `restart_collection`                                       | config   | 収集の操作                                 |
 
 - 削除は `confirm: true` を要する（HUB の T21 と同じ）。
-- 今の ChronoGazer は、設定を変えても収集へ自動では反映せず、`restart` で反映する。ツールも同じにし、収集が読む設定（接続先・収集グループ・記録項目・しきい値）を変えるツールの結果に `restartRequired: true` を付ける。エージェントは `restart_collection` を呼んで反映する。表示グループは表示のための設定で収集は読まないので付けない。
+- 今の ChronoGazer は、設定を変えても収集へ自動では反映せず、`restart` で反映する。（2026-12-30 決定・未実装: しきい値だけは収集を止めずに反映する。`set_threshold` の入力は段の並びに替え、前の 4 つの欄の形は断る。結果は `restartRequired: true` を常に付けるのでなく、「反映済み」「再起動待ち」「反映できなかった」を返し、`restartRequired` は再起動待ちのときだけ `true` にする。[trend-design.md](trend-design.md) §9.3）ツールも同じにし、収集が読む設定（接続先・収集グループ・記録項目・しきい値）を変えるツールの結果に `restartRequired: true` を付ける。エージェントは `restart_collection` を呼んで反映する。表示グループは表示のための設定で収集は読まないので付けない。
 - 履歴（`/api/collect/history`）・イベントは初めは入れない（量が大きく、エージェントの設定の用途から外れる）。要るようになったら足す。
 - 改善案 §4 の一括保存を作るときは、同じ処理を呼ぶツールを足す。
   - 2026-11-18（#1179 PR5）: ツールは足さず、`create_display_group`・`update_display_group` をその一括保存にした（REST の表示グループの作成・更新と同じ処理）。ペンは `tagId` か `hubTag` のどちらか一つで、未登録の Hub のタグは `hubTagGroup` へ登録する。登録があったときだけ結果に `restartRequired: true` を付ける。詳細は改善案 §4。
