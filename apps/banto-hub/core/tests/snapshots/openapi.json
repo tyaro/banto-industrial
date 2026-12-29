@@ -2528,7 +2528,7 @@
         "type": "object"
       },
       "OpcUaConnectionEvent": {
-        "description": "接続（セッション）を受け付けた・断った記録の 1 件。相手の証明書で断ったものは含まない。",
+        "description": "接続（セッション）を受け付けた・断った記録の 1 件。相手の証明書で断ったものは含まない。\n利用者名を受け付けない今は、利用者名で断ったものも含まない（async-opcua が、土台の記録より手前で断る）。",
         "properties": {
           "at": {
             "description": "記録した時刻（UNIX ミリ秒）。",
