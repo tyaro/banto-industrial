@@ -19,6 +19,8 @@
 	let log = $state.raw<ConnectionLog | null>(null);
 	let readAt: number | null = $state(null);
 	let error: string | null = $state(null);
+	/** 一覧が今のものか。隠れて戻った直後などは `false`。 */
+	let current = $state(false);
 	let all = $state(false);
 
 	const shown = $derived(log ? (all ? log.events : log.events.slice(0, FIRST_SHOWN)) : []);
@@ -30,7 +32,8 @@
 			readAt = Date.now();
 			error = null;
 		},
-		onError: (message) => (error = message)
+		onError: (message) => (error = message),
+		onCurrent: (value) => (current = value)
 	});
 
 	$effect(() => feed.follow(document));
@@ -43,7 +46,8 @@
 <div class="connections" role="group" aria-labelledby="{uid}-title" data-testid="opcua-connections">
 	<h3 id="{uid}-title">直近の接続</h3>
 	<p class="note">
-		受け付けた時刻だけで、いまつながっているかは分かりません。直近 {log?.capacity ?? 256}
+		受け付けた時刻だけで、いまつながっているかは分かりません。接続がすべて切れたかの判定には使えません。直近
+		{log?.capacity ?? 256}
 		件までで、OPC UA が起動し直すと消えます。
 	</p>
 	<p class="note">
@@ -56,6 +60,8 @@
 					readAt
 				)} の内容）{/if}
 		</p>
+	{:else if log && !current && readAt !== null}
+		<p class="note">読み直しています。下の記録は {when(readAt)} の内容です。</p>
 	{/if}
 
 	{#if log}

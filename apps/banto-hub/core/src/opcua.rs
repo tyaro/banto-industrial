@@ -125,6 +125,19 @@ pub enum OpcUaState {
     Failed,
 }
 
+/// 接続の記録（`GET /api/opcua-connections`）だけの状態。停止を待つ間は前の接続がまだ
+/// 切れていないことがあるので、[`OpcUaState::Stopped`] と分ける。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ConnectionLogState {
+    Stopped,
+    Starting,
+    Running,
+    /// サーバーを外して、停止が終わるのを待っている。
+    Stopping,
+    Failed,
+}
+
 /// `GET /api/opcua-status` の本文（#634）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -548,13 +561,15 @@ impl OpcUaPublisher {
 
     /// 今の状態と、動いているサーバーが持つ接続の記録（古い順）。起動・停止を待たない。
     /// 記録はサーバーと一緒に消えるので、動いていなければ空。
-    pub(crate) fn security_events(&self) -> (OpcUaState, Vec<SecurityEvent>) {
+    pub(crate) fn security_events(&self) -> (ConnectionLogState, Vec<SecurityEvent>) {
         let server = self.server.read().unwrap_or_else(PoisonError::into_inner);
         match (server.as_ref(), self.status.borrow().state) {
-            (Some(server), _) => (OpcUaState::Running, server.security_events()),
+            (Some(server), _) => (ConnectionLogState::Running, server.security_events()),
             // 止めている途中。状態の書き換えは停止が終わってからなので、まだ `Running` と出る。
-            (None, OpcUaState::Running) => (OpcUaState::Stopped, Vec::new()),
-            (None, state) => (state, Vec::new()),
+            (None, OpcUaState::Running) => (ConnectionLogState::Stopping, Vec::new()),
+            (None, OpcUaState::Stopped) => (ConnectionLogState::Stopped, Vec::new()),
+            (None, OpcUaState::Starting) => (ConnectionLogState::Starting, Vec::new()),
+            (None, OpcUaState::Failed) => (ConnectionLogState::Failed, Vec::new()),
         }
     }
 
@@ -2785,20 +2800,30 @@ pub(crate) mod tests {
         wait_state(&publisher, OpcUaState::Running).await;
         let mut stalled = stalled_peer(port).await;
 
-        assert_eq!(publisher.security_events().0, OpcUaState::Running);
+        assert_eq!(publisher.security_events().0, ConnectionLogState::Running);
         let started = std::time::Instant::now();
-        // 停止を待つ間も、接続の記録は待たずに返り、動いていないことが分かる。
+        // 停止を待つ間も、接続の記録は待たずに返り、停止の途中だと分かる。
         let while_stopping = async {
-            while publisher.security_events().0 == OpcUaState::Running {
+            while publisher.security_events().0 == ConnectionLogState::Running {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             let locked = publisher.inner.try_lock().is_err();
-            (locked, publisher.security_events())
+            let first = publisher.security_events();
+            // 停止が終わるまで、一度も `Stopped` と言わない。
+            loop {
+                let state = publisher.security_events().0;
+                assert_ne!(state, ConnectionLogState::Stopped);
+                if state != ConnectionLogState::Stopping {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            (locked, first)
         };
         let restart = async { (publisher.restart().await, started.elapsed()) };
         let ((generation, elapsed), stopping) = tokio::join!(restart, while_stopping);
         assert!(generation.is_some());
-        assert_eq!(stopping, (true, (OpcUaState::Stopped, Vec::new())));
+        assert_eq!(stopping, (true, (ConnectionLogState::Stopping, Vec::new())));
         // 上限まで待ったのは、送信が詰まっていた印。
         assert!(
             elapsed >= STOP_LIMIT && elapsed < STOP_LIMIT * 3,
@@ -2815,7 +2840,28 @@ pub(crate) mod tests {
             .wait_restart(generation, Duration::from_secs(60))
             .await;
         assert_eq!(restarted, (OpcUaRestartResult::Running, None));
+
+        // 設定で無効にするときも、停止を待ち終えてから `Stopped` になる。
+        let _stalled = stalled_peer(port).await;
+        let started = std::time::Instant::now();
+        let watch = async {
+            loop {
+                match publisher.security_events().0 {
+                    ConnectionLogState::Stopped => break started.elapsed(),
+                    ConnectionLogState::Running | ConnectionLogState::Stopping => {}
+                    state => panic!("{state:?}"),
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let disabled = OpcUaSettings {
+            enabled: false,
+            ..enabled(port)
+        };
+        let ((), elapsed) = tokio::join!(publisher.apply(&disabled), watch);
+        assert!(elapsed >= STOP_LIMIT, "{elapsed:?}");
         publisher.shutdown().await;
+        assert_eq!(publisher.security_events().0, ConnectionLogState::Stopped);
         assert_eq!(publisher.restart().await, None, "終了の後は起動しない");
     }
 

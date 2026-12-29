@@ -8,6 +8,8 @@
 import { readAdminList } from './opcuaAdminFeed';
 import type { OpcUaState } from './opcuaSettingsAdmin';
 
+export type ConnectionLogState = OpcUaState | 'stopping';
+
 export interface ConnectionEvent {
 	at: number;
 	outcome: 'accepted' | 'rejected' | 'unknown';
@@ -20,8 +22,8 @@ export interface ConnectionEvent {
 }
 
 export interface ConnectionLog {
-	/** `running` でなければ記録は無い。 */
-	state: OpcUaState;
+	/** `running` でなければ記録は無い。`stopping` は停止を待つ途中。 */
+	state: ConnectionLogState;
 	capacity: number;
 	/** 新しい順。 */
 	events: ConnectionEvent[];
@@ -31,18 +33,37 @@ export interface ConnectionLog {
 export const FIRST_SHOWN = 20;
 
 export function readConnectionLog(signal?: AbortSignal): Promise<ConnectionLog> {
-	return readAdminList<ConnectionLog>(
-		'/api/opcua-connections',
-		(body) => Array.isArray(body.events),
-		signal
+	return readAdminList<ConnectionLog>('/api/opcua-connections', isConnectionLog, signal);
+}
+
+/** 描画で例外にならない形か。日付にできない時刻は `toISOString` が例外を投げる。 */
+function isConnectionLog(body: Partial<ConnectionLog>): boolean {
+	return (
+		typeof body.state === 'string' &&
+		Array.isArray(body.events) &&
+		body.events.every(
+			(event: Partial<ConnectionEvent> | null) =>
+				typeof event?.at === 'number' &&
+				!Number.isNaN(new Date(event.at).getTime()) &&
+				[event.outcome, event.kind, event.securityPolicy, event.securityMode].every(
+					(value) => typeof value === 'string'
+				)
+		)
 	);
 }
 
 /** 記録が 1 件も無いときの文。 */
-export function emptyLogNote(state: OpcUaState): string {
-	return state === 'running'
-		? 'OPC UA が起動してから、記録した接続はありません。'
-		: 'OPC UA が動いていないので、記録はありません。';
+export function emptyLogNote(state: ConnectionLogState): string {
+	switch (state) {
+		case 'running':
+			return 'OPC UA が起動してから、記録した接続はありません。';
+		case 'starting':
+			return 'OPC UA の起動の途中なので、まだ記録はありません。';
+		case 'stopping':
+			return 'OPC UA を止めている途中なので、記録は読めません。';
+		default:
+			return 'OPC UA が動いていないので、記録はありません。';
+	}
 }
 
 export function outcomeLabel(outcome: ConnectionEvent['outcome']): string {

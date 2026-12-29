@@ -10,7 +10,7 @@
 use axum::http::header;
 
 use super::{get, Arc, IntoResponse, Json, Response, Router, State};
-use crate::opcua::{OpcUaPublisher, OpcUaState};
+use crate::opcua::{ConnectionLogState, OpcUaPublisher};
 use banto_opcua_server::model::UserRejection;
 use banto_opcua_server::{SecurityEvent, SecurityEventKind};
 use serde::Serialize;
@@ -27,9 +27,10 @@ const CAPACITY: usize = 256;
 #[derive(Debug, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 struct OpcUaConnectionsResponse {
-    /// 今の状態（`stopped`・`starting`・`running`・`failed`）。`running` でなければ記録は無い。
-    #[schema(value_type = String)]
-    state: OpcUaState,
+    /// 今の状態（`stopped`・`starting`・`running`・`stopping`・`failed`）。`running` でなければ
+    /// 記録は無い。`stopping` は停止を待っている途中で、記録はもう読めないが、前の接続が
+    /// 切れたことはまだ確かめていない。
+    state: ConnectionLogState,
     /// 残す件数の上限。超えたら古いものから捨てる。
     capacity: usize,
     /// 新しい順。

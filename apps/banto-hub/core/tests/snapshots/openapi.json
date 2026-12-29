@@ -652,6 +652,17 @@
         ],
         "type": "object"
       },
+      "ConnectionLogState": {
+        "description": "接続の記録（`GET /api/opcua-connections`）だけの状態。停止を待つ間は前の接続がまだ\n切れていないことがあるので、[`OpcUaState::Stopped`] と分ける。",
+        "enum": [
+          "stopped",
+          "starting",
+          "running",
+          "stopping",
+          "failed"
+        ],
+        "type": "string"
+      },
       "ConnectionStatusEntry": {
         "description": "`GET /api/v1/status` の `connections` 配列1件分。",
         "properties": {
@@ -2584,8 +2595,8 @@
             "type": "array"
           },
           "state": {
-            "description": "今の状態（`stopped`・`starting`・`running`・`failed`）。`running` でなければ記録は無い。",
-            "type": "string"
+            "$ref": "#/components/schemas/ConnectionLogState",
+            "description": "今の状態（`stopped`・`starting`・`running`・`stopping`・`failed`）。`running` でなければ\n記録は無い。`stopping` は停止を待っている途中で、記録はもう読めないが、前の接続が\n切れたことはまだ確かめていない。"
           }
         },
         "required": [

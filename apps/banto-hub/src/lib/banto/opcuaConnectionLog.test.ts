@@ -75,8 +75,10 @@ describe('表示', () => {
 
 	it('動いていないときと、接続が無かったときを分ける', () => {
 		expect(emptyLogNote('running')).not.toContain('動いていない');
-		for (const state of ['stopped', 'starting', 'failed'] as const)
+		for (const state of ['stopped', 'failed'] as const)
 			expect(emptyLogNote(state)).toContain('動いていない');
+		expect(emptyLogNote('starting')).toContain('起動の途中');
+		expect(emptyLogNote('stopping')).toContain('止めている途中');
 	});
 });
 
@@ -88,6 +90,20 @@ describe('読み込み', () => {
 		expect(mock.mock.calls[0][0]).toBe('/api/opcua-connections');
 		expect(mock.mock.calls[0][1]!.cache).toBe('no-store');
 		respond(200, {});
+		await expect(readConnectionLog()).rejects.toThrow('読めません');
+		for (const bad of [
+			null,
+			{ ...event(), at: '0' },
+			{ ...event(), at: 9e15 },
+			{ ...event(), outcome: 1 },
+			{ ...event(), kind: null },
+			{ ...event(), securityPolicy: undefined },
+			{ ...event(), securityMode: {} }
+		]) {
+			respond(200, { ...log, events: [event(), bad] });
+			await expect(readConnectionLog()).rejects.toThrow('読めません');
+		}
+		respond(200, { ...log, state: undefined });
 		await expect(readConnectionLog()).rejects.toThrow('読めません');
 		respond(403, { kind: 'forbidden', message: '権限がありません' });
 		await expect(readConnectionLog()).rejects.toThrow('権限がありません');
