@@ -37,6 +37,9 @@ vi.mock('@banto/admin-core', async (importOriginal) => ({
 vi.mock('./loopbackTokenPurge', () => purge);
 vi.mock('#lib/demo/index.js', () => demo);
 
+// 試験ごとに `setup.ts` とその先を全部読み込み直すので、PC が混んでいると既定の 5 秒を超える。
+vi.setConfig({ testTimeout: 30_000 });
+
 async function loadSetup() {
 	const setup = await import('./setup');
 	// 失敗の経路の reject は各試験が見る。

@@ -14,8 +14,8 @@ banto-industrial のリリースノート。日付は JST。バージョンは [
 追加
 
 - 「収集の遅れ」の出来事に、遅れの内訳（PLC の応答待ち・起きるのが遅れた分・そのほか）と、同じ時間帯に PC・収集の処理が動けなかった時間を残します。PLC の側と PC の側のどちらを疑うかの目印です。PC の側を測れなかったときは「PC 測れず」（API の `pcStallMs` は null）です。
-- 値の保存に 1.5 秒を超えて掛かると、出来事に「保存の遅れ」を残します（`save_late_entered`・`save_late_cleared`。`GET /api/v1/events` の `kind` が 2 つ増えます）。記録は遅れて保存され、欠けません。
-- Hub の `GET /api/collection/timing` と ChronoGazer の `GET /api/collect/timing` に、最大の遅れの内訳（`maxLateBreakdown`）、読取りの応答時間（`lastReadMs`・`maxReadMs`）、値の保存の状態（`save`）を足しました。画面にはまだ出ません（[設計](docs/crates/banto-collect-save-queue-design.md)）。
+- 値の保存に 1.5 秒を超えて掛かると、出来事に「保存の遅れ」を残します（`save_late_entered`・`save_late_cleared`。`GET /api/v1/events` の `kind` が 2 つ増えます）。行は保存できるまで保存待ちに残ります。保存の遅れだけでは行を失いませんが、記録に欠けが無いことは、捨てた行・断られた行と欠測を別に見て確かめます。
+- Hub の `GET /api/collection/timing` と ChronoGazer の `GET /api/collect/timing` に、最大の遅れの内訳（`maxLateBreakdown`）、読取りの応答時間（`lastReadMs`・`maxReadMs`）、値の保存の状態（`save`）を足しました（[設計](docs/crates/banto-collect-save-queue-design.md)）。
 - Hub の「状態」と ChronoGazer の「設定 → 収集」の「収集の遅れ」に、最大の応答時間の列、最大の遅れの内訳と手がかり、「値の保存」（未確定の行・最大の保存時間・捨てた行と断られた行）を出します。幅が狭いときは、表を横にスクロールします。
 
 ### Hub
