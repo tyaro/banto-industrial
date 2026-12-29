@@ -1,12 +1,23 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
 	isLanExposure,
-	opcUaEndpointNote,
+	opcUaCertificateMayChange,
+	opcUaNextSavedDoubt,
+	opcUaPlainLanNotice,
 	opcUaPlainLanWarning,
+	opcUaSaveConfirmReasons,
 	opcUaStatusPill,
+	opcUaSwitchHint,
 	validateOpcUaSettings
 } from './opcuaSettingsForm';
-import type { OpcUaSettings } from './opcuaSettingsAdmin';
+import {
+	OpcUaSaveUnconfirmedError,
+	OpcUaSettingsChangedError,
+	type OpcUaSettings
+} from './opcuaSettingsAdmin';
+
+// 結果の型を借りるだけなので、読み込み時に接続を始める setup は差し替える。
+vi.mock('./setup', () => ({ CSRF_HEADER: {} }));
 
 const defaults: OpcUaSettings = {
 	enabled: false,
@@ -76,19 +87,6 @@ describe('OPC UA 設定フォーム', () => {
 		expect(validateOpcUaSettings({ ...closed, signOnlyEndpoint: true })).toContain('署名だけ');
 	});
 
-	it('説明は今の選択に合わせる（#1017）', () => {
-		const secure = opcUaEndpointNote(defaults);
-		expect(secure).toContain('暗号化した接続を受けます');
-		expect(secure).toContain('信頼するまでつながりません');
-		expect(secure).toContain('平文の接続は受けません');
-		expect(opcUaEndpointNote({ ...defaults, signOnlyEndpoint: true })).toContain(
-			'署名だけの接続（値は暗号化されません）'
-		);
-		const plain = opcUaEndpointNote({ ...defaults, secureEndpoint: false, plainEndpoint: true });
-		expect(plain).toBe('平文・匿名の接続を受けます。認証も暗号化もありません。');
-		expect(opcUaEndpointNote({ ...defaults, secureEndpoint: false })).toContain('受けない設定');
-	});
-
 	it('LAN の警告は平文を開いているときだけ出す（#1017）', () => {
 		expect(opcUaPlainLanWarning(defaults, '0.0.0.0', 'hub.local')).toBeNull();
 		const plain = { ...defaults, plainEndpoint: true };
@@ -101,6 +99,174 @@ describe('OPC UA 設定フォーム', () => {
 		expect(isLanExposure('::1', 'localhost')).toBe(false);
 		expect(isLanExposure('0.0.0.0', 'hub.local')).toBe(true);
 		expect(isLanExposure('127.0.0.1', 'hub.local')).toBe(true);
+	});
+});
+
+describe('OPC UA の平文の警告と切り替えの手順（#1017）', () => {
+	const exposed: OpcUaSettings = {
+		...defaults,
+		enabled: true,
+		bind: '0.0.0.0',
+		advertisedHost: 'hub.local',
+		plainEndpoint: true
+	};
+
+	it('保存済みが公開中なら、入力を変えてもその警告を 1 つ出す', () => {
+		for (const input of [exposed, { ...exposed, plainEndpoint: false }, defaults]) {
+			expect(opcUaPlainLanNotice(exposed, input)).toContain('いまも平文');
+		}
+	});
+
+	it('保存済みが公開中でなければ、入力の値の警告', () => {
+		const saved = { ...exposed, enabled: false };
+		expect(opcUaPlainLanNotice(saved, exposed)).toContain('LAN への公開に注意');
+		expect(opcUaPlainLanNotice(saved, exposed)).not.toContain('いまも');
+		expect(opcUaPlainLanNotice(saved, defaults)).toBeNull();
+	});
+
+	it('切り替えの手順は、保存済みが有効で平文だけのとき', () => {
+		const plainOnly = { ...exposed, secureEndpoint: false };
+		expect(opcUaSwitchHint(plainOnly)).toContain('平文を閉じます');
+		expect(opcUaSwitchHint(exposed)).toBeNull();
+		expect(opcUaSwitchHint({ ...plainOnly, enabled: false })).toBeNull();
+	});
+});
+
+describe('OPC UA の保存済みの表示が古いかもしれないとき（#1017）', () => {
+	const secureOnly: OpcUaSettings = {
+		...defaults,
+		enabled: true,
+		bind: '0.0.0.0',
+		advertisedHost: 'hub.local'
+	};
+	const plain: OpcUaSettings = { ...secureOnly, plainEndpoint: true };
+	const unconfirmed = opcUaNextSavedDoubt(null, {
+		type: 'saveFailed',
+		error: new OpcUaSaveUnconfirmedError(),
+		sent: plain
+	});
+	const changed = opcUaNextSavedDoubt(null, {
+		type: 'saveFailed',
+		error: new OpcUaSettingsChangedError(),
+		sent: plain
+	});
+
+	it('結果不明の後は、入力で平文を外しても警告が残る', () => {
+		expect(opcUaPlainLanNotice(secureOnly, secureOnly, unconfirmed)).toContain(
+			'前の保存の結果を確認できない'
+		);
+		// 前に読んだ設定だけが公開中でも同じ。
+		const closing = opcUaNextSavedDoubt(null, {
+			type: 'saveFailed',
+			error: new OpcUaSaveUnconfirmedError(),
+			sent: secureOnly
+		});
+		expect(opcUaPlainLanNotice(plain, secureOnly, closing)).toContain('可能性');
+	});
+
+	it('読み直しの失敗では消えず、読み直せたら読んだ内容の警告になる', () => {
+		const failed = opcUaNextSavedDoubt(unconfirmed, { type: 'loadFailed' });
+		expect(failed).toEqual(unconfirmed);
+		const loaded = opcUaNextSavedDoubt(failed, { type: 'loaded' });
+		expect(loaded).toBeNull();
+		expect(opcUaPlainLanNotice(secureOnly, secureOnly, loaded)).toBeNull();
+		expect(opcUaPlainLanNotice(plain, plain, loaded)).toContain('いまも平文');
+	});
+
+	it('別の変更で断られた後は、公開中かどうかを言い切らない', () => {
+		for (const saved of [plain, secureOnly]) {
+			const notice = opcUaPlainLanNotice(saved, secureOnly, changed);
+			expect(notice).toContain('別の変更');
+			expect(notice).not.toContain('いまも');
+		}
+	});
+
+	it('平文と関係ない結果不明では出さない', () => {
+		const doubt = opcUaNextSavedDoubt(null, {
+			type: 'saveFailed',
+			error: new OpcUaSaveUnconfirmedError(),
+			sent: { ...secureOnly, port: 4841 }
+		});
+		expect(doubt).not.toBeNull();
+		expect(opcUaPlainLanNotice(secureOnly, secureOnly, doubt)).toBeNull();
+	});
+
+	it('ほかの失敗では状態を変えず、古いかもしれない間は切り替えの手順を出さない', () => {
+		expect(
+			opcUaNextSavedDoubt(null, { type: 'saveFailed', error: new Error('x'), sent: plain })
+		).toBeNull();
+		const plainOnly = { ...plain, secureEndpoint: false };
+		expect(opcUaSwitchHint(plainOnly, unconfirmed)).toBeNull();
+		expect(opcUaSwitchHint(plainOnly, changed)).toBeNull();
+	});
+});
+
+describe('OPC UA の保存の前の確認（#1017）', () => {
+	const running: OpcUaSettings = { ...defaults, enabled: true };
+
+	it('当てはまる理由が無ければ確認しない', () => {
+		expect(opcUaSaveConfirmReasons(running, running)).toEqual([]);
+		expect(opcUaSaveConfirmReasons(running, { ...running, plainEndpoint: true })).toEqual([]);
+	});
+
+	it('平文を LAN へ出す保存は、変更が無くても毎回確かめる', () => {
+		const exposed = { ...running, bind: '0.0.0.0', advertisedHost: 'hub.local' };
+		const plain = { ...exposed, plainEndpoint: true };
+		expect(opcUaSaveConfirmReasons(plain, plain)).toEqual([expect.stringContaining('閉域網の外')]);
+		expect(opcUaSaveConfirmReasons(plain, { ...plain, enabled: false })[0]).not.toContain(
+			'閉域網の外'
+		);
+	});
+
+	it('開いている接続を閉じるときは、閉じるものを並べる', () => {
+		const all = { ...running, signOnlyEndpoint: true, plainEndpoint: true };
+		expect(opcUaSaveConfirmReasons(all, running)).toEqual([
+			expect.stringContaining('平文・匿名の接続、署名だけの接続を閉じます')
+		]);
+		expect(opcUaSaveConfirmReasons(all, { ...all, enabled: false })).toEqual([
+			expect.stringContaining('平文・匿名の接続、暗号化した接続、署名だけの接続を閉じます')
+		]);
+		// 保存済みが無効なら、開いているものは無い。
+		expect(opcUaSaveConfirmReasons({ ...all, enabled: false }, running)).toEqual([]);
+	});
+
+	it('有効のまま接続先の項目を変えるときは、項目を並べる', () => {
+		for (const [change, label] of [
+			[{ port: 4841 }, 'ポート'],
+			[{ endpointPath: '/a' }, 'エンドポイントパス'],
+			[{ namespaceUri: 'urn:x' }, 'Namespace URI'],
+			[{ advertisedHost: 'localhost' }, '公開ホスト'],
+			[{ bind: '::1' }, '待受アドレス']
+		] as const) {
+			const input = { ...running, ...change };
+			expect(opcUaSaveConfirmReasons(running, input)).toEqual([
+				expect.stringContaining(`${label}を変えます`)
+			]);
+			expect(opcUaSaveConfirmReasons(defaults, input)).toEqual([]);
+			expect(opcUaSaveConfirmReasons(running, { ...input, enabled: false })[0]).not.toContain(
+				'を変えます'
+			);
+		}
+		expect(
+			opcUaSaveConfirmReasons(running, { ...running, port: 4841, namespaceUri: 'urn:x' })
+		).toEqual([expect.stringContaining('ポート、Namespace URIを変えます')]);
+	});
+
+	it('証明書に求めるホストが増えるときだけ、作り直しになりうる', () => {
+		const changed = (saved: Partial<OpcUaSettings>, input: Partial<OpcUaSettings>) =>
+			opcUaCertificateMayChange({ ...defaults, ...saved }, { ...defaults, ...input });
+		expect(changed({}, { port: 4841, endpointPath: '/a', namespaceUri: 'urn:x' })).toBe(false);
+		expect(changed({}, { advertisedHost: 'localhost' })).toBe(false);
+		expect(changed({}, { bind: '::1' })).toBe(false);
+		expect(changed({ advertisedHost: 'hub.local' }, { advertisedHost: 'hub.local.' })).toBe(false);
+		expect(changed({ advertisedHost: 'hub.local' }, {})).toBe(false);
+		expect(changed({}, { advertisedHost: 'hub.local' })).toBe(true);
+		expect(changed({}, { bind: '192.0.2.1' })).toBe(true);
+		expect(changed({}, { bind: '0.0.0.0', advertisedHost: 'hub.local' })).toBe(true);
+		// 無効のままの保存でも、次の起動で変わりうる。
+		expect(opcUaSaveConfirmReasons(defaults, { ...defaults, advertisedHost: 'hub.local' })).toEqual(
+			[expect.stringContaining('拇印')]
+		);
 	});
 });
 

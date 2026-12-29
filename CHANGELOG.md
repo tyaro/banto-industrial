@@ -27,12 +27,13 @@ banto-industrial のリリースノート。日付は JST。バージョンは [
 - 登録受付を再開するとき、管理画面の「自動で戻す」（API は `autoResume: true`）で、Hub の再起動の後と、監査の書込みの障害が直った後に、受付を自動で戻すように選べます。省くと今までどおり、どちらの後も止まったままです。障害の間は、Hub が 5〜60 秒の間隔で同じ要求の監査だけを書き直します（登録はやり直しません）。更新した環境も止まったままです。管理者の停止、応答喪失の報告、`manual` の結果不明でこの選択は外れ、管理者が改めて再開するまで戻りません。停止を設定 DB に保存できていない間は `stopUnsaved` が立ち、Hub が保存し直します。その前に Hub が再起動すると受付が戻ることがあります。確実に止める手順と、設定 DB を控えから戻すときの手順は[運用ガイド](docs/hub/banto-hub-operations.md#確実に止める)にあります（#1710）。
 - OPC UA サーバーで、署名と暗号化をしたエンドポイントを開けます。`GET`/`PUT /api/opcua-settings` に `secureEndpoint`・`signOnlyEndpoint`・`plainEndpoint` が加わりました。更新の前から OPC UA を有効にしていた Hub は、平文・匿名の接続だけのまま変わりません。**暗号化した接続は、相手の証明書を信頼するまでつながりません**（[設計](docs/hub/opcua-security-design.md)、#1017）。
 - OPC UA サーバーの証明書を管理する API（`/api/opcua-certificates`、管理者のセッションだけ）を足しました。つないできた相手の証明書の一覧・取り込み・信頼・拒否・削除と、Hub の証明書のダウンロード・作り直しができます。**信頼をやめるとサーバーを起動し直し、全部の接続をいったん切ります**。断った相手は、一覧から押し出されても、Hub を再起動しても断ったままです。管理画面はまだありません（[手順](docs/hub/banto-hub-operations.md#22-opc-ua-の鍵と証明書)、#1017）。
+- 管理画面の「設定 → 接続」の OPC UA で、受ける接続（暗号化・署名だけ・平文）を選べます。平文を LAN に公開する設定は警告を出し続けます。平文の LAN 公開、開いている接続を閉じる変更、Hub の証明書の拇印が変わりうる変更は、保存の前に確かめます（#1017）。
 - 停止中の Hub の OPC UA を無効にするコマンド `banto-hub disable-opcua` を足しました。控えから戻すと信頼の一覧も戻るため、起動の前に無効にして、一覧と API キーを確かめてから有効にします。DB が無いとき、Hub の設定 DB でないとき、別の profile の DB を指しているときは、何も変えずに失敗します（[手順](docs/hub/banto-hub-operations.md#控えから戻す別の-pc-へ写すときopc-ua)、#1017）。
 
 変更
 
 - **破壊的変更（API の呼び出し側）:** `PUT /api/opcua-settings` は `If-Match: "<revision>"` が必須になりました。版は `GET`（と `PUT` の 200）の `revision` と `ETag` で返します。無ければ 428 `if_match_required`、形が違えば 412 `invalid_etag`、読んだ後に設定が変わっていれば 412 `opcua_settings_changed` で、何も保存しません。管理画面も、古い画面の保存を断って読み直しを促します（[運用](docs/hub/banto-hub-operations.md#22-opc-ua-の鍵と証明書)、#1017）。
-- **破壊的変更:** 新しく OPC UA を有効にすると、暗号化したエンドポイントだけを開きます。平文・匿名でつなぐ相手（今の ChronoGazer と、Hub の OPC UA の接続を含む）には、管理 API で `plainEndpoint: true` にしてください（選ぶ画面はまだありません）。`PUT /api/opcua-settings` では `secureEndpoint`・`signOnlyEndpoint`・`plainEndpoint` が必須になり、無ければ 422 で断ります（#1017）。
+- **破壊的変更:** 新しく OPC UA を有効にすると、暗号化したエンドポイントだけを開きます。平文・匿名でつなぐ相手（今の ChronoGazer と、Hub の OPC UA の接続を含む）には、「設定 → 接続」の「平文・匿名の接続を受ける」（API は `plainEndpoint: true`）を選んでください。`PUT /api/opcua-settings` では `secureEndpoint`・`signOnlyEndpoint`・`plainEndpoint` が必須になり、無ければ 422 で断ります（#1017）。
 - OPC UA の自分の証明書を、PC の時計が有効期間の外でも作り直さなくなりました（警告を出してそのまま使います）。拇印が変わらないので、相手に信頼し直してもらう必要がありません（banto-opcua v0.4.0）。
 
 修正

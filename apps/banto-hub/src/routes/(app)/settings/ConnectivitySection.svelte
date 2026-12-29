@@ -23,6 +23,7 @@
 	 * 済みなので、この section 側は保存直後の即時反映のためだけに
 	 * `hubStatusStore.load()` を呼ぶ。
 	 */
+	import { ConfirmDialog } from '@banto/ui';
 	import { isAdmin } from '#lib/permissions.js';
 	import { sessionStore } from '#lib/session.svelte.js';
 	import { saveMqttSettings } from '#lib/banto/mqttSettingsAdmin.js';
@@ -38,11 +39,14 @@
 	} from '#lib/banto/opcuaSettingsAdmin.js';
 	import {
 		isLanExposure,
-		opcUaEndpointNote,
-		opcUaPlainLanWarning,
+		opcUaNextSavedDoubt,
+		opcUaPlainLanNotice,
+		opcUaSaveConfirmReasons,
 		opcUaStatusPill,
+		opcUaSwitchHint,
 		validateOpcUaSettings,
-		type OpcUaEndpoints
+		type OpcUaEndpoints,
+		type OpcUaSavedDoubt
 	} from '#lib/banto/opcuaSettingsForm.js';
 	import { OpcUaStatusPoller } from '#lib/banto/opcuaStatusPoller.js';
 	import { toastStore } from '#lib/toast.svelte.js';
@@ -169,21 +173,36 @@
 	/** 読んだ版を持つ。 */
 	const opcUaSession = new OpcUaSettingsSession();
 	let opcUaEnabled = $state(false);
-	let opcUaSavedEnabled = $state(false);
+	/** 保存済みの設定。警告と保存の前の確認が、入力と比べる。 */
+	let opcUaSaved: OpcUaSettings | null = $state(null);
+	/** `opcUaSaved` が古いかもしれないときの理由。読み直せたら消える。 */
+	let opcUaDoubt: OpcUaSavedDoubt | null = $state(null);
+	/** 確認を待っている保存。確認した値をそのまま送る。 */
+	let opcUaPending: { input: OpcUaSettings; reasons: string[] } | null = $state(null);
 	let opcUaBind = $state('127.0.0.1');
 	let opcUaPort = $state(4840);
 	let opcUaEndpointPath = $state('/');
 	let opcUaNamespaceUri = $state('urn:banto:opcua:tags');
 	let opcUaAdvertisedHost = $state('');
-	// どの接続を受けるか（#1017）。選ぶ画面は後の段で作る。読んだ値を保って、保存でそのまま送る。
+	// どの接続を受けるか（#1017）。
 	let opcUaEndpoints: OpcUaEndpoints = $state({
 		secureEndpoint: true,
 		signOnlyEndpoint: false,
 		plainEndpoint: false
 	});
+	const opcUaInput: OpcUaSettings = $derived({
+		enabled: opcUaEnabled,
+		bind: opcUaBind.trim(),
+		port: opcUaPort,
+		endpointPath: opcUaEndpointPath.trim(),
+		namespaceUri: opcUaNamespaceUri.trim(),
+		advertisedHost: opcUaAdvertisedHost.trim() || null,
+		...opcUaEndpoints
+	});
 	const opcUaLanWarning = $derived(
-		opcUaPlainLanWarning(opcUaEndpoints, opcUaBind, opcUaAdvertisedHost)
+		opcUaSaved ? opcUaPlainLanNotice(opcUaSaved, opcUaInput, opcUaDoubt) : null
 	);
+	const opcUaHint = $derived(opcUaSaved ? opcUaSwitchHint(opcUaSaved, opcUaDoubt) : null);
 	const opcUaLanExposure = $derived(isLanExposure(opcUaBind, opcUaAdvertisedHost));
 
 	/*
@@ -264,6 +283,7 @@
 				opcUaReloadNotice = null;
 			}
 		} catch (err) {
+			opcUaDoubt = opcUaNextSavedDoubt(opcUaDoubt, { type: 'loadFailed' });
 			opcUaError = errorMessage(err);
 		} finally {
 			opcUaReloading = false;
@@ -272,7 +292,8 @@
 
 	function applyOpcUaSettings(settings: OpcUaSettings): void {
 		opcUaEnabled = settings.enabled;
-		opcUaSavedEnabled = settings.enabled;
+		opcUaSaved = settings;
+		opcUaDoubt = opcUaNextSavedDoubt(opcUaDoubt, { type: 'loaded' });
 		opcUaBind = settings.bind;
 		opcUaPort = settings.port;
 		opcUaEndpointPath = settings.endpointPath;
@@ -287,21 +308,26 @@
 
 	async function submitOpcUaSettings(event: SubmitEvent): Promise<void> {
 		event.preventDefault();
+		if (opcUaPending || opcUaSaving || !opcUaSaved) return;
 		opcUaError = null;
-		const input = {
-			enabled: opcUaEnabled,
-			bind: opcUaBind.trim(),
-			port: opcUaPort,
-			endpointPath: opcUaEndpointPath.trim(),
-			namespaceUri: opcUaNamespaceUri.trim(),
-			advertisedHost: opcUaAdvertisedHost.trim() || null,
-			...opcUaEndpoints
-		};
+		const input = { ...opcUaInput };
 		const validationError = validateOpcUaSettings(input);
 		if (validationError) {
 			opcUaError = validationError;
 			return;
 		}
+		const reasons = opcUaSaveConfirmReasons(opcUaSaved, input);
+		if (reasons.length > 0) opcUaPending = { input, reasons };
+		else await saveOpcUa(input);
+	}
+
+	async function confirmOpcUaSave(): Promise<void> {
+		const pending = opcUaPending;
+		opcUaPending = null;
+		if (pending) await saveOpcUa(pending.input);
+	}
+
+	async function saveOpcUa(input: OpcUaSettings): Promise<void> {
 		opcUaSaving = true;
 		try {
 			const saved = await opcUaSession.save(input);
@@ -317,12 +343,17 @@
 				);
 			} else {
 				// 応答の中身は当てにせず、入力は残す。
-				opcUaSavedEnabled = input.enabled;
+				opcUaSaved = input;
 				opcUaReloadNotice =
 					'保存しました。ただし、新しい版を確認できないため、続けて変更する前に読み直してください。';
 			}
 			await refreshOpcUaStatus();
 		} catch (err) {
+			opcUaDoubt = opcUaNextSavedDoubt(opcUaDoubt, {
+				type: 'saveFailed',
+				error: err,
+				sent: input
+			});
 			if (err instanceof OpcUaSettingsChangedError || err instanceof OpcUaSaveUnconfirmedError) {
 				opcUaReloadNotice = err.message;
 			} else opcUaError = errorMessage(err);
@@ -501,7 +532,10 @@
 			<form onsubmit={submitOpcUaSettings}>
 				<p class="note">
 					上の表示はサーバーの実際の状態です。保存済みの設定:
-					{opcUaSavedEnabled ? '有効' : '無効'}
+					{opcUaSaved?.enabled ? '有効' : '無効'}
+					{#if opcUaDoubt}
+						（前に読んだ内容。今の設定と違うことがあります）
+					{/if}
 				</p>
 				<fieldset class="opcua-fields" disabled={opcUaSaving || opcUaReloading}>
 					<label class="field checkbox">
@@ -537,17 +571,61 @@
 							placeholder="例: hub.example.local"
 						/>
 					</label>
+					<div class="endpoints" role="group" aria-labelledby="opcua-endpoints-title">
+						<h3 id="opcua-endpoints-title">受ける接続</h3>
+						<label class="field checkbox">
+							<input
+								type="checkbox"
+								checked={opcUaEndpoints.secureEndpoint}
+								aria-describedby="opcua-secure-note"
+								onchange={(event) => {
+									opcUaEndpoints.secureEndpoint = event.currentTarget.checked;
+									if (!opcUaEndpoints.secureEndpoint) opcUaEndpoints.signOnlyEndpoint = false;
+								}}
+							/>
+							暗号化した接続を受ける（推奨）
+						</label>
+						<p class="note" id="opcua-secure-note">
+							どちらの側も相手の証明書を信頼するまでつながりません。この Hub
+							で相手の証明書を信頼する画面はまだありません。管理 API で信頼します。
+						</p>
+						<label class="field checkbox">
+							<input
+								type="checkbox"
+								bind:checked={opcUaEndpoints.signOnlyEndpoint}
+								disabled={!opcUaEndpoints.secureEndpoint}
+								aria-describedby="opcua-sign-note"
+							/>
+							署名だけの接続も受ける
+						</label>
+						<p class="note" id="opcua-sign-note">
+							値は暗号化されません。暗号化した接続を受けるときだけ選べます。
+						</p>
+						<label class="field checkbox">
+							<input
+								type="checkbox"
+								bind:checked={opcUaEndpoints.plainEndpoint}
+								aria-describedby="opcua-plain-note"
+							/>
+							平文・匿名の接続を受ける
+						</label>
+						<p class="note" id="opcua-plain-note">
+							認証も暗号化もありません。相手の証明書の信頼では止められません。
+						</p>
+					</div>
 				</fieldset>
 				<p class="note">
 					0.0.0.0 または :: で待ち受ける場合は、クライアントが接続するホスト名または IP
 					アドレスを入力してください。ポートや URL は不要です。
 				</p>
-				<p class="note">
-					{opcUaEndpointNote(opcUaEndpoints)}
-					{#if !opcUaLanExposure}この PC からのみ接続できます。{/if}
-				</p>
+				{#if !opcUaLanExposure}
+					<p class="note">この PC からのみ接続できます。</p>
+				{/if}
 				{#if opcUaLanWarning}
 					<p class="error" role="alert">{opcUaLanWarning}</p>
+				{/if}
+				{#if opcUaHint}
+					<p class="note">{opcUaHint}</p>
 				{/if}
 				{#if opcUaReloadNotice}
 					<p class="error" role="alert">{opcUaReloadNotice}</p>
@@ -568,7 +646,22 @@
 				>
 					保存(即時適用)
 				</button>
+				{#if opcUaSaved?.enabled}
+					<p class="note">
+						内容を変えて保存するとサーバーが起動し直し、つながっている相手は一度切れます。
+					</p>
+				{/if}
 			</form>
+			<ConfirmDialog
+				open={opcUaPending !== null}
+				title="OPC UA の設定を保存しますか？"
+				message={opcUaPending?.reasons.join('\n\n') ?? ''}
+				danger
+				confirmLabel="保存する"
+				cancelLabel="キャンセル"
+				oncancel={() => (opcUaPending = null)}
+				onconfirm={() => void confirmOpcUaSave()}
+			/>
 		{:else}
 			<p class="note">読み込み中...</p>
 		{/if}
@@ -579,6 +672,17 @@
 	/* 通信中に入力を止めるためだけの囲み。枠と余白を持たせない。 */
 	.opcua-fields {
 		display: contents;
+	}
+
+	/* 長い文が狭い画面で横にはみ出さないようにする。 */
+	.endpoints {
+		min-width: 0;
+		overflow-wrap: anywhere;
+	}
+
+	/* 説明は上の選択肢のものと分かる間隔にする。 */
+	.endpoints .note {
+		margin: 0.2rem 0 0.9rem;
 	}
 
 	.status-pill {
