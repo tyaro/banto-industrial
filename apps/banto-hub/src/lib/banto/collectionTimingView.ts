@@ -79,14 +79,17 @@ export function timingBreakdownText(
 	const text = `最大の遅れ ${max} ms の内訳: PLC の応答待ち ${spent.plcMs} ms、起きるのが遅れた ${spent.wakeMs} ms、そのほか ${spent.otherMs} ms`;
 	const half = max / 2;
 	if (spent.pcStallMs !== null && spent.pcStallMs >= half) {
-		return `${text}。同じ時間帯に、PC も ${spent.pcStallMs} ms 止まっていました。PC 側の可能性があります。`;
+		return `${text}。同じ時間帯に、PC 側の見張りが ${spent.pcStallMs} ms 遅れました。PC 側の可能性があります。`;
 	}
 	if (spent.runtimeStallMs >= half) {
-		return `${text}。同じ時間帯に、収集の処理も ${spent.runtimeStallMs} ms 止まっていました。PC 側の可能性があります。`;
+		const seen = `${text}。同じ時間帯に、収集側の見張りが ${spent.runtimeStallMs} ms 遅れました`;
+		return spent.pcStallMs === null
+			? `${seen}（PC 側の見張りは測れませんでした）。収集の処理か PC 側の可能性があります。`
+			: `${seen}（PC 側の見張りの遅れは ${spent.pcStallMs} ms）。収集の処理が詰まっていた可能性があります。`;
 	}
 	// PC の側を測れなかったときは、PLC か通信のせいとも見分けられない。
 	if (spent.pcStallMs === null) {
-		return `${text}。PC が止まっていたかは測れませんでした。`;
+		return `${text}。PC 側の見張りは測れなかったので、PC 側かどうかは分かりません。`;
 	}
 	if (spent.plcMs >= half) {
 		return `${text}。同じ時間帯の見張り（PC と収集の処理）の遅れは最大 ${Math.max(spent.pcStallMs, spent.runtimeStallMs)} ms でした。PLC か通信の可能性があります。`;
@@ -96,7 +99,7 @@ export function timingBreakdownText(
 
 /** 「値の保存」の説明。 */
 export const SAVE_EXPLANATION =
-	'読み取った値を記録に書き込む処理の状態です（収集全体で 1 つ。収集を始めてからのもの）。保存待ちの行は、ふだんも少しあります。';
+	'読み取った値を記録に書き込む処理の状態です（収集全体で 1 つ。収集を始めてからのもの）。未確定の行は、ふだんも少しあります。ここの数字だけでは、記録に欠けが無いとは言い切れません。';
 
 export type SaveSeverity = 'lost' | 'late' | 'ok';
 
@@ -115,6 +118,10 @@ export interface SaveView {
 export function saveView(save: CollectSaveStatus | null | undefined): SaveView | null {
 	if (!save) return null;
 	const waitingLate = save.currentWaitMs !== null && save.currentWaitMs > save.lateThresholdMs;
+	// 数えた事実だけを書く。未確定の行が残っている間は、欠けていないとは言えない。
+	const pending =
+		save.unsavedRows > 0 ? `未確定の ${save.unsavedRows} 行は、保存の完了を待っています。` : '';
+	const none = `今までに捨てた行・断られた行は 0 です。${pending}`;
 	let severity: SaveSeverity = 'ok';
 	let notice: string | null = null;
 	if (save.droppedRows > 0 || save.rejectedRows > 0) {
@@ -122,22 +129,18 @@ export function saveView(save: CollectSaveStatus | null | undefined): SaveView |
 		notice = `警告: 記録できず。記録に残らなかった行があります（捨てた行 ${save.droppedRows}、断られた行 ${save.rejectedRows}）。`;
 	} else if (waitingLate) {
 		severity = 'late';
-		notice =
-			'注意: 値の保存が遅れています。捨てた行は 0 です（待っている行は、保存できれば記録に残ります）。';
+		notice = `注意: 値の保存が遅れています。${none}`;
 	} else if (save.lateCount > 0) {
 		severity = 'late';
-		notice =
-			'注意: 値の保存が遅れたことがあります。保存の遅れでは記録は欠けていません（捨てた行 0）。';
+		notice = `注意: 値の保存が遅れたことがあります。${none}`;
 	}
 	const wait = save.currentWaitMs === null ? 'なし' : `${save.currentWaitMs} ms`;
 	return {
 		severity,
 		notice,
 		items: [
-			{
-				label: '今の保存待ち',
-				value: `未確定 ${save.unsavedRows} 行（いちばん長い待ち時間: ${wait}）`
-			},
+			{ label: '未確定の行', value: `${save.unsavedRows} 行` },
+			{ label: '書き込みが終わっていない行の待ち', value: wait },
 			{ label: '最大の保存時間', value: `${save.maxSaveMs} ms` },
 			{ label: '遅れた回数', value: `${save.lateCount} 回（${save.lateThresholdMs} ms 超）` },
 			{ label: '捨てた行', value: `${save.droppedRows} 行` },

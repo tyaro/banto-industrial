@@ -105,10 +105,17 @@ describe('timingBreakdownText', () => {
 				...late,
 				maxLateBreakdown: { ...SPENT, pcStallMs, runtimeStallMs }
 			});
-		expect(text(null, 0)).toMatch(/22 ms。PC が止まっていたかは測れませんでした。$/);
-		expect(text(null, 700)).toContain('収集の処理も 700 ms');
-		expect(text(381, 0)).toContain('PC も 381 ms 止まっていました。PC 側の可能性があります');
-		expect(text(0, 700)).toContain('収集の処理も 700 ms 止まっていました');
+		expect(text(null, 0)).toMatch(
+			/22 ms。PC 側の見張りは測れなかったので、PC 側かどうかは分かりません。$/
+		);
+		expect(text(null, 700)).toMatch(
+			/収集側の見張りが 700 ms 遅れました（PC 側の見張りは測れませんでした）。収集の処理か PC 側の可能性があります。$/
+		);
+		expect(text(381, 0)).toContain('PC 側の見張りが 381 ms 遅れました。PC 側の可能性があります');
+		expect(text(0, 700)).toContain(
+			'収集側の見張りが 700 ms 遅れました（PC 側の見張りの遅れは 0 ms）。収集の処理が詰まっていた可能性'
+		);
+		for (const pc of [null, 0, 700]) expect(text(pc, 700)).not.toContain('止まって');
 		expect(text(380, 380)).toContain('PLC か通信');
 	});
 
@@ -130,16 +137,23 @@ describe('saveView', () => {
 	it('保存待ちがあるだけでは知らせない', () => {
 		expect(saveView(SAVE)).toMatchObject({ severity: 'ok', notice: null });
 		expect(saveView({ ...SAVE, currentWaitMs: 1500 })?.severity).toBe('ok');
-		expect(saveView({ ...SAVE, currentWaitMs: null })?.items[0].value).toContain('なし');
+		expect(saveView({ ...SAVE, currentWaitMs: null })?.items[1].value).toBe('なし');
 	});
 
 	it('遅れだけは注意で、捨てた行 0 が分かる', () => {
 		const now = saveView({ ...SAVE, currentWaitMs: 1501 });
 		expect(now?.severity).toBe('late');
-		expect(now?.notice).toContain('遅れています。捨てた行は 0');
+		expect(now?.notice).toBe(
+			'注意: 値の保存が遅れています。今までに捨てた行・断られた行は 0 です。未確定の 3 行は、保存の完了を待っています。'
+		);
 		const past = saveView({ ...SAVE, lateCount: 1 });
 		expect(past?.severity).toBe('late');
-		expect(past?.notice).toContain('記録は欠けていません（捨てた行 0）');
+		expect(past?.notice).toBe(
+			'注意: 値の保存が遅れたことがあります。今までに捨てた行・断られた行は 0 です。未確定の 3 行は、保存の完了を待っています。'
+		);
+		const settled = saveView({ ...SAVE, lateCount: 1, unsavedRows: 0, currentWaitMs: null });
+		expect(settled?.notice).toMatch(/断られた行は 0 です。$/);
+		for (const view of [now, past, settled]) expect(view?.notice).not.toContain('欠けていません');
 	});
 
 	it('捨てた行・断られた行は警告', () => {
