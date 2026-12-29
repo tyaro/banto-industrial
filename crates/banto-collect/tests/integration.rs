@@ -1317,6 +1317,14 @@ async fn threshold_entered_and_cleared_fire_only_on_edges() {
 
     collector.stop().await.unwrap();
     sim.stop();
+    // Every event is saved by now: one raised by an in-band value (checked
+    // above, perhaps before its row was there) would be a fourth.
+    assert_eq!(
+        count_events(&pool, "threshold_entered").await,
+        3,
+        "only H, HH and L may have been entered: {:?}",
+        entered_levels(&pool).await
+    );
 }
 
 /// #533（2026-10-08 オーナー決定「Hub はしきい値を持たず、警報を判定しない」）:
@@ -2319,6 +2327,19 @@ async fn count_events_for_connection(pool: &SqlitePool, kind: &str, conn_key: &s
         .unwrap_or(0)
 }
 
+/// Events are saved by a task of their own (#1721), so a value that has been
+/// read does not mean its connection's `plc_connected` row is there yet. The
+/// setups below wait for the row before any test counts it.
+async fn wait_for_plc_connected(pool: &SqlitePool, conn_key: &str) {
+    assert!(
+        wait_until(Duration::from_secs(10), || async {
+            count_events_for_connection(pool, "plc_connected", conn_key).await >= 1
+        })
+        .await,
+        "expected plc_connected for {conn_key}"
+    );
+}
+
 /// One connection (A), one group, one `i16` tag on its own simulator -
 /// already running under a `Collector`. The minimal fixture for the
 /// "connection added" test.
@@ -2380,12 +2401,15 @@ async fn one_conn_setup(label: &str) -> OneConnEnv {
         "A should read its initial value before any apply_config"
     );
 
+    let conn_a_key = format!("conn:{}", conn_a.id);
+    wait_for_plc_connected(&pool, &conn_a_key).await;
+
     OneConnEnv {
         env,
         pool,
         sim_a,
         group_a_id: group_a.id,
-        conn_a_key: format!("conn:{}", conn_a.id),
+        conn_a_key,
         tag_a_key,
         collector,
         broker: _broker,
@@ -2479,6 +2503,11 @@ async fn two_conn_setup(label: &str) -> TwoConnEnv {
         "B should read its initial value before any apply_config"
     );
 
+    let conn_a_key = format!("conn:{}", conn_a.id);
+    let conn_b_key = format!("conn:{}", conn_b.id);
+    wait_for_plc_connected(&pool, &conn_a_key).await;
+    wait_for_plc_connected(&pool, &conn_b_key).await;
+
     TwoConnEnv {
         env,
         pool,
@@ -2489,8 +2518,8 @@ async fn two_conn_setup(label: &str) -> TwoConnEnv {
         conn_b_id: conn_b.id,
         tag_a_key,
         tag_b_key,
-        conn_a_key: format!("conn:{}", conn_a.id),
-        conn_b_key: format!("conn:{}", conn_b.id),
+        conn_a_key,
+        conn_b_key,
         collector,
         broker: _broker,
     }
@@ -2570,6 +2599,18 @@ async fn apply_config_adding_a_tag_to_b_never_restarts_a() {
     );
 
     setup.collector.stop().await.unwrap();
+    // stop() has saved every event emitted before it, so a reconnect that was
+    // still unsaved above shows up here.
+    assert_eq!(
+        count_events_for_connection(&setup.pool, "plc_connected", &setup.conn_a_key).await,
+        a_connected_before,
+        "A must not have reconnected"
+    );
+    assert_eq!(
+        count_events_for_connection(&setup.pool, "plc_disconnected", &setup.conn_a_key).await,
+        0,
+        "A must never have disconnected"
+    );
     setup.sim_a.stop();
     setup.sim_b.stop();
 }
@@ -2643,6 +2684,13 @@ async fn apply_config_adding_a_connection_leaves_the_existing_one_untouched() {
     );
 
     setup.collector.stop().await.unwrap();
+    // stop() has saved every event emitted before it, so a reconnect that was
+    // still unsaved above shows up here.
+    assert_eq!(
+        count_events_for_connection(&setup.pool, "plc_connected", &setup.conn_a_key).await,
+        a_connected_before,
+        "A must not have reconnected"
+    );
     setup.sim_a.stop();
     sim_b.stop();
 }
@@ -2710,6 +2758,13 @@ async fn apply_config_removing_a_connection_retains_the_rest() {
     );
 
     setup.collector.stop().await.unwrap();
+    // stop() has saved every event emitted before it, so a reconnect that was
+    // still unsaved above shows up here.
+    assert_eq!(
+        count_events_for_connection(&setup.pool, "plc_connected", &setup.conn_a_key).await,
+        a_connected_before,
+        "A must not have reconnected"
+    );
     setup.sim_a.stop();
     setup.sim_b.stop();
 }
@@ -2781,6 +2836,13 @@ async fn apply_config_settings_only_change_does_not_rotate_the_writer() {
     );
 
     setup.collector.stop().await.unwrap();
+    // stop() has saved every event emitted before it, so a reconnect that was
+    // still unsaved above shows up here.
+    assert_eq!(
+        count_events_for_connection(&setup.pool, "plc_connected", &setup.conn_a_key).await,
+        a_connected_before,
+        "A must not have reconnected"
+    );
     setup.sim_a.stop();
     setup.sim_b.stop();
     sim_b2.stop();
@@ -2971,6 +3033,18 @@ async fn apply_config_failed_rotation_touches_nothing_and_retry_replaces_only_a(
     );
 
     setup.collector.stop().await.unwrap();
+    // stop() has saved every event emitted before it, so an extra connect that
+    // was still unsaved at the checks above shows up here.
+    assert_eq!(
+        count_events_for_connection(&setup.pool, "plc_connected", &setup.conn_a_key).await,
+        expected_a_connected,
+        "A must be replaced exactly once (after stop)"
+    );
+    assert_eq!(
+        count_events_for_connection(&setup.pool, "plc_connected", &setup.conn_b_key).await,
+        b_connected_before,
+        "B must never have been touched (after stop)"
+    );
     setup.sim_a.stop();
     setup.sim_b.stop();
 }
