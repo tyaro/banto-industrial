@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::api_keys::{ApiKeyCheck, ApiKeyLookup};
+use banto_opcua_server::model::{MessageSecurityMode, Password, SecurityPolicy};
 
 const KEY_IN_THE_NAME: &str = "bh_AbCdEfGh_secret-in-the-name-field";
 
@@ -176,6 +177,7 @@ async fn denials_wait_until_the_audit_can_be_written() {
     }
     keys.note_denial(denial("unknown_key"));
     assert!(denied_rows(&pool).await.is_empty());
+    assert_eq!(keys.left(), (0, 2));
     sqlx::query("DROP TRIGGER refuse")
         .execute(&pool)
         .await
@@ -193,4 +195,27 @@ async fn denials_wait_until_the_audit_can_be_written() {
     keys.note_denial(denial("unknown_key"));
     keys.flush_denials().await;
     assert_eq!(denied_rows(&pool).await[0].1["count"], 3);
+}
+
+/// 書き出しのタスクは、止める合図の後も、残った照合の終わりを待ってから最後に書く。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_last_write_waits_for_logins_that_are_still_running() {
+    let (keys, pool) = keys().await;
+    let mut writer = keys.spawn_denial_writer(Duration::from_secs(3600));
+    let turn = keys.used.lock().await;
+    let authenticator = keys.authenticator(tokio::runtime::Handle::current());
+    let answer = authenticator.authenticate(UserNameLogin::new(
+        "nobody",
+        Password::new(KEY_IN_THE_NAME),
+        SecurityPolicy::Basic256Sha256,
+        MessageSecurityMode::SignAndEncrypt,
+    ));
+    assert_eq!(keys.left(), (1, 0));
+    assert!(!writer.stop_and_join(Duration::from_millis(200)).await);
+    assert!(denied_rows(&pool).await.is_empty());
+    drop(turn);
+    assert!(answer.await.is_err());
+    assert!(writer.stop_and_join(Duration::from_secs(30)).await);
+    assert_eq!(keys.left(), (0, 0));
+    assert_eq!(denied_rows(&pool).await[0].1["reason"], "unknown_key");
 }

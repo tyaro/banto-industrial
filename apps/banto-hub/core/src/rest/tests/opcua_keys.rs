@@ -7,11 +7,12 @@ use super::opcua_certificates::{is_cut, Env, Peer};
 use crate::opcua::tests::secure_only;
 use crate::opcua::{start_gate, OpcUaState};
 use crate::opcua_keys::StopPoint;
-use crate::settings::OpcUaSettings;
+use crate::settings::{read_opcua_config, OpcUaSettings};
 use axum::body::Body;
 use axum::http::Request as HttpRequest;
 use banto_opcua_client::{ConnectedClient, Error as ClientError, OpcUaClient};
 use banto_opcua_server::model::MessageSecurityMode::{self, Sign, SignAndEncrypt};
+use std::time::Duration;
 use tower::ServiceExt;
 
 struct Key {
@@ -111,7 +112,7 @@ impl Rig {
     async fn denied(
         &self,
     ) -> std::collections::BTreeMap<String, (Option<String>, serde_json::Value)> {
-        self.env.publisher.flush_key_denials().await;
+        self.env.publisher.keys().flush_denials().await;
         let rows: Vec<(Option<String>, String)> = sqlx::query_as(
             "SELECT entity_id, detail FROM audit_log WHERE action = 'denied' AND origin = 'opcua'",
         )
@@ -462,4 +463,143 @@ async fn the_periodic_check_finds_expired_and_edited_keys() {
     assert!(publisher.check_keys().await.is_none());
     assert_eq!(publisher.status().state, OpcUaState::Stopped);
     publisher.shutdown().await;
+}
+
+/// 監査の書込みだけが詰まっていても、周期の点検は期限切れのキーを見つけて切る。終了では点検も
+/// 書き出しも終わり、たまっていた記録を書く。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stalled_audit_write_does_not_delay_the_periodic_check() {
+    let rig = Rig::new("opcua-keys-stalled-audit").await;
+    let publisher = &rig.env.publisher;
+    let period = Duration::from_millis(50);
+    let mut watch = publisher.spawn_key_watch_every(period);
+    let mut writer = publisher.keys().spawn_denial_writer(period);
+    let key = rig.key("line-a").await;
+    let client = rig.login(&key).await.expect("accepted");
+    let generation = rig.generation();
+
+    let stalled = publisher.keys().stall_denial_writes().await;
+    rig.refuses("nobody", "bh_zzzzzzzz_wrong").await;
+    // 書き出しのタスクが詰まった番に入るまで、周期を何度か過ぎさせる。
+    tokio::time::sleep(period * 6).await;
+    assert_eq!(rig.generation(), generation, "使えるキーでは切らない");
+    rig.set(&key, EXPIRE).await;
+    let cut = tokio::time::timeout(Duration::from_secs(30), async {
+        while rig.generation() == generation {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    assert!(cut.await.is_ok(), "点検が期限切れを見つけない");
+    assert!(is_cut(&client).await);
+    rig.env.wait(OpcUaState::Running).await;
+    assert_eq!(publisher.denials_left(), (0, 1), "まだ書けていない");
+
+    drop(stalled);
+    publisher.shutdown().await;
+    assert!(watch.stop_and_join(Duration::from_secs(30)).await);
+    assert!(writer.stop_and_join(Duration::from_secs(30)).await);
+    assert_eq!(publisher.denials_left(), (0, 0));
+    assert_eq!(rig.denied().await["unknown_key"].1["count"], 1);
+}
+
+/// 保存された `opcua.require_api_key` が壊れていたら匿名を断り、平文も開く組み合わせなら起動しない。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreadable_choice_does_not_let_anonymous_peers_in() {
+    let rig = Rig::with("opcua-keys-unreadable", |_| {}).await;
+    let publisher = &rig.env.publisher;
+    let key = rig.key("line-a").await;
+    drop(rig.peer.connect(rig.env.port).await.expect("anonymous"));
+    let reload = || async {
+        let config = read_opcua_config(&rig.env.hub.pool).await.unwrap();
+        publisher.apply(&config).await;
+    };
+
+    rig.env
+        .sql("UPDATE settings SET value = 'tru' WHERE key = 'opcua.require_api_key'")
+        .await;
+    reload().await;
+    rig.env.wait(OpcUaState::Running).await;
+    assert!(rig.peer.connect(rig.env.port).await.is_err());
+    drop(rig.login(&key).await.expect("accepted"));
+
+    rig.env
+        .sql("UPDATE settings SET value = 'true' WHERE key = 'opcua.plain_endpoint'")
+        .await;
+    reload().await;
+    rig.env.wait(OpcUaState::Failed).await;
+    let reason = publisher.status().error.expect("reason");
+    assert!(
+        reason.contains("requireApiKey") && reason.contains("平文"),
+        "{reason}"
+    );
+    publisher.shutdown().await;
+}
+
+const LOG_CHILD: &str = "BANTO_TEST_OPCUA_KEYS_LOG";
+const LOGGED_NAME: &str = "dummy-name-7c1f-from-the-peer";
+const LOGGED_KEY: &str = "bh_dummy7c1_dummy-key-from-the-peer";
+
+/// 断った相手が送った名前とキーは、Hub のログに出ない。ログの向け先はプロセスに 1 つなので、
+/// 断るのは子プロセス（下の試験）で行う。tracing の行は見ない（土台の `banto-opcua` で直す）。
+#[test]
+fn refused_names_and_keys_do_not_reach_the_hub_log() {
+    let dir = crate::test_support::TempDir::new("opcua-keys-log");
+    let log = dir.path().join("hub.log");
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "rest::tests::opcua_keys::refusals_in_a_child_process",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env(LOG_CHILD, &log)
+        .output()
+        .unwrap();
+    let printed = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success(), "{printed}");
+    let logged = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        logged.contains("断った記録を監査に書けません"),
+        "ログを捕まえていない: {logged}"
+    );
+    for secret in [LOGGED_NAME, LOGGED_KEY] {
+        assert!(!logged.contains(secret), "{logged}");
+        assert!(!printed.contains(secret), "{printed}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "refused_names_and_keys_do_not_reach_the_hub_log が子プロセスで走らせる"]
+async fn refusals_in_a_child_process() {
+    let Some(log) = std::env::var_os(LOG_CHILD) else {
+        return;
+    };
+    crate::hub_log::enable_service_log_file(std::path::Path::new(&log)).unwrap();
+    let rig = Rig::new("opcua-keys-log-child").await;
+    rig.env
+        .sql("CREATE TRIGGER refuse BEFORE INSERT ON audit_log BEGIN SELECT RAISE(ABORT, 'x'); END")
+        .await;
+    rig.refuses(LOGGED_NAME, LOGGED_KEY).await;
+    rig.refuses(LOGGED_KEY, LOGGED_KEY).await;
+    rig.env.publisher.keys().flush_denials().await;
+    rig.env.sql("DROP TRIGGER refuse").await;
+    assert_eq!(rig.denied().await["unknown_key"].1["count"], 2);
+    let audit: Vec<String> = sqlx::query_scalar(
+        "SELECT ifnull(actor_username, '') || ifnull(entity_id, '') || ifnull(detail, '') \
+         FROM audit_log",
+    )
+    .fetch_all(&rig.env.hub.pool)
+    .await
+    .unwrap();
+    let events = rig.events().await;
+    assert_eq!(events[0]["kind"], "user_rejected");
+    let shown = format!("{audit:?}{events:?}");
+    for secret in [LOGGED_NAME, LOGGED_KEY] {
+        assert!(!shown.contains(secret), "監査か接続の記録に出ている");
+    }
+    rig.env.publisher.shutdown().await;
 }

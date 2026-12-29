@@ -29,11 +29,16 @@
 //! Hub の runtime のタスクで行い、サーバーは結果だけを待つ。待つ側が先に消えても、覚えが余分に
 //! 残るだけ。
 //!
+//! サーバーを止めた後もタスクは残りうるので、数えておき（[`OpcUaKeys::logins`]）、Hub の終了では
+//! 終わりを待ってから、断った記録を最後に書く。
+//!
 //! ## 断った記録
 //!
 //! 監査（`action: denied`・`origin: opcua`）に、理由（分かればキー）ごとに [`DENIAL_WINDOW`] で
-//! 1 行にまとめる。照合はメモリの表に足すだけで、見張りのタスクが DB へ書く（書込みの拒否と
-//! 同じ形）。**相手が送った利用者名とパスワードは、どこにも書かない**（名前の欄にキーを入れる
+//! 1 行にまとめる。照合はメモリの表に足すだけで、専用のタスク（[`OpcUaKeys::spawn_denial_writer`]）が
+//! DB へ書く（書込みの拒否と同じ形）。使われたキーの点検とは分ける。監査の書込みが詰まっても、
+//! 使えなくなったキーの切断を遅らせないため。
+//! **相手が送った利用者名とパスワードは、どこにも書かない**（名前の欄にキーを入れる
 //! 相手がいる）。書くのは、文字列が一致したキーの id と、DB にある名前だけ。
 
 use std::collections::{HashMap, HashSet};
@@ -55,11 +60,16 @@ use crate::api_keys::{
     API_KEY_CHECK_TIMEOUT,
 };
 use crate::audit::{record_on_sqlite, AuditEntry};
+use crate::background_task::{sleep_or_stop, SignalledTask};
+use crate::detached::DetachedTasks;
 use crate::hub_log::log_err_line;
 
 /// 照合の順番を待つ上限。DB の照合の上限（5 秒）と足しても、土台が照合を打ち切る 10 秒より前に
 /// 答える。
 const TURN_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// 照合 1 回の上限（順番待ちと DB）。終了のとき、残った照合を待つ上限でもある。
+pub(crate) const LOGIN_LIMIT: Duration = TURN_TIMEOUT.saturating_add(API_KEY_CHECK_TIMEOUT);
 
 /// 断った記録を 1 行にまとめる窓。
 pub(crate) const DENIAL_WINDOW: Duration = Duration::from_secs(60);
@@ -70,6 +80,8 @@ pub(crate) struct OpcUaKeys {
     clock: Arc<dyn Clock>,
     /// 今のサーバーと、止めきっていない前のサーバーが通したかもしれないキーの id。
     used: Mutex<HashSet<i64>>,
+    /// Hub の runtime で動いている照合の数え。
+    logins: DetachedTasks,
     denials: StdMutex<HashMap<DenialKind, DenialWindow>>,
     /// 断った記録を DB へ書く番（同じ行を二重に作らない）。
     flush: Mutex<()>,
@@ -111,6 +123,7 @@ impl OpcUaKeys {
             pool,
             clock,
             used: Mutex::default(),
+            logins: DetachedTasks::new(),
             denials: StdMutex::default(),
             flush: Mutex::default(),
             flush_failing: AtomicBool::new(false),
@@ -227,6 +240,35 @@ impl OpcUaKeys {
             };
         }
         window.count += 1;
+    }
+
+    /// 断った記録を `period` ごとに監査へ書くタスク。止めるのは合図（DB を触るので abort しない）。
+    /// 合図は、新しい照合が来なくなってから出す。残った照合の終わりを待って、最後に書く。
+    pub(crate) fn spawn_denial_writer(self: &Arc<Self>, period: Duration) -> SignalledTask {
+        let keys = self.clone();
+        SignalledTask::spawn(move |stop| async move {
+            while !sleep_or_stop(&stop, period).await {
+                keys.flush_denials().await;
+            }
+            keys.logins.wait(LOGIN_LIMIT).await;
+            keys.flush_denials().await;
+        })
+    }
+
+    /// 終わっていない照合と、監査に書けていない断りの件数。
+    pub(crate) fn left(&self) -> (usize, u64) {
+        let unwritten = self
+            .denials()
+            .values()
+            .map(|window| window.count - window.written)
+            .sum();
+        (self.logins.pending(), unwritten)
+    }
+
+    /// 書き出しの番を握り、監査の書込みだけが詰まった状態を作る。
+    #[cfg(test)]
+    pub(crate) async fn stall_denial_writes(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.flush.lock().await
     }
 
     /// 断った記録を監査に書く。書けなければ残し、次の回にまた書く。
@@ -397,7 +439,9 @@ impl UserAuthenticator for KeyAuthenticator {
     fn authenticate(&self, login: UserNameLogin) -> AuthenticateFuture {
         let keys = self.keys.clone();
         let (reply, answer) = tokio::sync::oneshot::channel();
-        self.handle.spawn(async move {
+        // 呼ばれるのは OPC UA の runtime の中。Hub の runtime に出す。
+        let _hub = self.handle.enter();
+        self.keys.logins.spawn_always(async move {
             let now_ms = keys.clock.now_ms();
             let checked = keys.check(&login, now_ms).await;
             drop(login);

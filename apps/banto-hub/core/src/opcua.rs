@@ -781,26 +781,29 @@ impl OpcUaPublisher {
         self.cut_keys(&dead).await
     }
 
-    /// 利用者を断った記録のうち、まだ書いていないものを監査へ書く。
-    pub(crate) async fn flush_key_denials(&self) {
-        self.keys.flush_denials().await;
+    /// 使われたキーを周期で点検するタスク。DB を触るので、止めるのは合図（abort しない）。
+    pub(crate) fn spawn_key_watch(self: &Arc<Self>) -> SignalledTask {
+        self.spawn_key_watch_every(KEY_CHECK_INTERVAL)
     }
 
-    /// 使われたキーの点検と、断った記録の書き出しを周期で行う。DB を触るので、止めるのは合図
-    /// （abort しない）。
-    pub(crate) fn spawn_key_watch(self: &Arc<Self>) -> SignalledTask {
+    pub(crate) fn spawn_key_watch_every(self: &Arc<Self>, period: Duration) -> SignalledTask {
         let publisher = self.clone();
         SignalledTask::spawn(move |stop| async move {
-            let mut checked = tokio::time::Instant::now();
-            while !sleep_or_stop(&stop, DENIAL_FLUSH_INTERVAL).await {
-                publisher.flush_key_denials().await;
-                if checked.elapsed() >= KEY_CHECK_INTERVAL {
-                    checked = tokio::time::Instant::now();
-                    publisher.check_keys().await;
-                }
+            while !sleep_or_stop(&stop, period).await {
+                publisher.check_keys().await;
             }
-            publisher.flush_key_denials().await;
         })
+    }
+
+    /// 利用者を断った記録を監査へ書くタスク。点検とは別にする（[`crate::opcua_keys`]）。止める合図は
+    /// [`Self::shutdown`] の後に出す。
+    pub(crate) fn spawn_denial_writer(&self) -> SignalledTask {
+        self.keys.spawn_denial_writer(DENIAL_FLUSH_INTERVAL)
+    }
+
+    /// 終わっていない照合と、監査に書けていない断りの件数（終了のログ用）。
+    pub(crate) fn denials_left(&self) -> (usize, u64) {
+        self.keys.left()
     }
 
     /// `generation` の起動が終わるのを `limit` まで待ち、結果と（失敗なら）理由を返す。理由から

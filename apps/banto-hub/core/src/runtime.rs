@@ -130,8 +130,10 @@
 //! **DB 登録の監査の障害からの復帰**（#1710、`crate::db_resources::spawn_recovery`）: 下の剪定・
 //! 流し込みと同じく、冒頭で止める合図だけを出し、並べて終わりを待つ（同じ上限）。
 //!
-//! **OPC UA のキーの点検と断った記録**（#1017、`OpcUaPublisher::spawn_key_watch`）: 合図は
-//! `opcua.shutdown()` の後に出す（最後の照合で断った記録まで監査に書く）。終わりは上と並べて待つ。
+//! **OPC UA のキーの点検と断った記録**（#1017、`OpcUaPublisher::spawn_key_watch`・
+//! `spawn_denial_writer`）: 合図はどちらも `opcua.shutdown()` の後に出し、終わりは上と並べて待つ。
+//! 断った記録は、残った照合の終わりを上限つきで待ってから最後に書くので、待つ上限はその分長い。
+//! 書ききれなければ件数を 1 行ログに出す。
 //!
 //! **24 時間の剪定と監査の保留の流し込み**（`spawn_prune_task`・`crate::audit_spool::spawn_flusher`、
 //! いずれも `crate::background_task::SignalledTask`）: 冒頭で止める合図だけを出し、書込み監査の
@@ -1172,6 +1174,15 @@ impl HubRuntime {
             ));
             crate::settings::OpcUaSettings::default()
         });
+        // #1017: 読み違えた値で黙って匿名を通さない（「求める」と読む）。知らせるのは起動の 1 回だけ。
+        if matches!(
+            crate::settings::opcua_require_api_key_is_invalid(&manager.pool()).await,
+            Ok(true)
+        ) {
+            log_err_line(
+                "banto-hub: [WARN] OPC UA の「API キーを求める」の保存値が true でも false でもないため、求める設定として扱います（匿名の接続を断ります）。OPC UA の設定を保存し直してください",
+            );
+        }
         // #1017: エンドポイントの選択のキーが無い DB（更新の後の最初の起動）では、読んだ値を
         // ここで 1 回だけ保存する。無効のまま更新した Hub で、後から有効にしたときに
         // 「更新の前から有効」と読まれて平文が開かないようにする。管理 API を開く前なので
@@ -1476,8 +1487,10 @@ impl HubRuntime {
         // から起こす。止めるのは合図（DB を触るので abort しない。`shutdown_and_report`）。
         let db_command_recovery_task = crate::db_resources::spawn_recovery(manager.clone());
         // #1017: OPC UA で使われたキーの点検と、利用者を断った監査の書き出し。同じく最後に起こす。
+        // 監査の書込みが詰まっても点検が遅れないよう、別のタスクにする。
         // 止めるのは合図（DB を触るので abort しない。`shutdown_and_report`）。
         let opcua_key_watch = opcua.spawn_key_watch();
+        let opcua_denial_writer = opcua.spawn_denial_writer();
 
         log_line(&format!("banto-hub: DB at {db_path}"));
         log_line(&format!("banto-hub: data dir at {}", data_dir.display()));
@@ -1539,6 +1552,7 @@ impl HubRuntime {
             audit_spool_task,
             db_command_recovery_task,
             opcua_key_watch,
+            opcua_denial_writer,
             pool,
             write_audit,
             rejection_writer,
@@ -1673,6 +1687,8 @@ pub struct RunningHub {
     db_command_recovery_task: SignalledTask,
     /// #1017: [`crate::opcua::OpcUaPublisher::spawn_key_watch`]。
     opcua_key_watch: SignalledTask,
+    /// #1017: [`crate::opcua::OpcUaPublisher::spawn_denial_writer`]。
+    opcua_denial_writer: SignalledTask,
     /// 外部 DB 連携 S2: DB Source のポーリングエンジン
     /// （`crate::hub::CollectorManager` が所有する `Arc` の複製 -
     /// [`RunningHub::shutdown`] が接続タスクを止めるために持つ）。
@@ -1907,9 +1923,13 @@ impl RunningHub {
         // 同じ理由で `manager.shutdown()` より先に止める。
         self.grpc_server.shutdown().await;
         self.opcua.shutdown().await;
-        // 新しい照合はもう来ないので、断った記録の残りを書いて終わらせる（終わりは pool を閉じる前
-        // に待つ）。
+        // 新しい照合はもう来ないので、点検を止め、残った照合の終わりを待って断った記録の残りを
+        // 書かせる（終わりは pool を閉じる前に待つ。上限はこの合図から数える）。
         self.opcua_key_watch.signal_stop();
+        self.opcua_denial_writer.signal_stop();
+        let opcua_denials_deadline = tokio::time::Instant::now()
+            + crate::opcua_keys::LOGIN_LIMIT
+            + background_task_stop_timeout();
         self.manager.shutdown().await;
         self.sessions.shutdown().await;
         // H2: broker を止めたので、走っていた時計合わせの回も終わっている（`TaskGone`
@@ -2012,8 +2032,17 @@ impl RunningHub {
         // - 監査の流し込み: 監査を書く切り離したタスクの待ちの後。流し込みは行が入ってから
         //   ファイルを消すので、途中で上限を過ぎても失われない（次の起動で流し直す）。
         // - DB 登録の監査の復帰: 走っている 1 回（1 つの取引）だけを待つ。
-        // - OPC UA のキーの点検: 走っている 1 回と、断った記録の書き出し。
-        let (write_audit_prune_done, prune_done, spool_done, recovery_done, opcua_keys_done) = tokio::join!(
+        // - OPC UA のキーの点検: 走っている 1 回だけを待つ（起動し直しの待ちは
+        //   `opcua.shutdown()` で終わっている）。
+        // - OPC UA の断った記録: 残った照合と、最後の書き出し。
+        let (
+            write_audit_prune_done,
+            prune_done,
+            spool_done,
+            recovery_done,
+            opcua_keys_done,
+            opcua_denials_done,
+        ) = tokio::join!(
             self.write_audit_prune_task
                 .stop_and_join(WRITE_AUDIT_PRUNE_STOP_TIMEOUT),
             self.prune_task
@@ -2024,13 +2053,19 @@ impl RunningHub {
                 .stop_and_join(background_task_stop_timeout()),
             self.opcua_key_watch
                 .stop_and_join(background_task_stop_timeout()),
+            self.opcua_denial_writer.stop_and_join(
+                opcua_denials_deadline.saturating_duration_since(tokio::time::Instant::now())
+            ),
         );
+        let (opcua_logins, opcua_unwritten) = self.opcua.denials_left();
         let tasks_finished = detached_done
             && write_audit_prune_done
             && prune_done
             && spool_done
             && recovery_done
-            && opcua_keys_done;
+            && opcua_keys_done
+            && opcua_denials_done
+            && opcua_logins == 0;
         if !write_audit_prune_done {
             log_err_line(&format!(
                 "banto-hub: [WARN] 書込み監査の剪定のタスクが {} 秒のうちに止まりませんでした",
@@ -2059,6 +2094,11 @@ impl RunningHub {
             log_err_line(&format!(
                 "banto-hub: [WARN] OPC UA のキーの点検のタスクが {} 秒のうちに止まりませんでした",
                 BACKGROUND_TASK_STOP_TIMEOUT.as_secs()
+            ));
+        }
+        if !opcua_denials_done || opcua_logins > 0 || opcua_unwritten > 0 {
+            log_err_line(&format!(
+                "banto-hub: [WARN] OPC UA の利用者を断った記録を書き切れないまま終了へ進みます（書けていない断り {opcua_unwritten} 件、終わっていない照合 {opcua_logins} 件）"
             ));
         }
         // #945 の総点検: 書込みの入口（REST・gRPC・MCP）が止まったので、拒否の監査の
@@ -3484,6 +3524,52 @@ mod tests {
             );
             pool.close().await;
         }
+    }
+
+    /// #1017: 「API キーを求める」の壊れた値は求めると読む。平文も開く組み合わせになれば OPC UA
+    /// だけが理由つきで失敗し、Hub は動く。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unreadable_opcua_key_choice_with_plain_fails_only_opcua() {
+        let dir = crate::test_support::TempDir::new("hub-runtime-opcua-key-choice");
+        let db_path = dir
+            .path()
+            .join("registry.sqlite3")
+            .to_string_lossy()
+            .into_owned();
+        let pool = init_db(&db_path).await.expect("init DB");
+        SettingsService::new(Db::Sqlite(pool.clone()))
+            .set_many(&[
+                ("opcua.enabled", "true"),
+                ("opcua.secure_endpoint", "true"),
+                ("opcua.sign_only_endpoint", "false"),
+                ("opcua.plain_endpoint", "true"),
+                ("opcua.require_api_key", "tru"),
+            ])
+            .await
+            .expect("settings");
+        pool.close().await;
+        let hub = HubRuntime::start(HubConfig {
+            drivers: crate::test_support::test_drivers(),
+            db_path,
+            port_override: Some(0),
+            bind_override: Some("127.0.0.1".to_owned()),
+            data_dir_override: Some(dir.path().join("data")),
+            profile_id: "test-opcua-key-choice".to_owned(),
+            host_kind: HubHostKind::Console,
+            skip_profile_lock: true,
+            default_tls: None,
+        })
+        .await
+        .expect("Hub は起動する");
+        let status = hub.opcua.status();
+        assert_eq!(status.state, crate::opcua::OpcUaState::Failed);
+        let reason = status.error.expect("reason");
+        assert!(reason.contains("requireApiKey"), "{reason}");
+        tokio::net::TcpStream::connect(hub.server.local_addr())
+            .await
+            .expect("REST は待ち受けている");
+        let report = hub.shutdown_and_report().await;
+        assert!(report.db_closed && report.tasks_finished);
     }
 
     /// OPC UA の管理 API の試験用: 生の HTTP/1.0 で 1 回呼び、状態と JSON を返す。
