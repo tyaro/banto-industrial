@@ -75,6 +75,18 @@
 //!   ときは [`STOP_LIMIT`] まで普通に閉じるのを待ってから runtime ごと終わらせる。
 //!   async-opcua の停止は、接続ごとに残りの応答を送り終えるのを待つので、受け取らない相手が
 //!   1 つあると終わらず、その接続も残るため。
+//!
+//! ## API キーが使えなくなったときの切断（#1017、opcua-security-design §3.3）
+//!
+//! 照合と、使われたキーの覚えは [`crate::opcua_keys`]。キーが使えなくなったら、DB に保存した後に
+//! [`OpcUaPublisher::cut_key`]（失効・削除の口は [`CollectorManager::cut_opcua_key`] から）を呼ぶ。
+//! 使われたキーなら [`OpcUaPublisher::restart`] で全部の接続を切る。これらを通らない変更（期限切れ・
+//! DB の直接の書き換え）は、[`OpcUaPublisher::spawn_key_watch`] が [`KEY_CHECK_INTERVAL`] ごとに
+//! 見つける。
+//! - 覚えは、起動タスクが前の起動の後始末を待ち終えてから、次のサーバーを開く直前に消す
+//!   （[`OpcUaPublisher::run_start`]）。ほかでは消さない。
+//! - ロックの順序は「設定の書込みの鍵 → 証明書の gate」「`inner`」「覚え」で、覚えがいちばん内側。
+//!   覚えと `inner` は同時に持たない（覚えのロックを離してから起動し直す）。
 
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
@@ -89,16 +101,19 @@ use banto_opcua_server::model::{
     Quality as UaQuality, SampleTimestamps, SecurityPolicy, TagMetadata, TagType, ValueScaling,
 };
 use banto_opcua_server::{
-    Error as UaError, OpcUaServer, RunningServer, SecurityEvent, ServerConfig, TagReading,
+    Error as UaError, OpcUaServer, RunningServer, SecurityEvent, ServerConfig, ServerHandlers,
+    TagReading,
 };
 use futures_util::future::{BoxFuture, FutureExt};
 use serde::Serialize;
 use tokio::sync::{watch, Mutex};
 use tokio::task::JoinHandle;
 
+use crate::background_task::{sleep_or_stop, SignalledTask};
 use crate::hub::{read_current_view, CollectorManager, CurrentView, Route, TagEntry};
 use crate::hub_log::log_err_line;
-use crate::opcua_certificates::CertificateGate;
+use crate::opcua_certificates::{CertificateGate, OpcUaRestart, RESTART_WAIT};
+use crate::opcua_keys::OpcUaKeys;
 use crate::opcua_pki::PkiPlace;
 use crate::settings::OpcUaSettings;
 
@@ -107,6 +122,12 @@ const POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// `initialize` が listener の起動の結果を待つ上限（ハング検出用）。超えたら
 /// 警告の行を出して Hub の起動を続ける（状態は `starting` のまま見える）。
 const SETTLE_LIMIT: Duration = Duration::from_secs(120);
+
+/// 使われたキーがまだ使えるかを点検する間隔。
+const KEY_CHECK_INTERVAL: Duration = Duration::from_secs(10);
+
+/// 利用者を断った記録を監査へ書く間隔。
+const DENIAL_FLUSH_INTERVAL: Duration = Duration::from_secs(2);
 
 /// listener と接続が普通に閉じるのを待つ上限。超えたら接続を強制的に切る。
 const STOP_LIMIT: Duration = Duration::from_secs(3);
@@ -304,18 +325,26 @@ pub enum OpcUaRestartResult {
 /// 利用者のうち、確かめ済みの記録にある（記録が無ければ利用者のアカウントに解決できる）
 /// ものも、置き場の許可リストに入る（[`crate::opcua_pki::prepare`]）。
 ///
-/// `gate` は、管理者が断った証明書の記録（`None` はテストだけ）。
+/// `gate` は管理者が断った証明書の記録、`keys` は利用者の照合（どちらも `None` はテストだけ）。
 fn real_starter(
     profile: Option<crate::opcua_pki::PkiProfile>,
     gate: Option<CertificateGate>,
+    keys: Option<Arc<OpcUaKeys>>,
 ) -> Starter {
     Arc::new(move |config| {
         let profile = profile.clone();
         let gate = gate.clone();
+        let keys = keys.clone();
         Box::pin(async move {
             let handle = tokio::runtime::Handle::current();
             tokio::task::spawn_blocking(move || {
-                start_blocking(&handle, config, profile.as_ref(), gate.as_ref())
+                start_blocking(
+                    &handle,
+                    config,
+                    profile.as_ref(),
+                    gate.as_ref(),
+                    keys.as_ref(),
+                )
             })
             .await
             .map_err(|err| format!("OPC UA の起動処理が異常終了しました: {err}"))?
@@ -325,7 +354,7 @@ fn real_starter(
 
 /// blocking 用のスレッドで行う起動の本体（置き場を握る（サービスだけ）→ 置き場の確かめ →
 /// 断った証明書を信頼の一覧から外す → `OpcUaServer::start`）。`handle` は Hub の runtime
-/// （DB を読む）。
+/// （DB を読む。利用者の照合もここで行う）。
 ///
 /// サービス（`profile.pin` が `Some`）では、鍵を作る・読む前に置き場の木を握り
 /// （[`crate::opcua_pki::pin`]。#623 PR6）、banto-opcua には握ったハンドルの本当のパスを渡す。
@@ -335,6 +364,7 @@ fn start_blocking(
     mut config: ServerConfig,
     profile: Option<&crate::opcua_pki::PkiProfile>,
     gate: Option<&CertificateGate>,
+    keys: Option<&Arc<OpcUaKeys>>,
 ) -> Result<Started, String> {
     #[cfg(test)]
     start_gate::wait(config.port);
@@ -348,9 +378,13 @@ fn start_blocking(
         pki_pin = opened.into_pin();
     }
     let pki_dir = config.pki_dir.clone();
+    let mut handlers = ServerHandlers::default();
+    if let Some(keys) = keys {
+        handlers = handlers.with_user_authenticator(keys.authenticator(handle.clone()));
+    }
     let runtime = ServerRuntime::new()?;
     let server = runtime
-        .block_on(OpcUaServer::start(config))
+        .block_on(OpcUaServer::start_with_handlers(config, handlers))
         .map_err(|err| describe_start_error(&err, pki_dir.as_deref()))?;
     Ok(Started {
         server,
@@ -487,6 +521,8 @@ pub struct OpcUaPublisher {
     place: Option<PkiPlace>,
     /// 管理者が断った証明書の記録（起動のときと、証明書の API が使う）。
     gate: CertificateGate,
+    /// 利用者の照合と、使われたキーの覚え。
+    keys: Arc<OpcUaKeys>,
 }
 
 impl OpcUaPublisher {
@@ -501,16 +537,18 @@ impl OpcUaPublisher {
         profile: Option<crate::opcua_pki::PkiProfile>,
     ) -> Arc<Self> {
         let gate = CertificateGate::new(manager.pool());
+        let keys = OpcUaKeys::new(manager.pool(), manager.clock());
         let place = PkiPlace {
             dir: pki_dir,
             profile: profile.clone(),
         };
         Self::with_starter(
             manager,
-            real_starter(profile, Some(gate.clone())),
+            real_starter(profile, Some(gate.clone()), Some(keys.clone())),
             crate::opcua_certificates::regenerator(place.clone()),
             Some(place),
             gate,
+            keys,
         )
     }
 
@@ -520,8 +558,9 @@ impl OpcUaPublisher {
         regenerator: Regenerator,
         place: Option<PkiPlace>,
         gate: CertificateGate,
+        keys: Arc<OpcUaKeys>,
     ) -> Arc<Self> {
-        Arc::new(Self {
+        let publisher = Arc::new(Self {
             manager,
             server: RwLock::new(None),
             inner: Mutex::new(Inner {
@@ -541,7 +580,10 @@ impl OpcUaPublisher {
             regenerator,
             place,
             gate,
-        })
+            keys,
+        });
+        publisher.manager.set_opcua_publisher(&publisher);
+        publisher
     }
 
     /// 鍵と証明書の置き場（証明書の API が、サーバーと同じ決まりで使う）。
@@ -552,6 +594,12 @@ impl OpcUaPublisher {
     /// 管理者が断った証明書の記録。
     pub(crate) fn gate(&self) -> &CertificateGate {
         &self.gate
+    }
+
+    /// 利用者の照合と、使われたキーの覚え。
+    #[cfg(test)]
+    pub(crate) fn keys(&self) -> &Arc<OpcUaKeys> {
+        &self.keys
     }
 
     /// 今の listener の状態（`GET /api/opcua-status`）。
@@ -699,6 +747,60 @@ impl OpcUaPublisher {
         }
         let settings = inner.settings.clone()?;
         Some(self.begin_start(&mut inner, &settings).await)
+    }
+
+    /// キー `id` が使えなくなったことを DB に**保存した後に**呼ぶ。OPC UA で使われたキーなら、
+    /// サーバーを起動し直して全部の接続を切り、結果を待つ。使われていなければ `None`。
+    ///
+    /// 途中で捨てられると切らないまま終わるので、切り離したタスクから呼ぶ。
+    pub(crate) async fn cut_key(self: &Arc<Self>, id: i64) -> Option<OpcUaRestart> {
+        self.cut_keys(&[id]).await
+    }
+
+    async fn cut_keys(self: &Arc<Self>, ids: &[i64]) -> Option<OpcUaRestart> {
+        let used = self.keys.used_among(ids).await;
+        if used.is_empty() {
+            return None;
+        }
+        log_err_line(&format!(
+            "banto-hub: OPC UA で使われた API キー（id {used:?}）が使えなくなったので、OPC UA の全部の接続を切ります"
+        ));
+        let generation = self.restart().await;
+        let (result, error) = self.wait_restart(generation, RESTART_WAIT).await;
+        Some(OpcUaRestart { result, error })
+    }
+
+    /// 使われたキーを点検し、使えなくなったものがあれば切る（失効の口を通らない変更と期限切れ）。
+    /// 動いていなければ何もしない。起動の途中は、起動済みになった後の回で見る。
+    pub(crate) async fn check_keys(self: &Arc<Self>) -> Option<OpcUaRestart> {
+        if self.status.borrow().state != OpcUaState::Running {
+            return None;
+        }
+        let dead = self.keys.unusable().await;
+        // 見ている間に失効の口が切っていれば、覚えはもう無い。
+        self.cut_keys(&dead).await
+    }
+
+    /// 利用者を断った記録のうち、まだ書いていないものを監査へ書く。
+    pub(crate) async fn flush_key_denials(&self) {
+        self.keys.flush_denials().await;
+    }
+
+    /// 使われたキーの点検と、断った記録の書き出しを周期で行う。DB を触るので、止めるのは合図
+    /// （abort しない）。
+    pub(crate) fn spawn_key_watch(self: &Arc<Self>) -> SignalledTask {
+        let publisher = self.clone();
+        SignalledTask::spawn(move |stop| async move {
+            let mut checked = tokio::time::Instant::now();
+            while !sleep_or_stop(&stop, DENIAL_FLUSH_INTERVAL).await {
+                publisher.flush_key_denials().await;
+                if checked.elapsed() >= KEY_CHECK_INTERVAL {
+                    checked = tokio::time::Instant::now();
+                    publisher.check_keys().await;
+                }
+            }
+            publisher.flush_key_denials().await;
+        })
     }
 
     /// `generation` の起動が終わるのを `limit` まで待ち、結果と（失敗なら）理由を返す。理由から
@@ -869,6 +971,9 @@ impl OpcUaPublisher {
                 return;
             }
         }
+        // 前のサーバーは全部止まり、次はまだ開いていない。使われたキーの覚えを消せるのはここだけ
+        // （モジュール doc「API キーが使えなくなったときの切断」）。
+        self.keys.forget_used().await;
         let opened = describe_endpoints(&config);
         let result = (self.starter)(config).await;
         let mut inner = self.inner.lock().await;
@@ -1170,7 +1275,9 @@ fn server_config(
             ]
         } else {
             vec![MessageSecurityMode::SignAndEncrypt]
-        });
+        })
+        // 匿名を断るのは API キーを求めるときだけ。送られてきた利用者名は、どちらでも照合する。
+        .with_anonymous(!settings.require_api_key);
     if let Some(host) = &settings.advertised_host {
         config = config.with_advertised_host(host);
     }
@@ -1194,6 +1301,9 @@ fn describe_endpoints(config: &ServerConfig) -> String {
     }
     if config.none_endpoint {
         kinds.push("平文・匿名（LAN に出すと誰でも値を読める）");
+    }
+    if !config.allow_anonymous {
+        kinds.push("API キーが必要");
     }
     kinds.join(" / ")
 }
@@ -1305,7 +1415,7 @@ pub(crate) mod tests {
                     .send(release_tx)
                     .expect("test receives start calls");
                 release_rx.await.expect("test releases the start")?;
-                real_starter(None, None)(config).await
+                real_starter(None, None, None)(config).await
             })
         });
         (publisher_with(starter).await, calls_rx)
@@ -1339,7 +1449,8 @@ pub(crate) mod tests {
                 RegenerateOutcome::Unchanged("試験では作り直さない".to_owned())
             })
         });
-        OpcUaPublisher::with_starter(manager, starter, regenerator, place, gate)
+        let keys = OpcUaKeys::new(manager.pool(), manager.clock());
+        OpcUaPublisher::with_starter(manager, starter, regenerator, place, gate, keys)
     }
 
     pub(crate) fn free_port() -> u16 {
@@ -1694,7 +1805,7 @@ pub(crate) mod tests {
     async fn a_second_start_reuses_the_key_and_certificate() {
         let root = crate::test_support::TempDir::new("opcua-pki-reuse");
         let pki = crate::opcua_pki::pki_dir(&root.path().join("data"));
-        let publisher = publisher_with_pki(real_starter(None, None), Some(pki.clone())).await;
+        let publisher = publisher_with_pki(real_starter(None, None, None), Some(pki.clone())).await;
         let port = free_port();
         let first_started = tokio::time::Instant::now();
         publisher.apply(&enabled(port)).await;
@@ -1826,7 +1937,7 @@ pub(crate) mod tests {
     /// #1017: 平文だけの設定は今までどおり、平文・匿名のエンドポイントだけを開いて読める。
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn plain_only_opens_the_anonymous_endpoint_alone() {
-        let publisher = publisher_with(real_starter(None, None)).await;
+        let publisher = publisher_with(real_starter(None, None, None)).await;
         publisher.apply(&enabled(free_port())).await;
         let running = wait_state(&publisher, OpcUaState::Running).await;
         let endpoint = running.endpoint.expect("endpoint");
@@ -1844,7 +1955,7 @@ pub(crate) mod tests {
         let root = crate::test_support::TempDir::new("opcua-secure-only");
         let pki = crate::opcua_pki::pki_dir(&root.path().join("data"));
         let client_pki = tempfile::tempdir().expect("client PKI");
-        let publisher = publisher_with_pki(real_starter(None, None), Some(pki.clone())).await;
+        let publisher = publisher_with_pki(real_starter(None, None, None), Some(pki.clone())).await;
         publisher.apply(&secure_only(free_port())).await;
         let running = wait_state(&publisher, OpcUaState::Running).await;
         let endpoint = running.endpoint.expect("endpoint");
@@ -1964,7 +2075,7 @@ pub(crate) mod tests {
         let root = crate::test_support::TempDir::new("opcua-sign-only");
         let pki = crate::opcua_pki::pki_dir(&root.path().join("data"));
         let client_pki = tempfile::tempdir().expect("client PKI");
-        let publisher = publisher_with_pki(real_starter(None, None), Some(pki.clone())).await;
+        let publisher = publisher_with_pki(real_starter(None, None, None), Some(pki.clone())).await;
         let settings = OpcUaSettings {
             sign_only_endpoint: true,
             ..secure_only(free_port())
@@ -2015,6 +2126,91 @@ pub(crate) mod tests {
         publisher.shutdown().await;
     }
 
+    /// #1017: 待ち受けを始めたが、まだ「起動済み」になっていないサーバーが通したキーも、失効で
+    /// 起動し直せば切れる。その後始末が済むまで、使われたキーの覚えを消さない。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_key_accepted_by_a_server_still_starting_is_cut() {
+        let root = crate::test_support::TempDir::new("opcua-keys-starting");
+        let pki = crate::opcua_pki::pki_dir(&root.path().join("data"));
+        let peer_pki = tempfile::tempdir().expect("client PKI");
+        // 本物のサーバーを開いてから、起動タスクへ渡す前に止める。
+        let (calls_tx, mut calls) = mpsc::unbounded_channel::<StartCall>();
+        let shared: Arc<std::sync::OnceLock<Arc<OpcUaKeys>>> = Arc::default();
+        let starter: Starter = {
+            let shared = shared.clone();
+            Arc::new(move |config| {
+                let (calls_tx, keys) = (calls_tx.clone(), shared.get().cloned());
+                Box::pin(async move {
+                    let started = real_starter(None, None, keys)(config).await?;
+                    let (release_tx, release_rx) = oneshot::channel();
+                    calls_tx.send(release_tx).expect("test receives");
+                    release_rx.await.expect("test releases")?;
+                    Ok(started)
+                })
+            })
+        };
+        let publisher = publisher_with_pki(starter, Some(pki.clone())).await;
+        assert!(shared.set(publisher.keys().clone()).is_ok());
+        let pool = publisher.manager.pool();
+        let issued = crate::api_keys::ApiKeysService::new(pool.clone())
+            .issue("line-a", Vec::new(), None)
+            .await
+            .expect("issue");
+        let port = free_port();
+        publisher
+            .apply(&OpcUaSettings {
+                require_api_key: true,
+                ..secure_only(port)
+            })
+            .await;
+        let first = next_call(&mut calls).await;
+        assert_eq!(publisher.status().state, OpcUaState::Starting);
+        trust_server(peer_pki.path(), &pki);
+        let endpoint = format!("opc.tcp://127.0.0.1:{port}/");
+        let login = || {
+            client_config(
+                &endpoint,
+                peer_pki.path(),
+                SecurityPolicy::Basic256Sha256,
+                MessageSecurityMode::SignAndEncrypt,
+            )
+            .with_user_name("line-a", issued.key.as_str())
+        };
+        OpcUaClient::connect_with(login())
+            .await
+            .expect_err("unknown certificate");
+        let list = TrustList::new(&pki);
+        let pending = list.certificates().expect("list");
+        list.trust(&pending[0].info.thumbprint).expect("trust");
+        let client = OpcUaClient::connect_with(login()).await.expect("accepted");
+
+        crate::api_keys::ApiKeysService::new(pool)
+            .revoke(issued.id)
+            .await
+            .expect("revoke");
+        let cut = publisher.cut_key(issued.id);
+        let release = async {
+            // 前の起動を終わらせると、そのサーバーは捨てられて次の起動が始まる。
+            while publisher.status().generation == 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(publisher.keys().used_among(&[issued.id]).await, [issued.id]);
+            first.send(Ok(())).expect("release the first start");
+            let second = next_call(&mut calls).await;
+            assert!(publisher.keys().used_among(&[issued.id]).await.is_empty());
+            second.send(Ok(())).expect("release the second start");
+        };
+        let (restart, ()) = tokio::join!(cut, release);
+        assert_eq!(restart.expect("used").result, OpcUaRestartResult::Running);
+        let read = tokio::time::timeout(Duration::from_secs(10), client.read_server_state()).await;
+        assert!(read.expect("切れたと分かる").is_err());
+        assert!(matches!(
+            OpcUaClient::connect_with(login()).await,
+            Err(ClientError::UserRejected(_))
+        ));
+        publisher.shutdown().await;
+    }
+
     /// tyaro/banto-opcua#64: `close_tree` が `pki/trusted/`・`pki/rejected/` にも置く、利用者に
     /// 読めない印（`.banto-safe-root`。SYSTEM・Administrators だけ）があっても、起動のたびの
     /// 信頼の一覧の移行（`TrustList::migrate`）が印を開いて `PermissionDenied` で
@@ -2056,7 +2252,7 @@ pub(crate) mod tests {
                 marker.display()
             );
         }
-        let publisher = publisher_with_pki(real_starter(None, None), Some(pki.clone())).await;
+        let publisher = publisher_with_pki(real_starter(None, None, None), Some(pki.clone())).await;
         publisher.apply(&enabled(free_port())).await;
         wait_state(&publisher, OpcUaState::Running).await;
         publisher.shutdown().await;
@@ -2076,7 +2272,7 @@ pub(crate) mod tests {
         crate::opcua_pki::prepare(&pki, None).expect("pki dir");
         let blocker = pki.join("own").join("cert.der");
         std::fs::create_dir_all(blocker.join("blocker")).unwrap();
-        let publisher = publisher_with_pki(real_starter(None, None), Some(pki.clone())).await;
+        let publisher = publisher_with_pki(real_starter(None, None, None), Some(pki.clone())).await;
         let settings = enabled(free_port());
         publisher.apply(&settings).await;
         let failed = wait_state(&publisher, OpcUaState::Failed).await;
@@ -2116,7 +2312,7 @@ pub(crate) mod tests {
             assert!(output.status.success(), "icacls {args:?}: {output:?}");
         };
         icacls(&["/grant", "*S-1-5-32-545:(OI)(CI)(R)"]);
-        let publisher = publisher_with_pki(real_starter(None, None), Some(pki.clone())).await;
+        let publisher = publisher_with_pki(real_starter(None, None, None), Some(pki.clone())).await;
         let settings = enabled(free_port());
         publisher.apply(&settings).await;
         let failed = wait_state(&publisher, OpcUaState::Failed).await;
@@ -2428,9 +2624,11 @@ pub(crate) mod tests {
     ) -> Result<Started, String> {
         let config = server_config(settings, Some(&pki)).expect("config");
         let handle = tokio::runtime::Handle::current();
-        tokio::task::spawn_blocking(move || start_blocking(&handle, config, Some(&profile), None))
-            .await
-            .expect("start_blocking")
+        tokio::task::spawn_blocking(move || {
+            start_blocking(&handle, config, Some(&profile), None, None)
+        })
+        .await
+        .expect("start_blocking")
     }
 
     /// サービスの経路では、`pki` か `own` がジャンクションなら、置き場の木を握る段で
@@ -2594,7 +2792,7 @@ pub(crate) mod tests {
         let client_pki = tempfile::tempdir().expect("client PKI");
         let (dirs, profile) = held_profile(root.path(), true);
         let pki = crate::opcua_pki::pki_dir(dirs.data.final_path());
-        let manager = publisher_with(real_starter(None, None))
+        let manager = publisher_with(real_starter(None, None, None))
             .await
             .manager
             .clone();
@@ -2794,7 +2992,7 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_restart_cuts_a_peer_that_stops_reading() {
         use tokio::io::AsyncReadExt;
-        let publisher = publisher_with(real_starter(None, None)).await;
+        let publisher = publisher_with(real_starter(None, None, None)).await;
         let port = free_port();
         publisher.apply(&enabled(port)).await;
         wait_state(&publisher, OpcUaState::Running).await;
@@ -2882,17 +3080,19 @@ pub(crate) mod tests {
                     RegenerateOutcome::Inconsistent("組が分からない".to_owned())
                 })
             });
-            let manager = publisher_with(real_starter(None, None))
+            let manager = publisher_with(real_starter(None, None, None))
                 .await
                 .manager
                 .clone();
             let gate = CertificateGate::new(manager.pool());
+            let keys = OpcUaKeys::new(manager.pool(), manager.clock());
             let publisher = OpcUaPublisher::with_starter(
                 manager,
-                real_starter(None, Some(gate.clone())),
+                real_starter(None, Some(gate.clone()), None),
                 regenerator,
                 Some(place),
                 gate,
+                keys,
             );
             let settings = secure_only(free_port());
             publisher.apply(&settings).await;

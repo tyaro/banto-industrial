@@ -901,6 +901,17 @@ pub(crate) fn validate_opcua_settings(config: &crate::settings::OpcUaSettings) -
             "署名だけの接続は、暗号化した接続を開くときだけ選べます",
         );
     }
+    if config.require_api_key && config.plain_endpoint {
+        invalid(
+            "requireApiKey",
+            "平文の接続では API キーを受け取れません。平文の接続を閉じるか、API キーを求めない設定にしてください",
+        );
+    } else if config.require_api_key && !config.secure_endpoint {
+        invalid(
+            "requireApiKey",
+            "API キーは、暗号化した接続を開くときだけ求められます",
+        );
+    }
     errors
 }
 
@@ -956,7 +967,8 @@ async fn opcua_settings_put(
                 "advertisedHost": config.advertised_host,
                 "secureEndpoint": config.secure_endpoint,
                 "signOnlyEndpoint": config.sign_only_endpoint,
-                "plainEndpoint": config.plain_endpoint}),
+                "plainEndpoint": config.plain_endpoint,
+                "requireApiKey": config.require_api_key}),
             ),
         )
         .await;
@@ -1106,6 +1118,34 @@ mod opcua_settings_tests {
                 .map(|e| e.field)
                 .collect();
             assert_eq!(fields, expected, "{config:?}");
+        }
+    }
+
+    /// #1017: API キーは、暗号化した接続を開き、平文を開かないときだけ求められる。
+    #[test]
+    fn an_api_key_needs_a_secure_endpoint_without_plain() {
+        for (secure, sign_only, plain, accepted) in [
+            (true, false, false, true),
+            (true, true, false, true),
+            (true, false, true, false),
+            (false, false, true, false),
+            (false, false, false, false),
+        ] {
+            for enabled in [true, false] {
+                let config = crate::settings::OpcUaSettings {
+                    enabled,
+                    secure_endpoint: secure,
+                    sign_only_endpoint: sign_only,
+                    plain_endpoint: plain,
+                    require_api_key: true,
+                    ..Default::default()
+                };
+                let refused = validate_opcua_settings(&config)
+                    .iter()
+                    .filter(|e| e.field == "requireApiKey")
+                    .count();
+                assert_eq!(refused, usize::from(!accepted), "{config:?}");
+            }
         }
     }
 

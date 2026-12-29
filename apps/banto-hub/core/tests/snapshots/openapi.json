@@ -2539,8 +2539,15 @@
         "type": "object"
       },
       "OpcUaConnectionEvent": {
-        "description": "接続（セッション）を受け付けた・断った記録の 1 件。相手の証明書で断ったものは含まない。\n利用者名を受け付けない今は、利用者名で断ったものも含まない（async-opcua が、土台の記録より手前で断る）。",
+        "description": "接続（セッション）を受け付けた・断った記録の 1 件。相手の証明書で断ったものは含まない。\n平文の接続に利用者名を送ってきて断ったものも含まない（async-opcua が、土台の記録より手前で断る）。",
         "properties": {
+          "apiKeyName": {
+            "description": "`user_accepted` のときの、照合に通った API キーの名前。断った相手が送った名前は出さない。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "at": {
             "description": "記録した時刻（UNIX ミリ秒）。",
             "format": "int64",
@@ -5254,7 +5261,7 @@
                 }
               }
             },
-            "description": "直近 256 件。OPC UA が起動し直すと消える。証明書で断った相手は含まない（`GET /api/opcua-certificates` の `pending`）。利用者名を送ってきて断った相手も、今は含まない。管理者セッション・X-Banto-Client 必須"
+            "description": "直近 256 件。OPC UA が起動し直すと消える。証明書で断った相手は含まない（`GET /api/opcua-certificates` の `pending`）。平文の接続に利用者名を送ってきて断った相手も含まない。管理者セッション・X-Banto-Client 必須"
           }
         },
         "summary": "受け付けた・断った直近の接続。新しい順。",

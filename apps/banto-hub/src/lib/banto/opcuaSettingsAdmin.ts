@@ -15,6 +15,8 @@ export interface OpcUaSettings {
 	signOnlyEndpoint: boolean;
 	/** 平文・匿名のエンドポイントを開く。 */
 	plainEndpoint: boolean;
+	/** つなぐ相手に API キーを求める。 */
+	requireApiKey: boolean;
 }
 
 /**
@@ -56,7 +58,7 @@ function isOpcUaSettings(value: unknown): value is OpcUaSettings {
 	if (typeof value !== 'object' || value === null) return false;
 	const v = value as Record<string, unknown>;
 	return (
-		['enabled', 'secureEndpoint', 'signOnlyEndpoint', 'plainEndpoint'].every(
+		['enabled', 'secureEndpoint', 'signOnlyEndpoint', 'plainEndpoint', 'requireApiKey'].every(
 			(key) => typeof v[key] === 'boolean'
 		) &&
 		['bind', 'endpointPath', 'namespaceUri'].every((key) => typeof v[key] === 'string') &&

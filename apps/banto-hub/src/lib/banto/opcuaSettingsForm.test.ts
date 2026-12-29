@@ -28,7 +28,8 @@ const defaults: OpcUaSettings = {
 	advertisedHost: null,
 	secureEndpoint: true,
 	signOnlyEndpoint: false,
-	plainEndpoint: false
+	plainEndpoint: false,
+	requireApiKey: false
 };
 
 describe('OPC UA 設定フォーム', () => {

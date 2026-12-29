@@ -29,13 +29,14 @@ banto-industrial のリリースノート。日付は JST。バージョンは [
 - OPC UA サーバーの証明書を管理する API（`/api/opcua-certificates`、管理者のセッションだけ）を足しました。つないできた相手の証明書の一覧・取り込み・信頼・拒否・削除と、Hub の証明書のダウンロード・作り直しができます。**信頼をやめるとサーバーを起動し直し、全部の接続をいったん切ります**。断った相手は、一覧から押し出されても、Hub を再起動しても断ったままです（[手順](docs/hub/banto-hub-operations.md#22-opc-ua-の鍵と証明書)、#1017）。
 - 管理画面の「設定 → 接続」の OPC UA で、受ける接続（暗号化・署名だけ・平文）を選べます。平文を LAN に公開する設定は警告を出し続けます。平文の LAN 公開、開いている接続を閉じる変更、Hub の証明書の拇印が変わりうる変更は、保存の前に確かめます（#1017）。
 - 管理画面の「設定 → 接続」の OPC UA に「証明書」を足しました。Hub の証明書の拇印と期限の確認・保存・作り直しと、相手の証明書の信頼・拒否・削除・取り込みができます。つないできて断られた相手は「確認待ち」に出るので、相手の画面の拇印と見比べてから信頼します。信頼をやめるときと作り直すときは、全部の接続が切れることを先に確かめます。確かめている間に別の人が状態を変えていたら、何も変えずに断ります（API は `expectedState`・`expectedThumbprint`、409 `certificate_state_changed`）（[手順](docs/hub/banto-hub-operations.md#証明書の管理画面)、#1017）。
-- 管理画面の「設定 → 接続」の OPC UA に「直近の接続」を足しました（API は `GET /api/opcua-connections`、管理者のセッションだけ）。受け付けた・断った接続の時刻と、暗号化・署名だけ・平文の別、断った理由を、直近 256 件まで新しい順に出します。OPC UA が起動し直すと消えます。証明書で断った相手は「証明書」の「確認待ち」に出ます。利用者名を送ってきて断った相手は、まだ記録に残りません。相手が送った利用者名は、秘密が入りうるので出しません（[見方](docs/hub/banto-hub-operations.md#直近の接続)、#1017）。
+- 管理画面の「設定 → 接続」の OPC UA に「直近の接続」を足しました（API は `GET /api/opcua-connections`、管理者のセッションだけ）。受け付けた・断った接続の時刻と、暗号化・署名だけ・平文の別、断った理由を、直近 256 件まで新しい順に出します。OPC UA が起動し直すと消えます。証明書で断った相手は「証明書」の「確認待ち」に出ます。平文の接続に利用者名を送ってきて断った相手は、記録に残りません。相手が送った利用者名は、秘密が入りうるので出しません（[見方](docs/hub/banto-hub-operations.md#直近の接続)、#1017）。
+- OPC UA サーバーで、つなぐ相手に API キーを求められるようになりました（`PUT /api/opcua-settings` の `requireApiKey`。既定は求めません。今は API だけ）。利用者名にキーの名前、パスワードにキーの文字列を入れます。求めないときも、送られてきたキーが違えば断ります。**OPC UA で使われたキーを失効させると、サーバーを起動し直して全部の接続をいったん切ります**（失効の応答の `opcuaRestart` が結果）。`GET /api/opcua-connections` に、照合に通ったキーの名前（`apiKeyName`）が加わりました（[手順](docs/hub/banto-hub-operations.md#api-キーを求めるrequireapikey)、#1017）。
 - 停止中の Hub の OPC UA を無効にするコマンド `banto-hub disable-opcua` を足しました。控えから戻すと信頼の一覧も戻るため、起動の前に無効にして、一覧と API キーを確かめてから有効にします。DB が無いとき、Hub の設定 DB でないとき、別の profile の DB を指しているときは、設定 DB の中身を変えずに失敗します（[手順](docs/hub/banto-hub-operations.md#控えから戻す別の-pc-へ写すときopc-ua)、#1017）。
 
 変更
 
 - **破壊的変更（API の呼び出し側）:** `PUT /api/opcua-settings` は `If-Match: "<revision>"` が必須になりました。版は `GET`（と `PUT` の 200）の `revision` と `ETag` で返します。無ければ 428 `if_match_required`、形が違えば 412 `invalid_etag`、読んだ後に設定が変わっていれば 412 `opcua_settings_changed` で、何も保存しません。管理画面も、古い画面の保存を断って読み直しを促します（[運用](docs/hub/banto-hub-operations.md#22-opc-ua-の鍵と証明書)、#1017）。
-- **破壊的変更:** 新しく OPC UA を有効にすると、暗号化したエンドポイントだけを開きます。平文・匿名でつなぐ相手（今の ChronoGazer と、Hub の OPC UA の接続を含む）には、「設定 → 接続」の「平文・匿名の接続を受ける」（API は `plainEndpoint: true`）を選んでください。`PUT /api/opcua-settings` では `secureEndpoint`・`signOnlyEndpoint`・`plainEndpoint` が必須になり、無ければ 422 で断ります（#1017）。
+- **破壊的変更:** 新しく OPC UA を有効にすると、暗号化したエンドポイントだけを開きます。平文・匿名でつなぐ相手（今の ChronoGazer と、Hub の OPC UA の接続を含む）には、「設定 → 接続」の「平文・匿名の接続を受ける」（API は `plainEndpoint: true`）を選んでください。`PUT /api/opcua-settings` では `secureEndpoint`・`signOnlyEndpoint`・`plainEndpoint`・`requireApiKey` が必須になり、無ければ 422 で断ります（#1017）。
 - OPC UA の自分の証明書を、PC の時計が有効期間の外でも作り直さなくなりました（警告を出してそのまま使います）。拇印が変わらないので、相手に信頼し直してもらう必要がありません（banto-opcua v0.4.0）。
 
 修正

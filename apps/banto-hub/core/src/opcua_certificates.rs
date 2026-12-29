@@ -76,7 +76,7 @@ use crate::opcua_pki::PkiPlace;
 pub(crate) const MAX_CERTIFICATE_BYTES: usize = 16 * 1024;
 
 /// 起動し直しの結果を応答に載せるために待つ上限。超えたら「起動中」と返す。
-const RESTART_WAIT: Duration = Duration::from_secs(30);
+pub(crate) const RESTART_WAIT: Duration = Duration::from_secs(30);
 
 /// 応答・監査に出す Subject の長さの上限（文字）。
 const SUBJECT_LIMIT: usize = 200;

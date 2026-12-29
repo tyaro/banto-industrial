@@ -51,7 +51,7 @@ async fn accepted_connections_are_listed_newest_first_until_the_restart() {
         .await
         .expect("plain");
     let first = events(&env, 1).await.remove(0);
-    // 項目はこれで全部。相手が送った利用者名は出さない（モジュール doc）。
+    // 項目はこれで全部。断った相手が送った利用者名は出さない（モジュール doc）。
     assert_eq!(
         first,
         json!({
@@ -61,6 +61,7 @@ async fn accepted_connections_are_listed_newest_first_until_the_restart() {
             "securityPolicy": "None",
             "securityMode": "None",
             "reason": null,
+            "apiKeyName": null,
         })
     );
     let now = i64::try_from(

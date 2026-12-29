@@ -310,6 +310,7 @@ export function createHubRoutes(registry: HubRegistry = new HubRegistry()): Demo
 					secureEndpoint: true,
 					signOnlyEndpoint: false,
 					plainEndpoint: false,
+					requireApiKey: false,
 					revision: 'd'.repeat(64)
 				} satisfies LoadedOpcUaSettings)
 		},

@@ -2,9 +2,9 @@
 //! docs/hub/opcua-security-design.md §4）。土台のサーバーがメモリに持つものを写すだけで、
 //! サーバーが起動し直すと消える。管理者のログインのセッションだけが読める。
 //!
-//! **相手が送ってきた利用者名は、応答に出さない。** 今は利用者を照合していないので、来た名前は
-//! どれも確かめていない文字で、API キーやパスワードを名前の欄に入れた相手の秘密がそのまま入りうる。
-//! 段 3 で利用者を照合するようになったら、照合に通った名前に限って出せる。
+//! **断った相手が送ってきた利用者名は、応答に出さない。** 確かめていない文字で、API キーや
+//! パスワードを名前の欄に入れた相手の秘密がそのまま入りうる。出すのは照合に通ったときの名前だけ
+//! （`apiKeyName`）。[`crate::opcua_keys`] は、DB で一致したキーの名前と同じときしか通さない。
 //! `UserRejection::Internal` の中身も、内部の理由なので符号だけにする。
 
 use axum::http::header;
@@ -38,7 +38,7 @@ struct OpcUaConnectionsResponse {
 }
 
 /// 接続（セッション）を受け付けた・断った記録の 1 件。相手の証明書で断ったものは含まない。
-/// 利用者名を受け付けない今は、利用者名で断ったものも含まない（async-opcua が、土台の記録より手前で断る）。
+/// 平文の接続に利用者名を送ってきて断ったものも含まない（async-opcua が、土台の記録より手前で断る）。
 #[derive(Debug, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 struct OpcUaConnectionEvent {
@@ -57,11 +57,17 @@ struct OpcUaConnectionEvent {
     /// `user_rejected` の理由。`unknown_user`・`wrong_password`・`not_permitted`・`timed_out`・
     /// `internal`・`other`。
     reason: Option<&'static str>,
+    /// `user_accepted` のときの、照合に通った API キーの名前。断った相手が送った名前は出さない。
+    api_key_name: Option<String>,
 }
 
 impl From<SecurityEvent> for OpcUaConnectionEvent {
     fn from(event: SecurityEvent) -> Self {
         let (outcome, kind, reason) = describe(&event.kind);
+        let api_key_name = match event.kind {
+            SecurityEventKind::UserAccepted { user_name } => Some(user_name),
+            _ => None,
+        };
         Self {
             // 1970 年より前は時計の狂い。並べて出せればよいので 0 にする。
             at: event
@@ -75,6 +81,7 @@ impl From<SecurityEvent> for OpcUaConnectionEvent {
             security_policy: event.security_policy.to_string(),
             security_mode: event.security_mode.to_string(),
             reason,
+            api_key_name,
         }
     }
 }
@@ -115,7 +122,7 @@ pub(super) fn routes(publisher: Arc<OpcUaPublisher>) -> Router {
 
 /// 受け付けた・断った直近の接続。新しい順。
 #[utoipa::path(get, path = "/api/opcua-connections", tag = "opcua-connections",
-    responses((status = 200, body = OpcUaConnectionsResponse, description = "直近 256 件。OPC UA が起動し直すと消える。証明書で断った相手は含まない（`GET /api/opcua-certificates` の `pending`）。利用者名を送ってきて断った相手も、今は含まない。管理者セッション・X-Banto-Client 必須")))]
+    responses((status = 200, body = OpcUaConnectionsResponse, description = "直近 256 件。OPC UA が起動し直すと消える。証明書で断った相手は含まない（`GET /api/opcua-certificates` の `pending`）。平文の接続に利用者名を送ってきて断った相手も含まない。管理者セッション・X-Banto-Client 必須")))]
 async fn list(State(publisher): State<Arc<OpcUaPublisher>>) -> Response {
     let (state, events) = publisher.security_events();
     let events = events.into_iter().rev().map(Into::into).collect();

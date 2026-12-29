@@ -130,6 +130,9 @@
 //! **DB 登録の監査の障害からの復帰**（#1710、`crate::db_resources::spawn_recovery`）: 下の剪定・
 //! 流し込みと同じく、冒頭で止める合図だけを出し、並べて終わりを待つ（同じ上限）。
 //!
+//! **OPC UA のキーの点検と断った記録**（#1017、`OpcUaPublisher::spawn_key_watch`）: 合図は
+//! `opcua.shutdown()` の後に出す（最後の照合で断った記録まで監査に書く）。終わりは上と並べて待つ。
+//!
 //! **24 時間の剪定と監査の保留の流し込み**（`spawn_prune_task`・`crate::audit_spool::spawn_flusher`、
 //! いずれも `crate::background_task::SignalledTask`）: 冒頭で止める合図だけを出し、書込み監査の
 //! 剪定と並べて（`join!`）pool を閉じる前に終わりを待つ（上限 [`BACKGROUND_TASK_STOP_TIMEOUT`]）。
@@ -140,7 +143,7 @@
 //! **5 秒の上限はこの待ちを含まない**（収集の停止自体が同じディスクへの書き切りを待つので、上限で
 //! 飛ばすとデータを失う）。流し込みは切り離したタスクの待ちの後に待つ。
 //!
-//! **profile の排他**: 設定 DB を閉じ終え、かつ上の 3 つの背景のタスクと切り離したタスクがすべて
+//! **profile の排他**: 設定 DB を閉じ終え、かつ上の背景のタスクと切り離したタスクがすべて
 //! 終わったとき（[`HubShutdownReport`]）だけ離す。どれかが残れば、プロセスの終わりまで持つ。
 //!
 //! **DB Source の位置**（S2、docs/hub/banto-hub-external-db-design.md §4.2）:
@@ -1472,6 +1475,9 @@ impl HubRuntime {
         // 済んでいて、そこでの障害・停止の合図も残っている。失敗しうる起動手順がすべて済んで
         // から起こす。止めるのは合図（DB を触るので abort しない。`shutdown_and_report`）。
         let db_command_recovery_task = crate::db_resources::spawn_recovery(manager.clone());
+        // #1017: OPC UA で使われたキーの点検と、利用者を断った監査の書き出し。同じく最後に起こす。
+        // 止めるのは合図（DB を触るので abort しない。`shutdown_and_report`）。
+        let opcua_key_watch = opcua.spawn_key_watch();
 
         log_line(&format!("banto-hub: DB at {db_path}"));
         log_line(&format!("banto-hub: data dir at {}", data_dir.display()));
@@ -1532,6 +1538,7 @@ impl HubRuntime {
             write_audit_prune_task,
             audit_spool_task,
             db_command_recovery_task,
+            opcua_key_watch,
             pool,
             write_audit,
             rejection_writer,
@@ -1664,6 +1671,8 @@ pub struct RunningHub {
     /// #1710: DB 登録の監査の障害からの復帰（`crate::db_resources::spawn_recovery`）。
     /// 止めるのは合図（abort しない）。
     db_command_recovery_task: SignalledTask,
+    /// #1017: [`crate::opcua::OpcUaPublisher::spawn_key_watch`]。
+    opcua_key_watch: SignalledTask,
     /// 外部 DB 連携 S2: DB Source のポーリングエンジン
     /// （`crate::hub::CollectorManager` が所有する `Arc` の複製 -
     /// [`RunningHub::shutdown`] が接続タスクを止めるために持つ）。
@@ -1898,6 +1907,9 @@ impl RunningHub {
         // 同じ理由で `manager.shutdown()` より先に止める。
         self.grpc_server.shutdown().await;
         self.opcua.shutdown().await;
+        // 新しい照合はもう来ないので、断った記録の残りを書いて終わらせる（終わりは pool を閉じる前
+        // に待つ）。
+        self.opcua_key_watch.signal_stop();
         self.manager.shutdown().await;
         self.sessions.shutdown().await;
         // H2: broker を止めたので、走っていた時計合わせの回も終わっている（`TaskGone`
@@ -2000,7 +2012,8 @@ impl RunningHub {
         // - 監査の流し込み: 監査を書く切り離したタスクの待ちの後。流し込みは行が入ってから
         //   ファイルを消すので、途中で上限を過ぎても失われない（次の起動で流し直す）。
         // - DB 登録の監査の復帰: 走っている 1 回（1 つの取引）だけを待つ。
-        let (write_audit_prune_done, prune_done, spool_done, recovery_done) = tokio::join!(
+        // - OPC UA のキーの点検: 走っている 1 回と、断った記録の書き出し。
+        let (write_audit_prune_done, prune_done, spool_done, recovery_done, opcua_keys_done) = tokio::join!(
             self.write_audit_prune_task
                 .stop_and_join(WRITE_AUDIT_PRUNE_STOP_TIMEOUT),
             self.prune_task
@@ -2009,9 +2022,15 @@ impl RunningHub {
                 .stop_and_join(background_task_stop_timeout()),
             self.db_command_recovery_task
                 .stop_and_join(background_task_stop_timeout()),
+            self.opcua_key_watch
+                .stop_and_join(background_task_stop_timeout()),
         );
-        let tasks_finished =
-            detached_done && write_audit_prune_done && prune_done && spool_done && recovery_done;
+        let tasks_finished = detached_done
+            && write_audit_prune_done
+            && prune_done
+            && spool_done
+            && recovery_done
+            && opcua_keys_done;
         if !write_audit_prune_done {
             log_err_line(&format!(
                 "banto-hub: [WARN] 書込み監査の剪定のタスクが {} 秒のうちに止まりませんでした",
@@ -2033,6 +2052,12 @@ impl RunningHub {
         if !recovery_done {
             log_err_line(&format!(
                 "banto-hub: [WARN] DB 登録の監査の復帰のタスクが {} 秒のうちに止まりませんでした",
+                BACKGROUND_TASK_STOP_TIMEOUT.as_secs()
+            ));
+        }
+        if !opcua_keys_done {
+            log_err_line(&format!(
+                "banto-hub: [WARN] OPC UA のキーの点検のタスクが {} 秒のうちに止まりませんでした",
                 BACKGROUND_TASK_STOP_TIMEOUT.as_secs()
             ));
         }
