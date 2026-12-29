@@ -328,7 +328,29 @@ async fn count_events(pool: &SqlitePool, kind: &str) -> i64 {
         .bind(kind)
         .fetch_one(pool)
         .await
-        .unwrap_or(0)
+        .expect("count collect_events")
+}
+
+/// Call after the collector's one and only `stop()`, before checking that some
+/// event did **not** happen. `stop()` waits only `LIFECYCLE_SAVE_WAIT` for the
+/// events to be saved and returns `Ok` even if they are not, so a count taken
+/// right after it may still miss rows. Events are inserted in the order they
+/// were emitted and `collection_stopped` is the last one: once its row is
+/// there, so is every earlier event, except those given up - and then an
+/// `events_dropped` row precedes it (`event_queue.rs`, "What can be lost").
+async fn wait_for_every_event_saved(pool: &SqlitePool) {
+    assert!(
+        wait_until(Duration::from_secs(10), || async {
+            count_events(pool, "collection_stopped").await >= 1
+        })
+        .await,
+        "expected collection_stopped to be saved after stop()"
+    );
+    assert_eq!(
+        count_events(pool, "events_dropped").await,
+        0,
+        "no event may have been given up"
+    );
 }
 
 /// All rows for the single group in the data dir (open after stop(), when
@@ -1317,8 +1339,9 @@ async fn threshold_entered_and_cleared_fire_only_on_edges() {
 
     collector.stop().await.unwrap();
     sim.stop();
-    // Every event is saved by now: one raised by an in-band value (checked
-    // above, perhaps before its row was there) would be a fourth.
+    wait_for_every_event_saved(&pool).await;
+    // One raised by an in-band value (checked above, perhaps before its row
+    // was there) would be a fourth.
     assert_eq!(
         count_events(&pool, "threshold_entered").await,
         3,
@@ -1410,10 +1433,11 @@ async fn hub_build_raises_no_threshold_event_even_for_pre_0018_threshold_columns
         .await,
         "the tag must still be collected"
     );
-    // 何周期か読ませてから止める（イベントの書き込みは stop で流し切る）。
+    // 何周期か読ませてから止め、イベントが全部保存されてから数える。
     tokio::time::sleep(Duration::from_millis(500)).await;
     collector.stop().await.unwrap();
     sim.stop();
+    wait_for_every_event_saved(&pool).await;
 
     assert_eq!(count_events(&pool, "collection_started").await, 1);
     assert_eq!(
@@ -1719,6 +1743,7 @@ async fn rows_carry_the_clock_ticks_also_across_a_small_step_back_and_an_outage(
     let timing = collector.timing();
     collector.stop().await.unwrap();
 
+    wait_for_every_event_saved(&pool).await;
     assert_eq!(count_events(&pool, "clock_regression_entered").await, 0);
     let files = banto_tstore::list_data_files(&env.data_dir()).unwrap();
     assert_eq!(files.len(), 1);
@@ -2324,7 +2349,7 @@ async fn count_events_for_connection(pool: &SqlitePool, kind: &str, conn_key: &s
         .bind(conn_key)
         .fetch_one(pool)
         .await
-        .unwrap_or(0)
+        .expect("count collect_events of a connection")
 }
 
 /// Events are saved by a task of their own (#1721), so a value that has been
@@ -2599,8 +2624,8 @@ async fn apply_config_adding_a_tag_to_b_never_restarts_a() {
     );
 
     setup.collector.stop().await.unwrap();
-    // stop() has saved every event emitted before it, so a reconnect that was
-    // still unsaved above shows up here.
+    // A reconnect that was still unsaved at the checks above shows up here.
+    wait_for_every_event_saved(&setup.pool).await;
     assert_eq!(
         count_events_for_connection(&setup.pool, "plc_connected", &setup.conn_a_key).await,
         a_connected_before,
@@ -2684,8 +2709,8 @@ async fn apply_config_adding_a_connection_leaves_the_existing_one_untouched() {
     );
 
     setup.collector.stop().await.unwrap();
-    // stop() has saved every event emitted before it, so a reconnect that was
-    // still unsaved above shows up here.
+    // A reconnect that was still unsaved at the checks above shows up here.
+    wait_for_every_event_saved(&setup.pool).await;
     assert_eq!(
         count_events_for_connection(&setup.pool, "plc_connected", &setup.conn_a_key).await,
         a_connected_before,
@@ -2758,8 +2783,8 @@ async fn apply_config_removing_a_connection_retains_the_rest() {
     );
 
     setup.collector.stop().await.unwrap();
-    // stop() has saved every event emitted before it, so a reconnect that was
-    // still unsaved above shows up here.
+    // A reconnect that was still unsaved at the checks above shows up here.
+    wait_for_every_event_saved(&setup.pool).await;
     assert_eq!(
         count_events_for_connection(&setup.pool, "plc_connected", &setup.conn_a_key).await,
         a_connected_before,
@@ -2836,8 +2861,8 @@ async fn apply_config_settings_only_change_does_not_rotate_the_writer() {
     );
 
     setup.collector.stop().await.unwrap();
-    // stop() has saved every event emitted before it, so a reconnect that was
-    // still unsaved above shows up here.
+    // A reconnect that was still unsaved at the checks above shows up here.
+    wait_for_every_event_saved(&setup.pool).await;
     assert_eq!(
         count_events_for_connection(&setup.pool, "plc_connected", &setup.conn_a_key).await,
         a_connected_before,
@@ -3033,8 +3058,8 @@ async fn apply_config_failed_rotation_touches_nothing_and_retry_replaces_only_a(
     );
 
     setup.collector.stop().await.unwrap();
-    // stop() has saved every event emitted before it, so an extra connect that
-    // was still unsaved at the checks above shows up here.
+    // An extra connect that was still unsaved at the checks above shows up here.
+    wait_for_every_event_saved(&setup.pool).await;
     assert_eq!(
         count_events_for_connection(&setup.pool, "plc_connected", &setup.conn_a_key).await,
         expected_a_connected,
