@@ -1240,3 +1240,145 @@ async fn overlapping_changes_never_leave_a_revoked_connection() {
     }
     env.publisher.shutdown().await;
 }
+
+/// 確かめた状態と違えば 409 で、一覧・断った記録・接続・監査のどれも変えない。一致すれば通る。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_with_another_expected_state_changes_nothing() {
+    let env = Env::running("opcua-cert-expected").await;
+    let peer = Peer::new(&env.pki);
+    let trusted = Peer::new(&env.pki);
+    let pending = |action: &str| format!("{action}?expectedState=pending");
+    assert!(peer.is_refused(env.port).await);
+
+    // 「確認待ち」を見ている間に、別の管理者が信頼した。
+    let (status, body) = env.post(&peer.thumbprint, &pending("trust")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(env.import(trusted.der()).await.0, StatusCode::OK);
+    let client = peer.connect(env.port).await.expect("trusted");
+    let before = (env.get().await, env.audited().await.len());
+    let generation = env.publisher.status().generation;
+    let delete = format!("{}?expectedState=pending", peer.thumbprint);
+    for (status, body) in [
+        env.delete(&delete).await,
+        env.post(&peer.thumbprint, &pending("reject")).await,
+        env.post(&peer.thumbprint, "trust?expectedState=rejected")
+            .await,
+    ] {
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"], "certificate_state_changed");
+        assert_eq!(body["currentState"], "trusted");
+    }
+    // 形の違う値と、名前の書き間違いも、照合なしでは通さない。
+    for query in [
+        "expectedState=other",
+        "expectedState=",
+        "expectedSate=trusted",
+    ] {
+        for (status, body) in [
+            env.delete(&format!("{}?{query}", peer.thumbprint)).await,
+            env.post(&peer.thumbprint, &format!("reject?{query}")).await,
+            env.post(&peer.thumbprint, &format!("trust?{query}")).await,
+        ] {
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{query}: {body}");
+            assert_eq!(body["error"], "invalid_expected_state");
+        }
+    }
+    assert_eq!((env.get().await, env.audited().await.len()), before);
+    assert_eq!(env.denied_rows().await, 0);
+    assert_eq!(env.publisher.status().generation, generation);
+    assert_eq!(client.read_server_state().await.unwrap(), 0, "切れない");
+
+    let (status, body) = env
+        .post(&peer.thumbprint, "reject?expectedState=trusted")
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(is_cut(&client).await);
+    // 断った後に、「確認待ち」のつもりの信頼は通さない。
+    let (status, body) = env.post(&peer.thumbprint, &pending("trust")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["currentState"], "rejected");
+    assert_eq!(env.denied_rows().await, 1);
+    let (status, body) = env
+        .delete(&format!("{}?expectedState=rejected", peer.thumbprint))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // もう無いものは、今までどおり 404。
+    assert_eq!(env.delete(&delete).await.0, StatusCode::NOT_FOUND);
+    env.publisher.shutdown().await;
+}
+
+/// 照合は、待たされた後の、変える直前の状態で行う。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_expected_state_is_checked_after_the_wait() {
+    let env = Env::new("opcua-cert-expected-wait").await;
+    let peer = Peer::new(&env.pki);
+    assert_eq!(env.import(peer.der()).await.0, StatusCode::OK);
+    let held = env.publisher.gate().hold_for_test().await;
+    let reject = env.post(&peer.thumbprint, "reject?expectedState=trusted");
+    let delete = format!("{}?expectedState=trusted", peer.thumbprint);
+    let (first, second, ()) = tokio::join!(reject, env.delete(&delete), async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        drop(held);
+    });
+    // 先に通った 1 つだけが変え、もう一方は変わった後の状態で断られるか、もう無い。
+    let mut statuses = [first.0.as_u16(), second.0.as_u16()];
+    statuses.sort_unstable();
+    assert!(
+        matches!(statuses, [200, 409] | [200, 404]),
+        "{first:?} {second:?}"
+    );
+}
+
+/// 確かめた拇印と違えば、作り直しも起動し直しもしない。途中の起動が作る証明書も見て決める。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_regeneration_with_another_expected_thumbprint_changes_nothing() {
+    let env = Env::new("opcua-cert-expected-own").await;
+    let release = start_gate::hold(env.port);
+    env.save_settings(&secure_only(env.port)).await;
+    let ((status, body), ()) = tokio::join!(
+        env.post("own", "regenerate?expectedThumbprint=none"),
+        async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop(release);
+        }
+    );
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "certificate_state_changed");
+    let first = env.get().await["own"]["thumbprint"].clone();
+    assert_eq!(body["currentThumbprint"], first);
+    assert_eq!(env.publisher.status().state, OpcUaState::Running);
+
+    let peer = Peer::new(&env.pki);
+    assert_eq!(env.import(peer.der()).await.0, StatusCode::OK);
+    let client = peer.connect(env.port).await.expect("trusted");
+    let expected = format!(
+        "regenerate?expectedThumbprint={}",
+        first.as_str().unwrap().to_ascii_lowercase()
+    );
+    let generation = env.publisher.status().generation;
+    let audited = env.audited().await.len();
+    let other = format!("regenerate?expectedThumbprint={}", peer.thumbprint);
+    let (status, body) = env.post("own", &other).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    for bad in [
+        "expectedThumbprint=12",
+        "expectedThumbprint=",
+        "expected=none",
+    ] {
+        let (status, body) = env.post("own", &format!("regenerate?{bad}")).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad}: {body}");
+        assert_eq!(body["error"], "invalid_expected_thumbprint");
+    }
+    assert_eq!(env.get().await["own"]["thumbprint"], first);
+    assert_eq!(env.audited().await.len(), audited);
+    assert_eq!(env.publisher.status().generation, generation);
+    assert_eq!(client.read_server_state().await.unwrap(), 0, "切れない");
+
+    let (status, made) = env.post("own", &expected).await;
+    assert_eq!(status, StatusCode::OK, "{made}");
+    // 同じ確認でもう一度送っても、続けて作り直さない。
+    let (status, body) = env.post("own", &expected).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["currentThumbprint"], made["own"]["thumbprint"]);
+    env.publisher.shutdown().await;
+}

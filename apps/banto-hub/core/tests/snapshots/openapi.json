@@ -4963,6 +4963,17 @@
     "/api/opcua-certificates/own/regenerate": {
       "post": {
         "operationId": "regenerate_own",
+        "parameters": [
+          {
+            "description": "確かめた今の拇印（16 進 40 桁。証明書が無い・読めないときは `none`）。違えば何も変えずに 409。省略すると照合しない（API を直接使う復旧の手順のため。管理画面は必ず付ける）",
+            "in": "query",
+            "name": "expectedThumbprint",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -4975,7 +4986,10 @@
             "description": "作り直した"
           },
           "409": {
-            "description": "OPC UA の設定が不正"
+            "description": "`opcua_settings_invalid`: OPC UA の設定が不正。`certificate_state_changed`: `expectedThumbprint` と違う（今の拇印は `currentThumbprint`。何も変えていない）"
+          },
+          "422": {
+            "description": "`expectedThumbprint` の形が違う"
           },
           "500": {
             "description": "失敗。`regenerate_unchanged` なら前の証明書のまま。`regenerate_inconsistent` なら鍵と証明書の組の状態が分からず、OPC UA は止まったまま"
@@ -5002,6 +5016,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "確かめた今の状態。違えば何も変えずに 409。省略すると照合しない（API を直接使う復旧の手順のため。管理画面は必ず付ける）",
+            "in": "query",
+            "name": "expectedState",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/OpcUaPeerState"
+            }
           }
         ],
         "responses": {
@@ -5018,8 +5041,11 @@
           "404": {
             "description": "一覧に無い"
           },
+          "409": {
+            "description": "`certificate_state_changed`: `expectedState` と違う（今の状態は `currentState`。何も変えていない）"
+          },
           "422": {
-            "description": "拇印の形が違う"
+            "description": "拇印か `expectedState` の形が違う"
           },
           "500": {
             "description": "失敗。`certificate_change_incomplete` なら信頼はしていない"
@@ -5043,6 +5069,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "確かめた今の状態。違えば何も変えずに 409。省略すると照合しない（API を直接使う復旧の手順のため。管理画面は必ず付ける）",
+            "in": "query",
+            "name": "expectedState",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/OpcUaPeerState"
+            }
           }
         ],
         "responses": {
@@ -5059,8 +5094,11 @@
           "404": {
             "description": "一覧に無い"
           },
+          "409": {
+            "description": "`certificate_state_changed`: `expectedState` と違う（今の状態は `currentState`。何も変えていない）"
+          },
           "422": {
-            "description": "拇印の形が違う"
+            "description": "拇印か `expectedState` の形が違う"
           },
           "500": {
             "description": "失敗。`certificate_change_incomplete` なら信頼はしていない"
@@ -5084,6 +5122,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "確かめた今の状態。違えば何も変えずに 409。省略すると照合しない（API を直接使う復旧の手順のため。管理画面は必ず付ける）",
+            "in": "query",
+            "name": "expectedState",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/OpcUaPeerState"
+            }
           }
         ],
         "responses": {
@@ -5101,10 +5148,10 @@
             "description": "一覧に無い"
           },
           "409": {
-            "description": "断った記録だけがあり、証明書のファイルが無い"
+            "description": "`certificate_not_stored`: 断った記録だけがあり、証明書のファイルが無い。`certificate_state_changed`: `expectedState` と違う（今の状態は `currentState`。何も変えていない）"
           },
           "422": {
-            "description": "拇印の形が違う"
+            "description": "拇印か `expectedState` の形が違う"
           },
           "500": {
             "description": "失敗。`certificate_change_incomplete` なら信頼はしていない（確認待ちか、断った扱い）。`certificate_files_failed` なら一覧で状態を確かめる"

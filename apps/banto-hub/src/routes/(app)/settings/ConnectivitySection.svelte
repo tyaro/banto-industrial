@@ -1,5 +1,6 @@
 <script lang="ts">
 	import MqttDeletionPanel from './MqttDeletionPanel.svelte';
+	import OpcUaCertificatesPanel from './OpcUaCertificatesPanel.svelte';
 	/**
 	 * 接続カテゴリ（MQTT 発行・gRPC）（#359 段階1、PR #371 の Copilot
 	 * レビュー是正で段階2改修）。元 `+page.svelte` の「MQTT 発行」「gRPC」
@@ -586,8 +587,8 @@
 							暗号化した接続を受ける（推奨）
 						</label>
 						<p class="note" id="opcua-secure-note">
-							どちらの側も相手の証明書を信頼するまでつながりません。この Hub
-							で相手の証明書を信頼する画面はまだありません。管理 API で信頼します。
+							どちらの側も相手の証明書を信頼するまでつながりません。相手から 1
+							度つなぐと、断られて下の「相手の証明書」の「確認待ち」に出るので、そこで信頼します。
 						</p>
 						<label class="field checkbox">
 							<input
@@ -665,6 +666,11 @@
 		{:else}
 			<p class="note">読み込み中...</p>
 		{/if}
+		<OpcUaCertificatesPanel
+			saved={opcUaSaved}
+			doubt={opcUaDoubt}
+			onchanged={() => void refreshOpcUaStatus()}
+		/>
 	</section>
 {/if}
 

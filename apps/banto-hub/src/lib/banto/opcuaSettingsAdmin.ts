@@ -94,13 +94,13 @@ const ERROR_KINDS = new Set([
 	'other'
 ]);
 
-function isErrorBody(value: unknown): value is ErrorBody {
+export function isErrorBody(value: unknown): value is ErrorBody {
 	if (typeof value !== 'object' || value === null) return false;
 	const kind = (value as { kind?: unknown }).kind;
 	return typeof kind === 'string' && ERROR_KINDS.has(kind);
 }
 
-function currentToken(): string | null {
+export function currentToken(): string | null {
 	const auth = getAuthProvider() as { getToken?: () => string | null };
 	return auth.getToken ? auth.getToken() : null;
 }
