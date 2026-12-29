@@ -646,6 +646,27 @@ fn scope_id_of(canonical: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+    /// 非 Windows の flock は fd に付き、子プロセスを作ると fork から exec までの間は
+    /// 子にも写る（`CLOEXEC` が閉じるのは exec のとき）。その間に親が放しても、ロックは
+    /// 残る。`cargo test` は試験を同じプロセスのスレッドで並べるので、子を作る試験と、
+    /// 放した直後に取り直す試験を同時に走らせない。
+    static CHILD_PROCESSES: RwLock<()> = RwLock::new(());
+
+    /// 子プロセスを作る試験が、作る前に取る（ほかの取り直しを待たせる）。
+    fn spawning_a_child() -> RwLockWriteGuard<'static, ()> {
+        CHILD_PROCESSES
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// 放した直後に取り直す試験が、最初に取る前に取る（互いは並んで走れる）。
+    fn reacquiring_after_release() -> RwLockReadGuard<'static, ()> {
+        CHILD_PROCESSES
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
 
     /// 実マシンで動いているアプリ（BantoHub サービス等）の mutex と衝突しない
     /// よう、テストごとに一意な名前を使う。
@@ -730,6 +751,7 @@ mod tests {
     /// `try_acquire` と同じ（同じ名前を 2 回は取れない・放せば取れる・持ち主を読める）。
     #[test]
     fn try_acquire_in_writes_the_diagnostics_into_the_held_dir_and_excludes_like_try_acquire() {
+        let _children = reacquiring_after_release();
         let dir = tempfile::tempdir().unwrap();
         let root = plain_root(&dir);
         let name = unique_mutex_name("in");
@@ -761,6 +783,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_held_named_mutex_blocks_acquire_until_dropped() {
+        let _children = reacquiring_after_release();
         let dir = tempfile::tempdir().unwrap();
         let name = unique_mutex_name("hold");
         let held = try_hold_named_mutex(&name).unwrap().expect("取れる");
@@ -819,6 +842,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn read_owner_info_detailed_reports_denied_for_a_deny_ace() {
+        let _children = spawning_a_child();
         let dir = tempfile::tempdir().unwrap();
         let path = lock_path(&dir, "denied.lock");
         std::fs::write(
@@ -864,6 +888,7 @@ mod tests {
 
     #[test]
     fn process_is_alive_is_false_for_a_finished_child() {
+        let _children = spawning_a_child();
         let mut command = if cfg!(windows) {
             let mut c = std::process::Command::new("cmd");
             c.args(["/C", "exit 0"]);
@@ -883,6 +908,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn process_is_alive_is_false_for_a_child_that_exited_with_259() {
+        let _children = spawning_a_child();
         let mut child = std::process::Command::new("cmd")
             .args(["/C", "exit 259"])
             .spawn()
@@ -914,6 +940,7 @@ mod tests {
 
     #[test]
     fn release_then_acquire_succeeds() {
+        let _children = reacquiring_after_release();
         let dir = tempfile::tempdir().unwrap();
         let name = unique_mutex_name("release");
         let path = lock_path(&dir, "x.lock");
@@ -1173,6 +1200,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_lock_file_inside_a_junction_does_not_touch_the_outside() {
+        let _children = spawning_a_child();
         let dir = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
         let victim = victim_file(&outside, "x.lock");

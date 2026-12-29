@@ -4265,21 +4265,42 @@ mod tests {
             .expect("A");
         let held = hold_lan_write(&engine).await;
         let count = || async { engine.server_slot().lock().await.leftover_writes.count() };
+        // 終了は上限で待つのをやめると停止タスクを裏に残して返り、タスクが残りを slot に
+        // 足すのは少し後になりうる。停止タスクが終わる（`live` を取り出し済みで、
+        // `stop_gate` が空いている）のを待ってから残りを見る。
+        let stop_task_finished = || async {
+            let slot = engine.server_slot();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    {
+                        let _gate = slot.stop_gate.lock().await;
+                        if slot.lock().await.live.is_none() {
+                            break;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("停止タスクが終わらない");
+        };
         // 上限は予算の 4 分の 1（200 ミリ秒）。握ったままなので待ち切れない。
         let budget = Duration::from_millis(800);
 
         // ① 1 回目: 待ち切れず、残りを slot に保持する（listener は取り出して止めた）。
         engine.shutdown(budget).await;
+        stop_task_finished().await;
         assert_eq!(count().await, 1, "残りを slot に保持していない");
-        assert!(engine.server_slot().lock().await.live.is_none());
 
         // ② 2 回目: 握ったままなら再び残りとして扱い、手放さない。
         engine.shutdown(budget).await;
+        stop_task_finished().await;
         assert_eq!(count().await, 1, "2 回目の終了が残りを手放した");
 
         // 握りを放せば次の終了で待ちが終わり、残りは消える。
         drop(held);
         assert!(!engine.shutdown(Duration::from_secs(10)).await.timed_out);
+        stop_task_finished().await;
         assert_eq!(count().await, 0);
     }
 

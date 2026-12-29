@@ -1772,6 +1772,11 @@ mod tests {
     /// Run two external groups through one tick, the source Live at first.
     /// Every event write calls `meanwhile` with the number of events written
     /// before it: what happens while the first group's storage takes its time.
+    ///
+    /// The caller runs on the current-thread runtime: the loop decides on both
+    /// groups without an await in between, so this function's clock step cannot
+    /// land between the two (on a second thread it could, and then the second
+    /// group would take the tick alone, leaving the first without its row).
     async fn run_two_external_groups(
         meanwhile: impl Fn(usize, &ManualClock, &std::sync::Mutex<ExternalSnapshot>)
             + Send
@@ -1923,7 +1928,7 @@ mod tests {
     /// The first group's storage (here: the link event) runs into the next
     /// tick while the link drops: the second group must not record the view
     /// taken before that tick.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test]
     async fn an_external_group_on_a_newer_tick_takes_a_new_snapshot() {
         let run = run_two_external_groups(|written, clock, source| {
             if written == 0 {
@@ -1947,7 +1952,7 @@ mod tests {
     /// The clock goes back 2 s during the first group's storage and the link
     /// drops: the second group's tick is chosen anew and is *older* than the
     /// view taken before, which must not be recorded as that tick's.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test]
     async fn an_external_group_after_a_clock_step_back_takes_a_new_snapshot() {
         let run = run_two_external_groups(|written, clock, source| match written {
             0 => {
