@@ -34,7 +34,8 @@ describe('API キーのデモ', () => {
 		expect(keys[0].mode).toBe('legacy');
 		expect(JSON.stringify(keys)).not.toContain(key.key);
 		expect((await call('DELETE', '/' + key.id)).status).toBe(409);
-		expect((await call('POST', '/' + key.id + '/revoke')).ok).toBe(true);
+		const revoked = await call('POST', '/' + key.id + '/revoke');
+		expect(await revoked.json()).toMatchObject({ id: key.id, opcuaRestart: null });
 		expect((await call('DELETE', '/' + key.id)).status).toBe(204);
 	});
 	it('旧方式の発行を断り、admin と取り込みの指定を保つ', async () => {

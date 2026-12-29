@@ -88,6 +88,24 @@ describe('OPC UA 設定フォーム', () => {
 		expect(validateOpcUaSettings({ ...closed, signOnlyEndpoint: true })).toContain('署名だけ');
 	});
 
+	it('API キーを求めるのは、暗号化した接続を開き、平文を閉じるときだけ（#1017）', () => {
+		const required = { ...defaults, requireApiKey: true };
+		// Hub と同じく、無効のままの保存でも断る。
+		for (const enabled of [false, true]) {
+			const input = { ...required, enabled };
+			expect(validateOpcUaSettings(input)).toBeNull();
+			expect(validateOpcUaSettings({ ...input, signOnlyEndpoint: true })).toBeNull();
+			const both = { ...input, plainEndpoint: true };
+			expect(validateOpcUaSettings(both)).toContain('どちらかを外して');
+			// どちらを外しても保存できる。
+			expect(validateOpcUaSettings({ ...both, plainEndpoint: false })).toBeNull();
+			expect(validateOpcUaSettings({ ...both, requireApiKey: false })).toBeNull();
+		}
+		expect(validateOpcUaSettings({ ...required, secureEndpoint: false })).toContain(
+			'暗号化した接続を受ける必要'
+		);
+	});
+
 	it('LAN の警告は平文を開いているときだけ出す（#1017）', () => {
 		expect(opcUaPlainLanWarning(defaults, '0.0.0.0', 'hub.local')).toBeNull();
 		const plain = { ...defaults, plainEndpoint: true };
@@ -229,6 +247,32 @@ describe('OPC UA の保存の前の確認（#1017）', () => {
 		]);
 		// 保存済みが無効なら、開いているものは無い。
 		expect(opcUaSaveConfirmReasons({ ...all, enabled: false }, running)).toEqual([]);
+	});
+
+	it('API キーを求める・求めないの切り替えを確かめる', () => {
+		const required = { ...running, requireApiKey: true };
+		expect(opcUaSaveConfirmReasons(required, required)).toEqual([]);
+		expect(opcUaSaveConfirmReasons(running, required)).toEqual([
+			expect.stringContaining('キーを送らない相手')
+		]);
+		expect(opcUaSaveConfirmReasons(required, running)).toEqual([
+			expect.stringContaining('キー無しで')
+		]);
+		// 無効からの有効化では、切れる相手はいないが、守りを緩めることは確かめる。
+		expect(opcUaSaveConfirmReasons({ ...running, enabled: false }, required)).toEqual([]);
+		expect(opcUaSaveConfirmReasons({ ...required, enabled: false }, running)).toEqual([
+			expect.stringContaining('キー無しで')
+		]);
+		for (const [saved, input] of [
+			[running, required],
+			[required, running]
+		]) {
+			const reasons = opcUaSaveConfirmReasons(saved, { ...input, enabled: false }).join();
+			expect(reasons).not.toContain('API キー');
+			expect(
+				opcUaSaveConfirmReasons({ ...saved, enabled: false }, { ...input, enabled: false })
+			).toEqual([]);
+		}
 	});
 
 	it('有効のまま接続先の項目を変えるときは、項目を並べる', () => {

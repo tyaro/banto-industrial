@@ -198,7 +198,8 @@ export function demoKeyRoutes(registry: HubRegistry): DemoHttpRoute[] {
 			path: '/api/api-keys/:id/revoke',
 			handle: byId((key) => {
 				key.revokedAt ??= now();
-				return json(key);
+				// デモに OPC UA の接続は無い。
+				return json({ ...key, opcuaRestart: null });
 			})
 		},
 		{
