@@ -7,12 +7,16 @@
 //!
 //! - [`crate::first_admin`] と同じく、起動と同じ profile の排他を取る（動いている Hub は
 //!   設定と listener をメモリに持っていて、ここからは止められない）。
-//! - DB が無ければ作らずに失敗する（場所の違う新しい DB を「無効にした」と誤解させない）。
+//! - 書く前に、DB が既存の Hub の設定 DB で、別の profile のものでないことを確かめる
+//!   （場所の違う DB に書いて「無効にした」と誤解させない）。
 //! - 変えるのは `enabled` と、まだ保存されていないエンドポイントの選択だけ。証明書・信頼の
 //!   一覧・API キーは触らない。
 //! - 設定と監査の行は 1 つのトランザクションで書く。
 
+use std::path::Path;
+
 use banto_core::BantoError;
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::SqlitePool;
 
 use crate::audit::AuditEntry;
@@ -57,33 +61,198 @@ pub async fn disable_opcua_and_audit_on(pool: &SqlitePool) -> Result<DisabledOpc
     })
 }
 
+/// CLI の `disable-opcua` の結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DisableOpcUaReport {
+    /// 実行の前に有効だったか。
+    pub previous_enabled: bool,
+    /// DB が profile の配置の外にあるか。このとき profile の排他では、その DB を使う Hub が
+    /// 止まっていることを確かめられない。
+    pub outside_profile: bool,
+}
+
+/// 失敗。DB を書ける形で開く前か後かで、利用者に言えることが違う。
+#[derive(Debug)]
+pub enum DisableOpcUaError {
+    /// 書く前に断った。DB は何も変わっていない。
+    Refused(BantoError),
+    /// `init_db` 以降の失敗。OPC UA の設定と監査は変わっていないが、migration は済んで
+    /// いることがある。
+    AfterOpen(BantoError),
+}
+
+impl DisableOpcUaError {
+    /// 失敗の理由。
+    pub fn reason(&self) -> &BantoError {
+        match self {
+            Self::Refused(err) | Self::AfterOpen(err) => err,
+        }
+    }
+
+    /// 何が変わっていないか（利用者向けの 1 文）。
+    pub fn unchanged(&self) -> &'static str {
+        match self {
+            Self::Refused(_) => "何も変更していません",
+            Self::AfterOpen(_) => {
+                "OPC UA の設定と監査ログは変更していません（DB の移行は済んでいることがあります）"
+            }
+        }
+    }
+}
+
 /// CLI の `disable-opcua` の本体。排他と DB は、返る前に閉じて離す。
 pub async fn run_disable_opcua(
     config: &crate::runtime::HubConfig,
-) -> Result<DisabledOpcUa, BantoError> {
-    let _lock = lock_profile_for_cli(config)?;
-    require_db_file(&config.db_path)?;
+) -> Result<DisableOpcUaReport, DisableOpcUaError> {
+    // 排他は profile のフォルダを作るので、場所の誤りはその前に断る。
+    let outside_profile = check_db_location(config).map_err(DisableOpcUaError::Refused)?;
+    let _lock = lock_profile_for_cli(config).map_err(DisableOpcUaError::Refused)?;
+    require_hub_db(Path::new(&config.db_path))
+        .await
+        .map_err(DisableOpcUaError::Refused)?;
     let pool = crate::db::init_db_with_registry(&config.db_path, &config.drivers.registry)
         .await
-        .map_err(BantoError::from)?;
+        .map_err(|err| DisableOpcUaError::AfterOpen(err.into()))?;
     let result = disable_opcua_and_audit_on(&pool).await;
     // Windows は開いた SQLite のファイルを握るので、排他を離す前に閉じる。
     pool.close().await;
-    result
+    let disabled = result.map_err(DisableOpcUaError::AfterOpen)?;
+    Ok(DisableOpcUaReport {
+        previous_enabled: disabled.previous_enabled,
+        outside_profile,
+    })
 }
 
-/// `init_db` は無い DB を新しく作るので、その前にファイルがあることを確かめる。
-fn require_db_file(path: &str) -> Result<(), BantoError> {
+/// DB のファイルがあり、選んでいる profile のものと食い違わないことを確かめる。返すのは
+/// 「profile の配置の外か」。
+///
+/// 排他は root と profile で取るが、開く DB は `BANTO_DB` で別に決まる。別の profile の DB を
+/// 指していると、その Hub が動いていても排他が取れてしまう。
+fn check_db_location(config: &crate::runtime::HubConfig) -> Result<bool, BantoError> {
+    const CHECK_PLACE: &str =
+        "場所（BANTO_HUB_ROOT・BANTO_HUB_PROFILE・BANTO_DB）を確かめてください";
+    let path = &config.db_path;
     let problem = match std::fs::metadata(path) {
-        Ok(meta) if meta.is_file() => return Ok(()),
-        Ok(_) => "ファイルではありません".to_owned(),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => "ありません".to_owned(),
-        Err(err) => format!("確かめられません（{err}）"),
+        Ok(meta) if meta.is_file() => None,
+        Ok(_) => Some("ファイルではありません".to_owned()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some("ありません".to_owned()),
+        Err(err) => Some(format!("確かめられません（{err}）")),
     };
-    Err(BantoError::Other(format!(
-        "設定 DB が{problem}: {path}。場所（BANTO_HUB_ROOT・BANTO_HUB_PROFILE・BANTO_DB）を\
-         確かめてください"
-    )))
+    if let Some(problem) = problem {
+        return Err(BantoError::Other(format!(
+            "設定 DB が{problem}: {path}。{CHECK_PLACE}"
+        )));
+    }
+    let db = std::fs::canonicalize(path).map_err(|err| {
+        BantoError::Other(format!(
+            "設定 DB の本当の場所を確かめられません（{err}）: {path}"
+        ))
+    })?;
+    // 排他（`lock_profile_for_cli`）と同じ root の解き方。
+    let root = crate::profile_paths::resolve_hub_root_from_env();
+    let paths = crate::profile_paths::resolve_profile_paths(&root, &config.profile_id)
+        .map_err(|err| BantoError::Other(format!("profile の場所を決められません: {err}")))?;
+    // まだ無い profile なら `None`（どの DB とも一致しない）。
+    let selected = std::fs::canonicalize(paths.profile_dir.join("config")).ok();
+    match profile_config_dir_of(&db) {
+        Some(dir) if selected.as_deref() != Some(dir) => Err(BantoError::Other(format!(
+            "設定 DB は、選んでいる profile（{}: {}）ではなく、別の profile のものです: {}。\
+             {CHECK_PLACE}",
+            config.profile_id,
+            paths.profile_dir.display(),
+            db.display()
+        ))),
+        Some(_) => Ok(false),
+        None => Ok(!selected.is_some_and(|dir| db.starts_with(dir))),
+    }
+}
+
+/// `db`（canonicalize 済み）が `<root>/profiles/<id>/config/…` の形なら、その config フォルダ。
+/// `BANTO_HUB_ROOT` の誤りも見つけるため、root に依らず形で見分ける。
+fn profile_config_dir_of(db: &Path) -> Option<&Path> {
+    let named = |dir: &Path, name: &str| {
+        dir.file_name().is_some_and(|found| {
+            if cfg!(windows) {
+                found.eq_ignore_ascii_case(name)
+            } else {
+                found == name
+            }
+        })
+    };
+    db.ancestors().skip(1).find(|dir| {
+        named(dir, "config")
+            && dir
+                .parent()
+                .and_then(Path::parent)
+                .is_some_and(|profiles| named(profiles, "profiles"))
+    })
+}
+
+/// 対応しているすべての版の Hub の DB にあり、ほかの用途の DB には無い表。スキーマ整理
+/// （2026-10-02。それより前は旧形式として断る）の最初の版からあり、作り直す migration
+/// （0107〜0115）も名前を変えない。
+const HUB_ONLY_TABLE: &str = "hub_write_audit";
+
+/// 既存の Hub の設定 DB であることを、書かずに確かめる。`init_db` は空のファイルや別用途の
+/// SQLite にも Hub の表を作ってしまうので、その前に断る。
+async fn require_hub_db(path: &Path) -> Result<(), BantoError> {
+    let exists = |suffix: &str| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        // 確かめられないときは「ある」とみなす（未反映の変更を見落とさない側）。
+        Path::new(&name).try_exists().unwrap_or(true)
+    };
+    // WAL 形式の DB は、読むだけでも `-wal`・`-shm` ができる。未反映の変更を持つファイルが
+    // 無いときに限り `immutable` で開いて、余計なファイルを残さない。
+    let immutable = !exists("-wal") && !exists("-journal");
+    let options = SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(false)
+        .read_only(true)
+        .immutable(immutable);
+    let unreadable = |err: BantoError| {
+        BantoError::Other(format!(
+            "Hub の設定 DB として読めません（{err}）: {}",
+            path.display()
+        ))
+    };
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .map_err(|err| unreadable(banto_storage::storage_error(err)))?;
+    let checked = async {
+        let legacy = crate::db::is_legacy_schema(&pool).await?;
+        let marks: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN (?, ?)",
+        )
+        .bind(crate::db::MIGRATIONS_TABLE)
+        .bind(HUB_ONLY_TABLE)
+        .fetch_one(&pool)
+        .await
+        .map_err(banto_storage::storage_error)?;
+        Ok((legacy, marks))
+    }
+    .await;
+    pool.close().await;
+    let (legacy, marks) = checked.map_err(unreadable)?;
+    if let Some(kind) = legacy {
+        // `init_db` と同じ説明で断る。
+        return Err(BantoError::Other(
+            crate::db::LegacyDatabase {
+                path: path.to_path_buf(),
+                kind,
+            }
+            .to_string(),
+        ));
+    }
+    if marks != 2 {
+        return Err(BantoError::Other(format!(
+            "Hub の設定 DB ではありません: {}",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

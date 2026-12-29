@@ -296,24 +296,31 @@ fn disable_opcua(args: &[String]) -> i32 {
     let config = build_hub_config_from_env(HubHostKind::Console, hub_drivers());
     match runtime.block_on(banto_hub_core::opcua_disable::run_disable_opcua(&config)) {
         Ok(disabled) => {
+            if disabled.outside_profile {
+                eprintln!(
+                    "banto-hub: 警告: この DB は profile の外にあるので、使っている Hub が止まっているかを確かめられません。\
+                     同じ DB を使う Hub・サービスをすべて止め、そのサービスと同じ BANTO_HUB_ROOT・BANTO_HUB_PROFILE・BANTO_DB で実行してください"
+                );
+            }
             let done = if disabled.previous_enabled {
                 "OPC UA を無効にしました"
             } else {
                 "OPC UA はもともと無効でした（無効のままです）"
             };
             println!(
-                "banto-hub: {done}（DB: {}）\n\
+                "banto-hub: {done}（profile: {}、DB: {}）\n\
                  banto-hub: Hub を起動しても OPC UA は待ち受けません。信頼している相手の証明書と \
                  API キーの一覧を確かめてから、設定で有効にしてください",
-                config.db_path
+                config.profile_id, config.db_path
             );
             0
         }
         Err(err) => {
-            let reason = banto_hub_core::first_admin::failure_reason(&err);
+            let reason = banto_hub_core::first_admin::failure_reason(err.reason());
             eprintln!(
                 "banto-hub: OPC UA を無効にできませんでした: {reason}\n\
-                 banto-hub: OPC UA の設定と監査ログは変更していません"
+                 banto-hub: {}",
+                err.unchanged()
             );
             1
         }
