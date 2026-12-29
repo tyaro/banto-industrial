@@ -84,11 +84,15 @@ export function timingBreakdownText(
 	if (!spent || max <= group.lateThresholdMs) return null;
 	const text = `最大の遅れ ${max} ms の内訳: PLC の応答待ち ${spent.plcMs} ms、起きるのが遅れた ${spent.wakeMs} ms、そのほか ${spent.otherMs} ms`;
 	const half = max / 2;
-	if (spent.pcStallMs >= half) {
+	if (spent.pcStallMs !== null && spent.pcStallMs >= half) {
 		return `${text}。同じ時間帯に、PC も ${spent.pcStallMs} ms 止まっていました。PC 側の可能性があります。`;
 	}
 	if (spent.runtimeStallMs >= half) {
 		return `${text}。同じ時間帯に、収集の処理も ${spent.runtimeStallMs} ms 止まっていました。PC 側の可能性があります。`;
+	}
+	// PC の側を測れなかったときは、PLC か通信のせいとも見分けられない。
+	if (spent.pcStallMs === null) {
+		return `${text}。PC が止まっていたかは測れませんでした。`;
 	}
 	if (spent.plcMs >= half) {
 		return `${text}。同じ時間帯の見張り（PC と収集の処理）の遅れは最大 ${Math.max(spent.pcStallMs, spent.runtimeStallMs)} ms でした。PLC か通信の可能性があります。`;

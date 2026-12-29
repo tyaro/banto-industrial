@@ -104,11 +104,13 @@ describe('timingBreakdownText', () => {
 	});
 
 	it('見張りが半分以上なら PC 側の手がかりを優先する', () => {
-		const text = (pcStallMs: number, runtimeStallMs: number) =>
+		const text = (pcStallMs: number | null, runtimeStallMs: number) =>
 			timingBreakdownText({
 				...late,
 				maxLateBreakdown: { ...SPENT, pcStallMs, runtimeStallMs }
 			});
+		expect(text(null, 0)).toMatch(/22 ms。PC が止まっていたかは測れませんでした。$/);
+		expect(text(null, 700)).toContain('収集の処理も 700 ms');
 		expect(text(381, 0)).toContain('PC も 381 ms 止まっていました。PC 側の可能性があります');
 		expect(text(0, 700)).toContain('収集の処理も 700 ms 止まっていました');
 		expect(text(380, 380)).toContain('PLC か通信');
