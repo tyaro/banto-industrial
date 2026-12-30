@@ -79,6 +79,56 @@ describe('HubRegistry（模擬の登録）', () => {
 		expect(r.updateTagsBatch([{ ...rest, id: hb.id, writable: false }], false).ok).toBe(false);
 	});
 
+	it('writable を省くと、作成では印なし、更新では今の印を保つ', () => {
+		const r = new HubRegistry();
+		const created = r.createTag(NEW_TAG);
+		expect(created.writable).toBe(true);
+		created.writable = false;
+		expect(r.updateTag(created.id, NEW_TAG).writable).toBe(false);
+		r.updateTagsBatch([{ ...NEW_TAG, id: created.id }], false);
+		expect(r.tag(created.id)?.writable).toBe(false);
+	});
+
+	it('書けない生存信号が新しく生まれる変更だけを断り、何も変えない', () => {
+		const r = new HubRegistry();
+		const input: TagInput = { ...NEW_TAG, writeKind: 'heartbeat' };
+		const group = r.group(NEW_TAG.collectionGroupId)!;
+		expect(() => r.createTag({ ...input, address: '30100' })).toThrow('生存信号');
+		expect(() => r.createTag({ ...input, tagKind: 'computed' })).toThrow('書き込み可のタグ');
+		group.writable = false;
+		const before = { tags: r.tags, revision: r.revision };
+		expect(() => r.createTag(input)).toThrow('生存信号');
+		expect(() => r.createTagsBatch([input], true)).toThrow('生存信号');
+		expect(r).toMatchObject(before);
+
+		group.writable = true;
+		const hb = r.createTag(input);
+		const other = r.createGroup({
+			name: 'closed',
+			plcConnectionId: group.plcConnectionId,
+			periodMs: 1000,
+			enabled: true,
+			writable: false
+		});
+		expect(() => r.updateTag(hb.id, { ...NEW_TAG, collectionGroupId: other.id })).toThrow(
+			'生存信号'
+		);
+		expect(r.tag(hb.id)?.collectionGroupId).toBe(group.id);
+		// 前から書けない生存信号は、無関係な編集を止めない。
+		group.writable = false;
+		expect(r.updateTag(hb.id, { ...NEW_TAG, unit: 'x' })).toMatchObject({
+			unit: 'x',
+			writeKind: 'heartbeat'
+		});
+	});
+
+	it('読み取り専用の番地・計算のタグは、印が無くても書けない', () => {
+		const r = new HubRegistry();
+		expect(r.tagWritable(r.createTag(NEW_TAG))).toBe(true);
+		expect(r.tagWritable(r.createTag({ ...NEW_TAG, name: 'ro', address: '30100' }))).toBe(false);
+		expect(r.tagWritable(r.createTag({ ...NEW_TAG, name: 'c', tagKind: 'computed' }))).toBe(false);
+	});
+
 	it('同じグループの名前の重複・存在しないグループは検証で断る', () => {
 		const r = new HubRegistry();
 		expect(() => r.createTag({ ...NEW_TAG, name: 'pump_flow' })).toThrow(DemoValidationError);
@@ -527,6 +577,7 @@ describe('/api/tags/:id/write の模擬（#1280 PR2）', () => {
 		const registry = new HubRegistry();
 		const routes = createHubRoutes(registry);
 		const tag = registry.tags.find((t) => t.dataType === 'u16')!;
+		tag.writable = false;
 		const closed = await (await call(routes, 'GET', `/api/tags/${tag.id}/write-target`)).json();
 		expect(closed).toMatchObject({ writable: false, reason: 'not_writable', target: '' });
 

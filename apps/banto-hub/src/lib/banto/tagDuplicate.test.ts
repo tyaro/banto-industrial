@@ -50,7 +50,6 @@ describe('buildDuplicateFormValues', () => {
 		unit: '℃',
 		decimals: '1',
 		enabled: true,
-		writable: true,
 		tagKind: 'plc',
 		expression: '',
 		retain: false

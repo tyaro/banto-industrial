@@ -2,7 +2,7 @@
  * #1502 段 2: 生存信号（`writeKind: 'heartbeat'`）の画面側の部品。
  * 設計は docs/hub/hub-heartbeat-write-design.md（§6.1 `GET /api/heartbeats`、§9 段 2）。
  *
- * - タグの編集: 書込みの種類と `writable` の組の整合（生存信号は書込み可のタグだけ）。
+ * - タグの編集: 種類で書けないタグでは生存信号を選べない（ほかの判断はサーバー）。
  * - 書込み監査: `action = 'heartbeat'` の行の読み方。
  * - `GET /api/heartbeats` の行の型と表示用の文言（クライアントは `writeAuditAdmin.ts`）。
  */
@@ -16,14 +16,14 @@ export const WRITE_KIND_LABELS: Record<TagWriteKind, string> = {
 export const HEARTBEAT_HELP =
 	'生存信号は API キーの単発の書込みだけです（1 秒に 2 回まで。成功は節目だけ監査に残します）。';
 
-/** 書込み可がオフのタグは、保存すると書込みの種類が通常になる（無効な組を送らない）。 */
-export function effectiveWriteKind(writable: boolean, writeKind: TagWriteKind): TagWriteKind {
-	return writable ? writeKind : 'normal';
+/** 種類で書けないタグ（`isNeverWritable`）は通常に揃える。ほかは選んだまま送り、サーバーが決める。 */
+export function effectiveWriteKind(neverWritable: boolean, writeKind: TagWriteKind): TagWriteKind {
+	return neverWritable ? 'normal' : writeKind;
 }
 
-/** フォームの注記を出すか（生存信号を選んだまま書込み可がオフ）。 */
-export function writeKindWillReset(writable: boolean, writeKind: TagWriteKind): boolean {
-	return !writable && writeKind === 'heartbeat';
+/** フォームの注記を出すか（生存信号を選んだまま、種類で書けないタグになった）。 */
+export function writeKindWillReset(neverWritable: boolean, writeKind: TagWriteKind): boolean {
+	return neverWritable && writeKind === 'heartbeat';
 }
 
 /** 監査の `detail.reason`（節目。複数ならカンマ区切り）の文言。 */

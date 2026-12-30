@@ -268,12 +268,8 @@
 	import { carryFormForNext } from '#lib/banto/tagFormCarry.js';
 	import { buildDuplicateFormValues } from '#lib/banto/tagDuplicate.js';
 	import { nextTagNameOnAddressChange } from '#lib/banto/tagNamePrefill.js';
-	import {
-		canDefaultWritable,
-		writableAfterAreaVerdict,
-		applyAreaVerdict,
-		writableDefaultBlockedReason
-	} from '#lib/banto/writableDefault.js';
+	import { tagFormToInput, type TagFormState as FormState } from '#lib/banto/tagFormInput.js';
+	import { isNeverWritable, provisionalWritable } from '#lib/banto/tagWritePermission.js';
 	import {
 		effectiveWriteKind,
 		HEARTBEAT_HELP,
@@ -376,39 +372,12 @@
 	const canWrite = $derived(canWriteResources(sessionStore.role));
 
 	function errorMessage(err: unknown): string {
-		return isProviderError(err) ? err.message : String(err);
-	}
-
-	interface FormState {
-		name: string;
-		comment: string;
-		collectionGroupId: string;
-		address: string;
-		dataType: TagDataType;
-		stringLength: string;
-		stringEncoding: StringEncoding;
-		rawLo: string;
-		rawHi: string;
-		engLo: string;
-		engHi: string;
-		unit: string;
-		decimals: string;
-		enabled: boolean;
-		/**
-		 * 書き込み可（T2-3、docs/hub/tag-server-design.md §6 item 1）。既定 off -
-		 * 明示的に opt-in させたタグだけを書き込み対象にする設計（per-tag
-		 * opt-in）に合わせる。`computed` タグではこのチェックボックス自体を
-		 * 隠す（送信時に強制 false - サーバー側も writable=true を拒否する）。
-		 */
-		writable: boolean;
-		/** #1502: 書込みの種類。`heartbeat`（生存信号）は書込み可のタグだけ。 */
-		writeKind: TagWriteKind;
-		/** T6-2: タグ種別。既定は既存どおり `plc`。 */
-		tagKind: TagKind;
-		/** T6-2: 演算タグの式ソース（`tagKind === 'computed'` のときのみ表示・送信）。 */
-		expression: string;
-		/** T6-2: 内部タグの再起動時復元フラグ（`tagKind === 'internal'` のときのみ表示）。 */
-		retain: boolean;
+		if (!isProviderError(err)) return String(err);
+		// 422 の `message` は固定の英文なので、サーバーの理由（一括の操作の断りなど）を出す。
+		if (err.body.kind === 'validation' && err.body.field_errors.length > 0) {
+			return err.body.field_errors.map((e) => e.message).join(' / ');
+		}
+		return err.message;
 	}
 
 	/**
@@ -483,7 +452,6 @@
 			unit: '',
 			decimals: '0',
 			enabled: true,
-			writable: false,
 			writeKind: 'normal',
 			tagKind: 'plc',
 			expression: '',
@@ -511,7 +479,6 @@
 			unit: t.unit ?? '',
 			decimals: String(t.decimals),
 			enabled: t.enabled,
-			writable: t.writable,
 			writeKind: t.writeKind,
 			tagKind: t.tagKind,
 			expression: t.expression ?? '',
@@ -540,7 +507,6 @@
 		unit: '単位',
 		decimals: '小数桁数',
 		enabled: '有効',
-		writable: '書き込み可',
 		writeKind: '書込みの種類',
 		tagKind: 'タグ種別',
 		expression: '式（expression）',
@@ -557,57 +523,10 @@
 		return { ...form, collectionGroupId: groupName(Number(form.collectionGroupId)) };
 	}
 
-	/**
-	 * T6-2 (docs/hub/tag-server-design.md §4.2's table): `computed`/`internal`
-	 * tags carry no PLC address at all — send an empty string regardless of
-	 * whatever the (hidden) address field still holds from a prior `plc`
-	 * selection, so switching `tagKind` in the form can never leak a stale
-	 * address into a payload the backend would reject.
-	 *
-	 * S3（docs/hub/banto-hub-external-db-design.md §4.1・§4.4）追記: `db` タグは
-	 * `address`（結果列名）を持つ点は `plc` と同じ（PLC アドレスと意味が
-	 * 違うだけ）だが、`expression` は禁止・`writable` は常に false・
-	 * `retain` は無意味という点は `computed`/`internal` と同じ扱いにする
-	 * （`banto_tags::tag::validate_tag_input`の`DB_TAG_KIND`アーム参照 -
-	 * `writable`はエラーにせず黙って false へ正規化されるだけだが、クライ
-	 * アント側でも同じ値を送るほうが確認パネル（`confirmWriteLabel`）の
-	 * 表示と実送信値を一致させられる）。
-	 */
-	function toInput(form: FormState): TagInput {
-		const isPlc = form.tagKind === 'plc';
-		const isComputed = form.tagKind === 'computed';
-		const isDb = form.tagKind === DB_TAG_KIND;
-		// R2a-2e（§3.3）: push 接続のタグは書き込み不可（サーバーは true を断る。
-		// 正規化しない）。フォームのチェックも止めているが、送信直前にも揃える。
-		const isPush = connectionForGroupId(form.collectionGroupId)?.protocol === 'push';
-		return {
-			name: form.name,
-			comment: form.comment,
-			collectionGroupId: Number(form.collectionGroupId),
-			address: isPlc || isDb ? form.address : '',
-			dataType: form.dataType,
-			stringLength: form.dataType === 'string' ? parseOptionalNumber(form.stringLength) : undefined,
-			stringEncoding: form.dataType === 'string' ? form.stringEncoding : undefined,
-			rawLo: parseOptionalNumber(form.rawLo),
-			rawHi: parseOptionalNumber(form.rawHi),
-			engLo: parseOptionalNumber(form.engLo),
-			engHi: parseOptionalNumber(form.engHi),
-			unit: form.unit === '' ? undefined : form.unit,
-			decimals: Number(form.decimals),
-			enabled: form.enabled,
-			// computed/db タグは常に writable=false（computed: 値は式が決める、
-			// db: v1 は読み取り専用 §6-10）- フォーム自体もこの2種でチェック
-			// ボックスを隠すが、送信直前にも強制する。
-			writable: isComputed || isDb || isPush ? false : form.writable,
-			// 書込み可がオフ（強制 false を含む）なら通常に揃え、無効な組をサーバーへ送らない。
-			writeKind: effectiveWriteKind(
-				!(isComputed || isDb || isPush) && form.writable,
-				form.writeKind
-			),
-			tagKind: form.tagKind,
-			expression: isComputed ? form.expression : undefined,
-			retain: form.tagKind === 'internal' ? form.retain : false
-		};
+	/** フォームの値を API の本文にする。`writableArea` は {@link createWritableArea}（編集では渡さない）。 */
+	function toInput(form: FormState, writableArea?: boolean): TagInput {
+		const protocol = connectionForGroupId(form.collectionGroupId)?.protocol;
+		return tagFormToInput(form, { protocol, writableArea });
 	}
 
 	/**
@@ -657,10 +576,25 @@
 		return environmentLabel(connectionForGroupId(form.collectionGroupId)?.simulation);
 	}
 
-	function confirmWriteLabel(form: FormState): string {
-		// R2a-2e: push 接続のタグは送信時に writable=false へ揃える（`toInput`）。
-		const isPush = connectionForGroupId(form.collectionGroupId)?.protocol === 'push';
-		return writePermissionLabel(form.tagKind, isPush ? false : form.writable);
+	/** `tag` は編集中の保存済みのタグ（作成では `undefined` = 印なし）。 */
+	function confirmWriteLabel(
+		form: FormState,
+		tag: Tag | undefined,
+		writableArea: boolean | undefined
+	): string {
+		const group = groups.find((g) => String(g.id) === form.collectionGroupId);
+		const protocol = connectionForGroupId(form.collectionGroupId)?.protocol;
+		return writePermissionLabel(
+			form.tagKind,
+			provisionalWritable(group, tag, { tagKind: form.tagKind, protocol, writableArea })
+		);
+	}
+
+	/** 一覧の「書き込み可」の列。 */
+	function rowWritable(row: Tag): boolean {
+		const group = groups.find((g) => g.id === row.collectionGroupId);
+		const protocol = connectionForGroupId(String(row.collectionGroupId))?.protocol;
+		return provisionalWritable(group, row, { tagKind: row.tagKind, protocol });
 	}
 
 	/**
@@ -1007,30 +941,6 @@
 	let createNameTouched = $state(false);
 
 	/**
-	 * T19 S1-b（UX-34、docs/hub/banto-hub-t19-design.md §2・§3.3、2026-09-02
-	 * オーナー決定「`writable` の既定 ON。ただし収集グループ単位で変更可
-	 * （条件付き適用）」）: create Drawer 専用の「`writable` チェックボックス
-	 * をユーザーが直接編集したか」の追跡フラグ。`createNameTouched` と同じ
-	 * touched 追跡方式 - `false` の間だけ、下の `$effect`（タグ種別・
-	 * アドレス・収集グループの変化を見る）が `createForm.writable` を
-	 * 自動計算し続ける。チェックボックスをユーザーが直接クリックした時点で
-	 * `true` に固定する（`tagFields` snippet の write-safety セクション参照）。
-	 *
-	 * リセットするタイミング:
-	 * - `openCreateDrawer`: `false` に戻す（新規タグは常に自動計算から
-	 *   始まる）。
-	 * - `handleCreate` の「保存して次を追加」: **触れない** - `carryFormForNext`
-	 *   は `writable` を「直前の入力のまま引き継ぐ」共通値として扱っている
-	 *   （`tagFormCarry.ts` 冒頭コメント参照）。touched もリセットすると、
-	 *   ユーザーが前の1件で手動 OFF にした意図が次の1件で黙って ON に
-	 *   戻ってしまう。
-	 * - `openDuplicateDrawer`: **`true` で開始する**（`createNameTouched`
-	 *   と同じ判断 - 複製元の `writable` は「型/単位/スケーリング」
-	 *   と同格の引き継ぎ対象であり、この既定計算で上書きすべきではない）。
-	 */
-	let createWritableTouched = $state(false);
-
-	/**
 	 * T19 S1-c（UX-33）: create Drawer がツリーで選択中のグループへ
 	 * 「確定」した状態（`openCreateDrawer` がツールバー経由で開かれた場合に
 	 * `true` にする）かどうか。`true` の間、`tagFields` snippet はタグ種別・
@@ -1047,115 +957,45 @@
 	let createGroupLocked = $state(false);
 
 	/**
-	 * R2b-2d: create Drawer の入力（種類・アドレス・データ型・文字列長・文字コード・グループ）を
-	 * `POST /api/tags/parse-addresses` で解析した結果の `writableArea`
-	 * （`plc` のときだけ `boolean`）。**`undefined` = 判定不能**（`ok: false`・通信の失敗・
-	 * グループ未選択・`plc` 以外・アドレス空）で、`canDefaultWritable` は既定 ON を当てない。
-	 * 入力に追従して呼ぶので 300ms 待ってから呼び、古い応答は世代番号で捨てる。
+	 * R2b-2d: create Drawer のアドレスが書き込める領域か（`POST /api/tags/parse-addresses`）。
+	 * 読み取り専用と分かったタグで生存信号を選べなくするのに使う。`undefined` は判定できない
+	 * （未着・通信の失敗・解析できない・`plc` 以外・未入力）で、選択は止めずサーバーに任せる。
+	 * 入力に追従して呼ぶので 300ms 待ち、古い応答は世代番号で捨てる。
 	 */
 	let createWritableArea = $state<boolean | undefined>(undefined);
 	let createWritableAreaSeq = 0;
-	// 数値の `$derived` にして、操作の後の一覧の再読み込み（`reload()` の `groups`・`connections` の
-	// 付け替え）で effect が再実行されて既定が点滅しないようにする。
+	// 数値の `$derived` にして、一覧の再読み込み（`groups`・`connections` の付け替え）で
+	// 下の effect が再実行されないようにする。
 	const createConnectionId = $derived(connectionForGroupId(createForm.collectionGroupId)?.id);
-
-	/** 解析に渡す 1 件と、その結果が「どの入力に対するものか」を表すキー。対象外は `undefined`。 */
-	function createParseRequest():
-		{ connectionId: number; item: ParseAddressItem; key: string } | undefined {
-		const address = createForm.address.trim();
-		const connectionId = createConnectionId;
-		if (drawerMode !== 'create' || createForm.tagKind !== 'plc') return undefined;
-		if (address === '' || connectionId === undefined) return undefined;
-		const item = {
-			tagKind: createForm.tagKind,
-			address,
-			dataType: createForm.dataType,
-			stringLength:
-				createForm.dataType === 'string' ? parseOptionalNumber(createForm.stringLength) : undefined,
-			stringEncoding: createForm.dataType === 'string' ? createForm.stringEncoding : undefined
-		};
-		return { connectionId, item, key: JSON.stringify([connectionId, item]) };
-	}
-
-	/** `createWritableArea` を埋めた入力のキー（送信時に「結果が届いているか」を判定する）。 */
-	let createWritableAreaKey: string | undefined = undefined;
 
 	$effect(() => {
 		const seq = ++createWritableAreaSeq;
-		createWritableAreaKey = undefined;
-		const request = createParseRequest();
-		if (request === undefined) {
-			createWritableArea = undefined;
-			return;
-		}
-		const { connectionId, item, key } = request;
+		// 入力が変わったら、結果が届く前に古い値で決めない。
+		createWritableArea = undefined;
+		const address = createForm.address.trim();
+		const connectionId = createConnectionId;
+		if (drawerMode !== 'create' || createForm.tagKind !== 'plc') return;
+		if (address === '' || connectionId === undefined) return;
+		const isString = createForm.dataType === 'string';
+		const item: ParseAddressItem = {
+			tagKind: createForm.tagKind,
+			address,
+			dataType: createForm.dataType,
+			stringLength: isString ? parseOptionalNumber(createForm.stringLength) : undefined,
+			stringEncoding: isString ? createForm.stringEncoding : undefined
+		};
 		const timer = setTimeout(() => {
 			parseTagAddresses(connectionId, [item]).then(
-				(results) => {
+				([first]) => {
 					if (seq !== createWritableAreaSeq) return;
-					const first = results[0];
 					createWritableArea = first?.ok ? (first.writableArea ?? undefined) : undefined;
-					createWritableAreaKey = key;
 				},
 				() => {
-					if (seq === createWritableAreaSeq) createWritableArea = undefined;
+					// 通信の失敗は判定できない（`undefined` のまま）。
 				}
 			);
 		}, 300);
-		// 入力が変わったら、結果が届く前に古い値で既定を決めない。
-		createWritableArea = undefined;
 		return () => clearTimeout(timer);
-	});
-
-	/**
-	 * T19 S1-b（UX-34）: create Drawer が開いている間、`createForm.writable`
-	 * を「PLC タグかどうか」（{@link canDefaultWritable}、
-	 * `#lib/banto/writableDefault.ts`）から自動計算し続ける（グループの書込みの
-	 * 許可には連動させない）。`createWritableTouched` が `true` になった後は
-	 * 何もしない（ユーザーが自分で決めた値を上書きしない）。
-	 *
-	 * **アドレス領域（Modbus `1xxxx`/`3xxxx` 読み取り専用など）による絞り込み**
-	 * （R2b-2d、2026-10-22）: 文法を UI に写さず、`createWritableArea`（下の
-	 * `$effect` が `POST /api/tags/parse-addresses` の結果から埋める）を
-	 * `canDefaultWritable` の第2引数に渡す。**`undefined`（判定不能: アドレス空・
-	 * 入力途中・解析失敗・通信失敗・グループ未選択）は既定 ON を当てない**
-	 * （`writableDefault.ts` の契約）。入力が整って `true` が届くと、
-	 * `createWritableTouched` が `false` の間だけ既定が入る。
-	 *
-	 * 依存として読むのは `drawerMode`・`createWritableTouched`・
-	 * `createForm.tagKind`・`createWritableArea` の4つ -
-	 * `createForm.writable` 自身は読まない（読むと自分の書き込みで自分を
-	 * 再トリガーする無限ループのリスクになる）。
-	 *
-	 * **既定の適用と、確定した断りへの追従は別の `$effect` に分ける**（オーナー
-	 * レビュー P2）: この effect は `createWritableTouched` の間は何もしない
-	 * 「既定」だけを担う。手動で ON にした後に読み取り専用のアドレスへ変えた場合の
-	 * 追従は、直下の effect が `createWritableTouched` に関係なく行う。
-	 */
-	$effect(() => {
-		if (drawerMode !== 'create' || createWritableTouched) return;
-		createForm.writable = canDefaultWritable(createForm.tagKind, createWritableArea);
-	});
-
-	/**
-	 * 確定した断りへの追従（オーナーレビュー P2、2026-10-22）: 解析の API が読み取り専用の
-	 * 領域と確定（`createWritableArea === false`）したら、手動で ON にした後でも
-	 * `createForm.writable` を `false` に揃える。チェックボックスの表示（無効・未チェック）・
-	 * 保持値・送信値（`toInput`）を一致させ、サーバーに断られる送信を防ぐ。
-	 * `undefined`（判定不能）は読み取り専用と見なさず手動の値を保つ。`false` にしか
-	 * 書かない（`writableAfterAreaVerdict`）ので再実行してもループしない。アドレスが
-	 * 後で書き込める領域に戻っても自動では ON に戻さない（利用者が付け直す）。
-	 */
-	$effect(() => {
-		if (drawerMode !== 'create') return;
-		const next = writableAfterAreaVerdict(
-			createForm.tagKind,
-			createWritableArea,
-			createForm.writable
-		);
-		// `writable` も依存に入れる（複製などで true が後から入っても追従するため）。
-		// 書くのは `false` だけなので自分の書き込みで再実行されても 1 回で収束する。
-		if (createForm.writable && !next) createForm.writable = false;
 	});
 
 	/**
@@ -1267,38 +1107,7 @@
 		createErrors = {};
 		resetCreateExprCheck();
 		try {
-			// 解析の結果が未着のまま送ると既定の `writable` が効かない（`createWritableArea` 宣言の
-			// コメント参照）。ここで待つ。`creating` の間は送信ボタンが無効なだけで、待っている間も
-			// アドレスやチェックボックスは触れる（オーナーレビュー P2）ため、`writable` は待つ前に
-			// 取らず、**待った後のフォームの値**で `applyAreaVerdict` に決めさせる。待っている間に
-			// 入力（アドレス・種類・型・接続）が変わったら、その解析結果は今の入力のものではないので
-			// 送らずに止める（`finally` が `creating` を戻し、デバウンスの effect が再評価する）。
-			const request = createParseRequest();
-			if (request !== undefined) {
-				let area = createWritableArea;
-				if (createWritableAreaKey !== request.key) {
-					const seq = ++createWritableAreaSeq; // 遅れて届くデバウンスの応答に上書きさせない
-					try {
-						const results = await parseTagAddresses(request.connectionId, [request.item]);
-						const first = results[0];
-						area = first?.ok ? (first.writableArea ?? undefined) : undefined;
-					} catch {
-						area = undefined; // 判定不能。既定 ON を当てず、保存は止めない
-					}
-					if (createParseRequest()?.key !== request.key) return; // 待ち中に入力が変わった: 送らない
-					if (seq === createWritableAreaSeq) {
-						createWritableArea = area;
-						createWritableAreaKey = request.key;
-					}
-				}
-				createForm.writable = applyAreaVerdict({
-					tagKind: createForm.tagKind,
-					area,
-					touched: createWritableTouched,
-					writable: createForm.writable
-				});
-			}
-			const created = await createTag(toInput(createForm));
+			const created = await createTag(toInput(createForm, createWritableArea));
 			toastStore.push('success', '作成しました');
 			confirmCtaHref = tagsFocusHref({
 				groupId: created.collectionGroupId,
@@ -1536,7 +1345,10 @@
 		else editAddressPreflight = { ...editAddressPreflight, checking: true };
 		let result: BatchTagsResult | null;
 		try {
-			result = await createTagsBatch([toInput(form)], true);
+			result = await createTagsBatch(
+				[toInput(form, target === 'create' ? createWritableArea : undefined)],
+				true
+			);
 		} catch {
 			// 通信エラー等はここでは無視する - このコメント直上の型doc参照。
 			result = null;
@@ -1654,7 +1466,7 @@
 	// 「T18-3e BantoGrid セル編集/TSV貼付の接続」) ---------------------------
 	//
 	// 「表編集モード」トグル - selectionMode と同型だが、こちらは ON の間
-	// `columns`（下の `$derived.by`）へ `enabled`/`writable`/`unit`/`decimals`
+	// `columns`（下の `$derived.by`）へ `enabled`/`unit`/`decimals`
 	// の `editable` を付与する。BantoGrid は `editable` を持つ列が1つでも
 	// あると単一クリックの `onRowClick` を発火させなくなる仕様
 	// （`node_modules/@banto/grid-svelte` の `hasEditableColumns`）ため、OFF
@@ -3420,9 +3232,6 @@
 		createGroupLocked = target !== null;
 		// 2026-09-01: 空フォームなので「名前が空」から始まる - プリフィル対象。
 		createNameTouched = false;
-		// T19 S1-b（UX-34）: 新規タグは常に `writable` の自動計算から始まる
-		// （上の `createWritableTouched` 宣言のコメント参照）。
-		createWritableTouched = false;
 		lastTreeMenuNodeEl = null;
 		drawerMode = 'create';
 		return true;
@@ -3474,10 +3283,6 @@
 		// いるため、プリフィル対象外として開始する（上の `createNameTouched`
 		// 宣言のコメント参照 - アドレスを後から入力しても複製名を上書きしない）。
 		createNameTouched = true;
-		// T19 S1-b（UX-34）: 複製元の `writable` は「型/単位/スケーリング」
-		// と同格の引き継ぎ対象 - 自動計算で上書きしない（上の
-		// `createWritableTouched` 宣言のコメント参照）。
-		createWritableTouched = true;
 		// T19 S1-c（UX-33）: 複製は複製元のグループを引き継ぐだけで、現在の
 		// ツリー選択には従わない（従来どおり任意のグループへ変更できる）ため
 		// `false`（`createGroupLocked` 宣言のコメント参照）。
@@ -4807,8 +4612,7 @@
 			rawHi: '',
 			engLo: '',
 			engHi: '',
-			enabled: true,
-			writable: false
+			enabled: true
 		};
 	}
 
@@ -4888,33 +4692,6 @@
 		return () => clearTimeout(timer);
 	});
 
-	/**
-	 * R2b-6d-3（実機の確かめ 2026-10-24）: 連続登録の `writable` の既定。単体の新規登録
-	 * （`createWritableTouched` / `createWritableArea`）と同じ仕組みで、チェックボックスを
-	 * 利用者が触るまで「PLC タグかつ書き込める領域」から自動で決める。
-	 * 領域の判定は下の `continuousPrefillSeq` の effect が開始アドレスを解析した結果の
-	 * `writableArea` を使い回す（新しい API 呼び出しは増やさない）。`undefined` = 判定不能。
-	 * フォームを空に戻す `handleApplyContinuous` で両方リセットする（`openContinuousDrawer` は
-	 * フォーム自体を保つので、ここも保つ）。
-	 */
-	let continuousWritableTouched = $state(false);
-	let continuousWritableArea = $state<boolean | undefined>(undefined);
-
-	// 既定の適用（利用者が触るまで）。依存は `drawerMode`・touched・area。
-	// `continuousForm.writable` 自身は読まない（自分の書き込みで再実行しない）。
-	$effect(() => {
-		if (drawerMode !== 'continuous' || continuousWritableTouched) return;
-		continuousForm.writable = canDefaultWritable('plc', continuousWritableArea);
-	});
-
-	// 確定した断りへの追従: 読み取り専用の領域と確定したら、触った後でも `false` に揃える
-	// （単体の新規登録と同じ。`false` にしか書かないので再実行してもループしない）。
-	$effect(() => {
-		if (drawerMode !== 'continuous') return;
-		const next = writableAfterAreaVerdict('plc', continuousWritableArea, continuousForm.writable);
-		if (continuousForm.writable && !next) continuousForm.writable = false;
-	});
-
 	let continuousPrefillSeq = 0;
 	/**
 	 * R2b-6d-2a（設計 §7.1）: 開始アドレスから名前パターン・開始番号の既定を導出する。導出は
@@ -4933,20 +4710,12 @@
 		const apply = (parsed: ParsedAddress | undefined) => {
 			if (seq !== continuousPrefillSeq) return;
 			untrack(() => {
-				// R2b-6d-3: 書き込める領域かどうかの判定にも同じ解析結果を使う。選択中の型で通らず
-				// u16 で代わりに通った結果でも、領域（読み取り専用かどうか）はアドレスの
-				// デバイス／エリアで決まり型に依らないので使ってよい（型の不一致は登録時の検証が断る）。
-				continuousWritableArea = parsed?.ok ? (parsed.writableArea ?? undefined) : undefined;
 				const nextPattern = nextNamePatternOnParsed(address, parsed, continuousNamePatternTouched);
 				if (nextPattern !== null) continuousForm.namePattern = nextPattern;
 				const nextStart = nextStartNumberOnParsed(address, parsed, continuousStartNumberTouched);
 				if (nextStart !== null) continuousForm.startNumber = nextStart;
 			});
 		};
-		// 入力が変わったら、結果が届く前に古い値で既定を決めない（単体の新規登録と同じ）。
-		untrack(() => {
-			continuousWritableArea = undefined;
-		});
 		if (address === '' || connectionId === undefined) {
 			apply(undefined);
 			return;
@@ -4963,8 +4732,7 @@
 			parseTagAddresses(connectionId, items).then(
 				(results) => apply(results.find((r) => r.ok) ?? results[0]),
 				() => {
-					// 通信の失敗は判定不能（既定 ON を当てない）。名前・番号の欄には触れない。
-					if (seq === continuousPrefillSeq) continuousWritableArea = undefined;
+					// 通信の失敗では名前・番号の欄に触れない。
 				}
 			);
 		}, 300);
@@ -5033,9 +4801,6 @@
 				// アドレス入力がプリフィルされなくなる。
 				continuousNamePatternTouched = false;
 				continuousStartNumberTouched = false;
-				// R2b-6d-3: writable の既定も次回に持ち越さない。
-				continuousWritableTouched = false;
-				continuousWritableArea = undefined;
 				continuousDetailOpen = { display: false };
 				invalidateContinuousValidation();
 				await reload();
@@ -5098,7 +4863,6 @@
 		/** 自動割付モードのときのみ使う。 */
 		baseAddress: string;
 		enabled: boolean;
-		writable: boolean;
 		fields: StructFieldFormRow[];
 	}
 
@@ -5108,7 +4872,6 @@
 			mode: 'auto',
 			baseAddress: '',
 			enabled: true,
-			writable: false,
 			fields: [blankStructFieldRow()]
 		};
 	}
@@ -5247,8 +5010,7 @@
 		structAllocation?.ok
 			? structRowsToTagInputs(structAllocation.rows, {
 					collectionGroupId: Number(structForm.collectionGroupId),
-					enabled: structForm.enabled,
-					writable: structForm.writable
+					enabled: structForm.enabled
 				})
 			: null
 	);
@@ -6088,7 +5850,7 @@
 	 *
 	 * そのため OFF（既定）のときは `editable` キー自体を持たせない8列
 	 * （既存どおり）を返し、単一クリック編集・複数選択（T18-3b）を厳密に
-	 * 維持する。ON のときだけ `enabled`/`writable` に `editable`/`editor` を
+	 * 維持する。ON のときだけ `enabled` に `editable`/`editor` を
 	 * 足し、`unit`/`decimals` の2列を追加する（実装指示「編集モード時のみ
 	 * 列追加」- 既存 e2e はいずれも表編集モードへ入らないため、この2列は
 	 * 既存 spec のグリッド構造に一切影響しない）。
@@ -6189,10 +5951,9 @@
 			{
 				id: 'writable',
 				header: '書き込み可',
-				accessor: 'writable',
+				accessor: rowWritable,
 				width: 90,
-				format: (v) => (v ? 'はい' : 'いいえ'),
-				...(gridEditMode ? { editable: cellEditable, editor: 'checkbox' as const } : {})
+				format: (v) => (v ? 'はい' : 'いいえ')
 			}
 		];
 		if (!gridEditMode) return base;
@@ -6255,12 +6016,12 @@
 	addressPreflight: AddressPreflightState,
 	onAddressInput: () => void,
 	onNameInput: () => void,
-	onWritableInput: () => void,
 	groupLocked: boolean,
 	describeState: DescribeState,
 	onDescribeClick: () => void,
 	exprCheck: ExpressionCheckFieldHandlers,
 	writableArea: boolean | undefined,
+	savedTag?: Tag,
 	savedDbDataType?: TagDataType
 )}
 	<!--
@@ -6986,72 +6747,21 @@
 		</div>
 	</details>
 	{#if form.tagKind !== 'computed' && form.tagKind !== DB_TAG_KIND}
-		<!--
-			S3（docs/hub/banto-hub-external-db-design.md §6-10「v1 は読み取り
-			専用」、実装指示4「writable は隠す」）: db タグも computed と
-			同じく「書き込み安全設定」セクション自体を非表示にする -
-			`writableDefaultBlockedReason('db')`が理由文言を持つのは
-			`toInput`/確認パネル側の一貫性のためであり、このセクションは
-			そもそも出ない。
-
-			T19 S1-b（UX-34）/ R2b-2d: `writableDefaultBlockedReason` の第2引数
-			（アドレス領域がドライバ的に書き込み可能かどうか）は、create Drawer では
-			解析の API（`POST /api/tags/parse-addresses`）の結果 `createWritableArea` を
-			`writableArea` として受け取る（文法を UI に写さない、2026-09-02 の判断）。
-			`false`（読み取り専用の領域）のときだけ理由を出し、`undefined`（判定不能）は
-			理由なしで既定を当てないだけ（手動で ON にはできる）。編集フォームは `undefined`。
-		-->
-		{@const writableBlockedReason =
-			connectionForGroupId(form.collectionGroupId)?.protocol === 'push'
-				? 'push（取り込み）接続のタグは書き込みできません（送り手が値を送るだけです）。'
-				: writableDefaultBlockedReason(form.tagKind, writableArea)}
+		<!-- 計算・db のタグは書けないので、この欄自体を出さない。 -->
+		{@const neverWritable = isNeverWritable({
+			tagKind: form.tagKind,
+			protocol: connectionForGroupId(form.collectionGroupId)?.protocol,
+			writableArea
+		})}
 		<details class="detail-group" bind:open={detailOpen.write}>
 			<summary>書き込み安全設定</summary>
 			<div class="form-grid">
-				<label class="field checkbox wide">
-					<input
-						id="tag-writable"
-						type="checkbox"
-						checked={writableBlockedReason === null && form.writable}
-						disabled={writableBlockedReason !== null}
-						onchange={(e) => {
-							form.writable = (e.currentTarget as HTMLInputElement).checked;
-							onWritableInput();
-						}}
-					/>
-					外部クライアントから PLC への書き込みを許可
-				</label>
-				{#if writableBlockedReason}
-					<!--
-						T19 S1-b（UX-34「該当しない場合は既定を適用せず、なぜ
-						writable にできないのかが利用者に分かる表示にしてください」、
-						2026-09-02 オーナー決定）: computed タグはこのセクション自体が
-						非表示（上の `{#if form.tagKind !== 'computed'}`）なので来ない。
-						R2b-2d で解析の API の `writableArea === false`（読み取り専用の
-						領域）がここへ来る（create Drawer）。
-					-->
-					<p class="hint wide" id="tag-writable-blocked-reason">{writableBlockedReason}</p>
-				{:else if form.writable}
-					<!--
-						T18-2a（TAG-UX-B「書き込み許可の文言は『外部クライアントから
-						PLC への書き込みを許可』とし、ON 時に安全上の影響を説明す
-						る」）: 何が可能になるか（外部クライアントからの書き換え）と、
-						実機設備への影響リスクの両方を明示する。
-					-->
-					<p class="warn wide" role="note">
-						外部クライアント（OPC UA・gRPC
-						等）からこのタグの値を書き換えられるようになります。誤操作や意図しない書き込みは実機の設備・工程に直接影響するため、本当に必要な範囲だけ許可してください。
-					</p>
-				{/if}
 				<label class="field wide">
 					書込みの種類
 					<select
 						id="tag-write-kind"
-						value={effectiveWriteKind(
-							writableBlockedReason === null && form.writable,
-							form.writeKind
-						)}
-						disabled={writableBlockedReason !== null || !form.writable}
+						value={effectiveWriteKind(neverWritable, form.writeKind)}
+						disabled={neverWritable}
 						aria-invalid={errors.writeKind ? 'true' : undefined}
 						aria-describedby={describedBy(
 							'tag-write-kind-hint',
@@ -7067,8 +6777,8 @@
 					</select>
 					<span class="hint" id="tag-write-kind-hint">
 						{HEARTBEAT_HELP}書込み可のタグだけ選べます。
-						{#if writeKindWillReset(writableBlockedReason === null && form.writable, form.writeKind)}
-							書込み可がオフなので、保存すると「通常」になります。
+						{#if writeKindWillReset(neverWritable, form.writeKind)}
+							書き込めないタグなので、保存すると「通常」になります。
 						{/if}
 					</span>
 					{#if errors.writeKind}<span class="err" id="tag-write-kind-err">
@@ -7098,7 +6808,7 @@
 			</div>
 			<div class="confirm-row">
 				<dt>書き込み許可</dt>
-				<dd>{confirmWriteLabel(form)}</dd>
+				<dd>{confirmWriteLabel(form, savedTag, writableArea)}</dd>
 			</div>
 		</dl>
 	</div>
@@ -7150,17 +6860,6 @@
 	<label class="field checkbox">
 		<input type="checkbox" bind:checked={continuousForm.enabled} />
 		有効
-	</label>
-	<label class="field checkbox">
-		<input
-			type="checkbox"
-			bind:checked={continuousForm.writable}
-			onchange={() => {
-				// R2b-6d-3: 利用者が決めた値は既定で上書きしない。
-				continuousWritableTouched = true;
-			}}
-		/>
-		書き込み可（writable）
 	</label>
 	<!--
 		T19 S1-b（UX-36、単票フォームの `<details class="detail-group">` と
@@ -7455,10 +7154,6 @@
 			// 名前を空にするのは「消したい」意図かもしれないため - 実装指示
 			// どおり編集フォームは対象外にする）。何もしない no-op を渡す。
 			() => {},
-			// T19 S1-b（UX-34）: 既定の自動適用は create Drawer 限定
-			// （`createWritableTouched` 宣言のコメント参照）- 編集フォームに
-			// 対応する touched 変数は無いため no-op を渡す。
-			() => {},
 			// T19 S1-c（UX-33）: 編集フォームはグループ確定の対象外
 			// （`createGroupLocked` 宣言のコメント参照 - ロックは create
 			// Drawer 限定）。
@@ -7466,8 +7161,9 @@
 			editDescribeState,
 			() => void runDescribeGroup(editForm.collectionGroupId, 'edit'),
 			editExprFieldHandlers(),
-			// R2b-2d: 領域の判定は既定の自動適用（create Drawer 限定）にだけ使う。
+			// 保存済みのタグの番地は解析しない（生存信号を黙って通常に変えないため）。
 			undefined,
+			selected ?? undefined,
 			editSourceTag?.tagKind === DB_TAG_KIND ? editSourceTag.dataType : undefined
 		)}
 		<div class="actions">
@@ -8886,12 +8582,6 @@
 				// 追従させない（`createNameTouched` 宣言のコメント参照）。
 				createNameTouched = true;
 			},
-			() => {
-				// T19 S1-b（UX-34）: `writable` チェックボックスをユーザーが
-				// 直接クリックした合図 - 以後は自動計算しない
-				// （`createWritableTouched` 宣言のコメント参照）。
-				createWritableTouched = true;
-			},
 			// T19 S1-c（UX-33）: `createGroupLocked` 宣言のコメント参照。
 			createGroupLocked,
 			createDescribeState,
@@ -9051,10 +8741,6 @@
 				<label class="field checkbox">
 					<input type="checkbox" bind:checked={structForm.enabled} />
 					有効
-				</label>
-				<label class="field checkbox">
-					<input type="checkbox" bind:checked={structForm.writable} />
-					書き込み可（writable）
 				</label>
 			</div>
 
@@ -10162,10 +9848,8 @@
 	}
 
 	/*
-	 * T19 S1-b（UX-34）: `writable` チェックボックスが無効化されている理由
-	 * （`#tag-writable-blocked-reason`）を form-grid の全幅で表示する。
-	 * `.warn` と同じ「独立して grid-column を持つ」流儀（`.wide` 単体クラス
-	 * は `.field.wide` にしか効かないため）。
+	 * form-grid の全幅で表示する。`.warn` と同じ「独立して grid-column を持つ」流儀
+	 * （`.wide` 単体クラスは `.field.wide` にしか効かないため）。
 	 */
 	.hint.wide {
 		grid-column: 1 / -1;

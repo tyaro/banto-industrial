@@ -64,7 +64,6 @@ describe('buildBulkEnableRows', () => {
 			unit: tag.unit,
 			decimals: tag.decimals,
 			enabled: true,
-			writable: tag.writable,
 			tagKind: tag.tagKind,
 			expression: tag.expression,
 			retain: tag.retain
@@ -86,7 +85,7 @@ describe('buildBulkEnableRows', () => {
 		expect(rows.every((r) => r.enabled === false)).toBe(true);
 	});
 
-	it('computed/internal タグでも writable/expression/retain をそのまま引き継ぐ（強制しない）', () => {
+	it('computed/internal タグでも expression/retain をそのまま引き継ぐ（強制しない）', () => {
 		const computed = makeTag({
 			id: 8,
 			tagKind: 'computed',

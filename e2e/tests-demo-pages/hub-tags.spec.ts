@@ -224,9 +224,25 @@ test('Hub /tags: 右ペインの「値を書き込む」欄が模擬の write-ta
 	await page.goto(TAGS_URL);
 	await groupNode(page, 'pump').click();
 	await page.getByRole('gridcell', { name: 'pump_flow', exact: true }).click();
-	const pane = page.getByRole('complementary', { name: 'pump_flow を編集' });
-	await expect(pane).toBeVisible();
-	// 初期のタグは書き込み不可。理由が出て、書き込みのボタンは無い。
+	const flow = page.getByRole('complementary', { name: 'pump_flow を編集' });
+	await expect(flow.getByRole('button', { name: '書き込む…' })).toBeVisible();
+
+	// 読み取り専用の番地（Modbus の 3xxxx）のタグは、理由が出て、書き込みのボタンは無い。
+	await page.getByRole('button', { name: 'タグを追加' }).click();
+	const create = page.getByRole('complementary', { name: '新規作成' });
+	await create.getByLabel('アドレス').fill('40100');
+	await create.getByText('書き込み安全設定').click();
+	const writeKind = create.locator('#tag-write-kind');
+	await writeKind.selectOption('heartbeat');
+	await create.getByLabel('アドレス').fill('30100');
+	await expect(writeKind).toBeDisabled();
+	await expect(writeKind).toHaveValue('normal');
+	await expect(create.locator('.confirm-panel dd').last()).toHaveText('不許可');
+	await create.getByLabel('名前').fill('demo_ro');
+	await create.getByRole('button', { name: '保存して閉じる' }).click();
+	await page.getByPlaceholder('外部名・名前・アドレスで検索').fill('demo_ro');
+	await page.getByRole('gridcell', { name: 'demo_ro', exact: true }).click();
+	const pane = page.getByRole('complementary', { name: 'demo_ro を編集' });
 	await expect(pane.getByTestId('tag-write-unavailable')).toHaveAttribute(
 		'data-reason',
 		'not_writable'
@@ -234,4 +250,25 @@ test('Hub /tags: 右ペインの「値を書き込む」欄が模擬の write-ta
 	await expect(pane.getByRole('button', { name: '書き込む…' })).toHaveCount(0);
 	expect(traffic.forbidden()).toEqual([]);
 	expect(traffic.unsupported).toEqual([]);
+});
+
+test('Hub /tags: 生存信号のタグは、開いて保存しても種類が変わらず、書けない番地への変更は理由が出る', async ({
+	page
+}) => {
+	await page.goto(TAGS_URL);
+	await groupNode(page, 'pump').click();
+	await page.getByRole('gridcell', { name: 'pump_flow', exact: true }).click();
+	const pane = page.getByRole('complementary', { name: 'pump_flow を編集' });
+	await pane.getByText('書き込み安全設定').click();
+	const writeKind = pane.locator('#tag-write-kind');
+	await writeKind.selectOption('heartbeat');
+	await expect(pane.locator('.confirm-panel dd').last()).toHaveText('許可');
+	await pane.getByRole('button', { name: '保存', exact: true }).click();
+	await expect(page.getByText('更新しました')).toBeVisible();
+	await expect(writeKind).toHaveValue('heartbeat');
+
+	await pane.getByLabel('アドレス').fill('30001');
+	await pane.getByRole('button', { name: '保存', exact: true }).click();
+	await expect(pane.getByText('書き込めなくなるため、保存できません')).toBeVisible();
+	await expect(writeKind).toHaveValue('heartbeat');
 });

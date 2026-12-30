@@ -204,8 +204,7 @@ export class HubRegistry {
 			simulation: input.simulation,
 			settings: { ...input.settings }
 		};
-		this.connections = this.connections.map((c) => (c.id === id ? updated : c));
-		this.#changed();
+		this.#apply({ connections: this.connections.map((c) => (c.id === id ? updated : c)) });
 		return updated;
 	}
 
@@ -246,9 +245,45 @@ export class HubRegistry {
 		if (errors.length > 0) throw new DemoValidationError(errors);
 	}
 
-	/** 実効の可否（グループの許可とタグの印の両方）。 */
+	/** 実効の可否（グループの許可・タグの印・書ける種類。本物の `write_permission.rs`）。 */
 	tagWritable(tag: Tag): boolean {
-		return tag.writable && this.group(tag.collectionGroupId)?.writable === true;
+		const group = this.group(tag.collectionGroupId);
+		if (!tag.writable || !group?.writable) return false;
+		if (tag.tagKind === 'internal') return true;
+		if (tag.tagKind !== 'plc' || this.connection(group.plcConnectionId)?.protocol === 'push') {
+			return false;
+		}
+		const parsed = this.parseAddress(group.plcConnectionId, tag);
+		return parsed.ok && parsed.writableArea === true;
+	}
+
+	#unwritableHeartbeats(): Tag[] {
+		return this.tags.filter((t) => t.writeKind === 'heartbeat' && !this.tagWritable(t));
+	}
+
+	/**
+	 * 設定を差し替える。書けない生存信号のタグが新しく生まれる変更は、元に戻して断る（本物の
+	 * `new_unwritable_heartbeats`。前から書けないものは数えない）。`dryRun` は検査だけ。
+	 */
+	#apply(
+		next: Partial<Pick<HubRegistry, 'connections' | 'groups' | 'tags'>>,
+		dryRun = false
+	): void {
+		const before = { connections: this.connections, groups: this.groups, tags: this.tags };
+		const known = new Set(this.#unwritableHeartbeats().map((t) => t.id));
+		Object.assign(this, next);
+		const broken = this.#unwritableHeartbeats().filter((t) => !known.has(t.id));
+		if (broken.length > 0 || dryRun) Object.assign(this, before);
+		if (broken.length > 0) {
+			const names = broken.map((t) => t.name).join('、');
+			throw new DemoValidationError([
+				{
+					field: 'configuration',
+					message: `生存信号のタグ（${names}）に書き込めなくなるため、保存できません。書込みを許可しているグループの、書き込める番地に置いてください。`
+				}
+			]);
+		}
+		if (!dryRun) this.#changed();
 	}
 
 	createGroup(input: CollectionGroupInput): CollectionGroup {
@@ -283,8 +318,7 @@ export class HubRegistry {
 			periodMs: input.periodMs,
 			enabled: input.enabled
 		};
-		this.groups = this.groups.map((g) => (g.id === id ? updated : g));
-		this.#changed();
+		this.#apply({ groups: this.groups.map((g) => (g.id === id ? updated : g)) });
 		return updated;
 	}
 
@@ -343,7 +377,12 @@ export class HubRegistry {
 		// 更新で writeKind を省けば保存済みを残すので、合成した値で見る。
 		const mergedKind =
 			input.writeKind ?? (selfId === null ? undefined : this.tag(selfId)?.writeKind) ?? 'normal';
-		if (mergedKind === 'heartbeat' && !input.writable) {
+		const tagKind = input.tagKind ?? 'plc';
+		const push = group && this.connection(group.plcConnectionId)?.protocol === 'push';
+		if (
+			mergedKind === 'heartbeat' &&
+			(input.writable === false || tagKind === 'db' || tagKind === 'computed' || push)
+		) {
 			errors.push({
 				field: 'writeKind',
 				message: '生存信号（heartbeat）は書き込み可のタグにだけ設定できます'
@@ -370,7 +409,8 @@ export class HubRegistry {
 			unit: input.unit ?? null,
 			decimals: input.decimals,
 			enabled: input.enabled,
-			writable: input.writable ?? false,
+			// 作成で省けば印なし、更新で省けば今の印を保つ。
+			writable: input.writable ?? current?.writable ?? true,
 			writeKind: input.writeKind ?? current?.writeKind ?? 'normal',
 			tagKind: input.tagKind ?? 'plc',
 			expression: input.expression ?? null,
@@ -382,9 +422,9 @@ export class HubRegistry {
 	createTag(input: TagInput): Tag {
 		const errors = this.validateTag(input, null);
 		if (errors.length > 0) throw new DemoValidationError(errors);
-		const created = this.#buildTag(this.#nextTagId++, input, 1);
-		this.tags = [...this.tags, created];
-		this.#changed();
+		const created = this.#buildTag(this.#nextTagId, input, 1);
+		this.#apply({ tags: [...this.tags, created] });
+		this.#nextTagId += 1;
 		return created;
 	}
 
@@ -397,8 +437,7 @@ export class HubRegistry {
 		const errors = this.validateTag(input, id);
 		if (errors.length > 0) throw new DemoValidationError(errors);
 		const updated = this.#buildTag(id, input, current.revision + 1, current);
-		this.tags = this.tags.map((t) => (t.id === id ? updated : t));
-		this.#changed();
+		this.#apply({ tags: this.tags.map((t) => (t.id === id ? updated : t)) });
 		return updated;
 	}
 
@@ -418,12 +457,10 @@ export class HubRegistry {
 			if (fieldErrors.length > 0) errors.push({ index, fieldErrors });
 			else pending.push(this.#buildTag(nextId++, input, 1));
 		});
-		if (errors.length > 0 || dryRun) {
-			return { ok: errors.length === 0, dryRun, count: inputs.length, errors };
-		}
+		if (errors.length > 0) return { ok: false, dryRun, count: inputs.length, errors };
+		this.#apply({ tags: [...this.tags, ...pending] }, dryRun);
+		if (dryRun) return { ok: true, dryRun, count: inputs.length, errors };
 		this.#nextTagId = nextId;
-		this.tags = [...this.tags, ...pending];
-		this.#changed();
 		return { ok: true, dryRun, count: pending.length, errors, tags: pending };
 	}
 
@@ -471,12 +508,10 @@ export class HubRegistry {
 				}
 			});
 		}
-		if (errors.length > 0 || dryRun) {
-			return { ok: errors.length === 0, dryRun, count: rows.length, errors };
-		}
+		if (errors.length > 0) return { ok: false, dryRun, count: rows.length, errors };
 		const byId = new Map(updates.map((t) => [t.id, t]));
-		this.tags = this.tags.map((t) => byId.get(t.id) ?? t);
-		this.#changed();
+		this.#apply({ tags: this.tags.map((t) => byId.get(t.id) ?? t) }, dryRun);
+		if (dryRun) return { ok: true, dryRun, count: rows.length, errors };
 		return { ok: true, dryRun, count: updates.length, errors, tags: updates };
 	}
 
