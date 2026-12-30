@@ -16,6 +16,7 @@ use super::{
 use crate::audit::AuditActor;
 use crate::hub::group_write::SwitchError;
 use crate::test_support::FakePlcDriver;
+use banto_core::BantoError;
 
 const FAR: &str = "other.g2.far";
 const MEMO: &str = "mem.m.memo";
@@ -313,6 +314,103 @@ async fn acceptance_13_a_failed_switch_keeps_the_group_closed() {
         assert_eq!(outcome.result.is_ok(), writable, "{:?}", outcome.result);
         assert_eq!(written(&env).len(), usize::from(writable));
     }
+}
+
+/// 受入 13: 止める前に読んだ確認の値では解けない。最新の内容を読んだ後の切り替え（DB と
+/// 同じ値でもよい）だけが解き、監査に残る。DB に確定していない失敗でも同じ。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acceptance_13_only_a_fresh_confirmation_releases_a_held_group() {
+    let env = env().await;
+    let group = ids(&env, HIGH).0;
+    let actor = AuditActor::account("testadmin", 1, None, "admin");
+    let show = async || {
+        serde_json::to_value(env.manager.group_write_permission(group).await.unwrap()).unwrap()
+    };
+    let put = async |shown: &serde_json::Value, writable: bool| {
+        env.manager
+            .replace_group_write_permission(
+                group,
+                serde_json::from_value(serde_json::json!({ "writable": writable })).unwrap(),
+                shown["confirmation"].as_str().unwrap(),
+                &actor,
+            )
+            .await
+    };
+    let audits = async || -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT detail FROM audit_log WHERE resource = 'group_write_permission' ORDER BY id",
+        )
+        .fetch_all(&env.pool)
+        .await
+        .unwrap()
+    };
+    let assert_held = async || {
+        assert_eq!(show().await["applied"], false);
+        assert!(api(&env, ExternalChannel::Rest, HIGH).await.result.is_err());
+        assert_eq!(written(&env), Vec::<String>::new());
+    };
+
+    // DB が ON の確認の値を取り、OFF にしてから、ON への切り替えを確定の後で失敗させる。
+    let before_failure = show().await;
+    assert_eq!(before_failure["writable"], true);
+    allow(&env, HIGH, false).await;
+    env.manager.fail_next_permission_for_test();
+    let off = show().await;
+    assert!(matches!(
+        put(&off, true).await,
+        Err(SwitchError::NotApplied)
+    ));
+    for writable in [true, false] {
+        let result = put(&before_failure, writable).await;
+        assert!(
+            matches!(result, Err(SwitchError::Banto(BantoError::Conflict { .. }))),
+            "{result:?}"
+        );
+        assert_held().await;
+    }
+
+    // 解除の確定に失敗したら、止めたまま。前に読んだ値は使えなくなる。
+    let held = show().await;
+    let count = audits().await.len();
+    env.manager.roll_back_next_permission_for_test();
+    assert!(matches!(
+        put(&held, true).await,
+        Err(SwitchError::NotApplied)
+    ));
+    assert!(put(&held, true).await.is_err());
+    assert_eq!(audits().await.len(), count);
+    assert_held().await;
+
+    assert!(put(&show().await, true).await.unwrap().1);
+    let after = audits().await;
+    assert_eq!(after.len(), count + 1);
+    let detail: serde_json::Value = serde_json::from_str(after.last().unwrap()).unwrap();
+    assert_eq!(detail["held"], true);
+    assert_eq!(
+        detail["before"],
+        serde_json::json!({"writable": true, "writableTagCount": 0})
+    );
+    assert_eq!(detail["after"]["writable"], true);
+    assert_ne!(detail["after"]["writableTagCount"], 0);
+    api(&env, ExternalChannel::Rest, HIGH).await.result.unwrap();
+
+    // DB に確定していない側の失敗。
+    env.manager.roll_back_next_permission_for_test();
+    let on = show().await;
+    assert!(matches!(
+        put(&on, false).await,
+        Err(SwitchError::NotApplied)
+    ));
+    let held = show().await;
+    assert_eq!(
+        (&held["writable"], &held["applied"]),
+        (&true.into(), &false.into())
+    );
+    assert!(api(&env, ExternalChannel::Rest, HIGH).await.result.is_err());
+    assert_eq!(written(&env).len(), 1);
+    assert!(put(&held, true).await.unwrap().1);
+    api(&env, ExternalChannel::Rest, HIGH).await.result.unwrap();
+    assert_eq!(written(&env).len(), 2);
 }
 
 /// 切り替えの前に読んだ構成を後から反映しても（失敗した適用の巻き戻しも同じ形）、許可は

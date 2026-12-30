@@ -1049,7 +1049,7 @@ struct Inner {
     bundle_pending: bool,
     /// 書込みの許可の切り替えを反映できず、書込みを止めたままのグループ
     /// （`group_write` の doc）。
-    held_groups: HashSet<i64>,
+    held_groups: HashMap<i64, u64>,
     map: Arc<TagMap>,
     publication: Arc<publication::Stops>,
     revision: u64,
@@ -1139,7 +1139,7 @@ pub struct CollectorManager {
     fail_next_apply: std::sync::atomic::AtomicBool,
     /// テスト専用: 次の書込みの許可の切り替えを、DB の確定の後で失敗させる（`group_write`）。
     #[cfg(test)]
-    fail_next_permission: std::sync::atomic::AtomicBool,
+    fail_next_permission: std::sync::atomic::AtomicU8,
     /// テスト専用（[`Self::fail_next_apply`] と同じ流儀）: 次の
     /// [`Self::apply_run`] をこのミリ秒だけ遅らせる。0 なら遅らせない。
     #[cfg(test)]
@@ -1374,7 +1374,7 @@ impl CollectorManager {
             #[cfg(test)]
             fail_next_apply: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
-            fail_next_permission: std::sync::atomic::AtomicBool::new(false),
+            fail_next_permission: std::sync::atomic::AtomicU8::new(0),
             #[cfg(test)]
             delay_next_apply: std::sync::atomic::AtomicU64::new(0),
             pool,
@@ -1396,7 +1396,7 @@ impl CollectorManager {
             collector: AsyncMutex::new(None),
             inner: Mutex::new(Inner {
                 bundle_pending: false,
-                held_groups: HashSet::new(),
+                held_groups: HashMap::new(),
                 map: Arc::new(TagMap::empty()),
                 publication: Arc::default(),
                 revision: 0,

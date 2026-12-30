@@ -17,8 +17,8 @@
 //!   DB には残っていることがある。このときはグループを `held_groups` に入れて全部のタグを
 //!   書けなくし、失敗を返す。ほかの設定の反映で catalog が作り直されても、ここで外した
 //!   可否は戻らない（`Inner::apply_held_groups`）。**解けるのは、同じ口でもう一度許可を
-//!   決めて成功したとき**（DB と同じ値への PUT でもよい）と、Hub を起動し直したとき
-//!   （DB の値で始まる）。GET の `applied` が偽なら、この状態か反映の途中。
+//!   決めて成功したとき**（DB と同じ値への PUT でもよい。監査に残る）と、Hub を起動し直した
+//!   とき（DB の値で始まる）。止める前に読んだ確認の値では解けない。GET の `applied` が偽なら、この状態か反映の途中。
 
 use super::publication::{Route, Settings};
 use super::CollectorManager;
@@ -98,6 +98,10 @@ struct State {
     rows: Vec<Row>,
     heartbeats: Vec<String>,
     stops: Vec<Route>,
+    /// グループ・接続・タグの行の中身（許可を除く。許可は `writable`）。確認の値にだけ使う。
+    content: Vec<u8>,
+    /// 止めたままなら、止めたときの版（`Inner::held_groups`）。
+    held: Option<u64>,
 }
 
 impl State {
@@ -138,6 +142,12 @@ impl State {
             writable: !group.writable,
             ..group.clone()
         };
+        let unswitched = CollectionGroup {
+            writable: false,
+            ..group.clone()
+        };
+        let content =
+            serde_json::to_vec(&(&unswitched, &owner, &tags)).expect("registry rows serialize");
         let mut heartbeats = Vec::new();
         let rows = tags
             .into_iter()
@@ -171,6 +181,8 @@ impl State {
             .into_iter()
             .filter(|route| stops.remove(route))
             .collect(),
+            content,
+            held: None,
         })
     }
 
@@ -189,17 +201,21 @@ impl State {
             .collect()
     }
 
-    /// 対象のタグの ID・切り替えの前後の可否・グループの許可・公開の設定から作る値。
-    /// 件数では、同じ数の別のタグに入れ替わっても気づけない。
+    /// グループ・接続・タグの行の中身、切り替えの前後の可否、グループの許可、公開の設定、
+    /// 止めた状態から作る値。件数や ID では、同じ ID のタグの名前・番地・送り先が変わっても
+    /// 気づけない。止めた状態を含めるので、止める前に読んだ値では解けない。
     fn confirmation(&self) -> String {
         let tags: Vec<_> = self
             .rows
             .iter()
             .map(|row| (row.tag.id, row.now, row.switched))
             .collect();
-        let bytes = serde_json::to_vec(&(self.group_id, self.writable, &self.stops, tags))
+        let bytes = serde_json::to_vec(&(self.writable, &self.stops, self.held, tags))
             .expect("ids, flags and routes serialize");
-        hex::encode(Sha256::digest(bytes))
+        let mut hash = Sha256::new();
+        hash.update(&self.content);
+        hash.update(&bytes);
+        hex::encode(hash.finalize())
     }
 
     fn view(&self, applied: bool) -> GroupWritePermission {
@@ -277,7 +293,7 @@ impl super::Inner {
     /// catalog に出ないグループも忘れない（タグを移して戻しただけで解けないように。グループの
     /// ID は使い回されない）。
     pub(super) fn apply_held_groups(&mut self) {
-        for &group in &self.held_groups {
+        for &group in self.held_groups.keys() {
             self.map = Arc::new(self.map.with_group_writable(group, &HashSet::new()));
         }
     }
@@ -286,7 +302,7 @@ impl super::Inner {
 impl CollectorManager {
     fn write_permission_applied(&self, state: &State) -> bool {
         let inner = self.inner.lock().expect("hub state lock poisoned");
-        !inner.held_groups.contains(&state.group_id)
+        !inner.held_groups.contains_key(&state.group_id)
             && inner
                 .map
                 .group_writable_is(state.group_id, &state.writable_tags())
@@ -306,24 +322,43 @@ impl CollectorManager {
             {
                 epoch.fetch_add(1, Ordering::SeqCst);
             }
+            inner.map = map;
+            inner.revision += 1;
+            let revision = inner.revision;
             if hold {
-                inner.held_groups.insert(group);
+                inner.held_groups.insert(group, revision);
             } else {
                 inner.held_groups.remove(&group);
             }
-            inner.map = map;
-            inner.revision += 1;
-            inner.revision
+            revision
         };
         self.revision_tx.send_replace(revision);
+    }
+
+    fn held_at(&self, group: i64) -> Option<u64> {
+        let inner = self.inner.lock().expect("hub state lock poisoned");
+        inner.held_groups.get(&group).copied()
+    }
+
+    /// 稼働中の catalog で書けるタグの数。
+    fn running_writable_count(&self, group: i64) -> usize {
+        self.tag_map()
+            .data
+            .by_external
+            .values()
+            .filter(|entry| entry.ids.1 == group && entry.writable)
+            .count()
     }
 
     pub(crate) async fn group_write_permission(
         &self,
         id: i64,
     ) -> Result<GroupWritePermission, BantoError> {
+        // DB より先に読む。読んでいる間に止まったら、古い値の確認になって PUT で断られる。
+        let held = self.held_at(id);
         let mut tx = self.pool.begin().await.map_err(storage_error)?;
-        let state = State::read(&mut tx, self.registry(), id).await?;
+        let mut state = State::read(&mut tx, self.registry(), id).await?;
+        state.held = held;
         tx.commit().await.map_err(storage_error)?;
         Ok(state.view(self.write_permission_applied(&state)))
     }
@@ -345,6 +380,7 @@ impl CollectorManager {
             .await
             .map_err(storage_error)?;
         let mut state = State::read(&mut tx, self.registry(), id).await?;
+        state.held = self.held_at(id);
         if state.confirmation() != expected {
             return Err(BantoError::Conflict {
                 message: "書込みの許可か、対象のタグ・公開の設定が変わりました。最新の内容を確認してからやり直してください。".into(),
@@ -353,13 +389,26 @@ impl CollectorManager {
             .into());
         }
         if state.writable == request.writable {
-            // DB はもう同じ値。止めたままのグループなら、ここで DB の値に戻す。
-            tx.commit().await.map_err(storage_error)?;
-            let stale = !self.write_permission_applied(&state);
-            if stale {
-                self.publish_write_permission(id, &state.writable_tags(), false);
+            // DB はもう同じ値。止めたままのグループなら、監査を残して DB の値に戻す。
+            if self.write_permission_applied(&state) {
+                tx.commit().await.map_err(storage_error)?;
+                return Ok((state.view(true), false));
             }
-            return Ok((state.view(true), stale));
+            let detail = serde_json::json!({
+                "before": {
+                    "writable": state.writable,
+                    "writableTagCount": self.running_writable_count(id),
+                },
+                "after": {
+                    "writable": state.writable,
+                    "writableTagCount": state.writable_tags().len(),
+                },
+                "held": state.held.is_some(),
+                "publication": Settings::from_stops(&state.stops.iter().copied().collect()),
+            });
+            self.commit_and_publish(tx, &mut state, detail, actor)
+                .await?;
+            return Ok((state.view(true), true));
         }
         if !request.writable && !state.heartbeats.is_empty() {
             return Err(BantoError::Validation {
@@ -387,6 +436,20 @@ impl CollectorManager {
             "after": { "writable": request.writable, "writableTagCount": state.writable_tags().len() },
             "publication": Settings::from_stops(&state.stops.iter().copied().collect()),
         });
+        self.commit_and_publish(tx, &mut state, detail, actor)
+            .await?;
+        Ok((state.view(true), true))
+    }
+
+    /// 監査を同じ取引で書いて確定し、`state` の可否を反映する。確定の失敗では止める。
+    async fn commit_and_publish(
+        &self,
+        mut tx: sqlx::Transaction<'_, sqlx::Sqlite>,
+        state: &mut State,
+        detail: serde_json::Value,
+        actor: &AuditActor,
+    ) -> Result<(), SwitchError> {
+        let id = state.group_id;
         record_on_sqlite(
             &mut tx,
             &AuditEntry::by(
@@ -400,9 +463,10 @@ impl CollectorManager {
             ),
         )
         .await?;
+        #[cfg(not(test))]
         let committed = tx.commit().await;
         #[cfg(test)]
-        let committed = self.take_injected_permission_failure(committed);
+        let committed = self.commit_with_injected_failure(tx).await;
         if let Err(err) = committed {
             self.publish_write_permission(id, &HashSet::new(), true);
             let message = format!(
@@ -413,7 +477,8 @@ impl CollectorManager {
             return Err(SwitchError::NotApplied);
         }
         self.publish_write_permission(id, &state.writable_tags(), false);
-        Ok((state.view(true), true))
+        state.held = None;
+        Ok(())
     }
 
     /// 今の内容を確認して、許可を `writable` にする（試験だけ）。
@@ -436,17 +501,25 @@ impl CollectorManager {
     /// 次の許可の切り替えを、DB の確定の後で失敗させる（試験だけ）。
     #[cfg(test)]
     pub(crate) fn fail_next_permission_for_test(&self) {
-        self.fail_next_permission.store(true, Ordering::SeqCst);
+        self.fail_next_permission.store(1, Ordering::SeqCst);
+    }
+
+    /// 次の許可の切り替えを、DB に確定せずに失敗させる（試験だけ）。
+    #[cfg(test)]
+    pub(crate) fn roll_back_next_permission_for_test(&self) {
+        self.fail_next_permission.store(2, Ordering::SeqCst);
     }
 
     #[cfg(test)]
-    fn take_injected_permission_failure(
+    async fn commit_with_injected_failure(
         &self,
-        committed: Result<(), sqlx::Error>,
+        tx: sqlx::Transaction<'_, sqlx::Sqlite>,
     ) -> Result<(), sqlx::Error> {
-        if self.fail_next_permission.swap(false, Ordering::SeqCst) {
-            return Err(sqlx::Error::PoolTimedOut);
+        match self.fail_next_permission.swap(0, Ordering::SeqCst) {
+            0 => return tx.commit().await,
+            1 => tx.commit().await?,
+            _ => tx.rollback().await?,
         }
-        committed
+        Err(sqlx::Error::PoolTimedOut)
     }
 }

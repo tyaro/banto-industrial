@@ -310,6 +310,31 @@ async fn check_fingerprint_unchanged<T: Serialize>(
     }
 }
 
+/// 収集グループの版の [`check_fingerprint_unchanged`]。文字列でなく JSON の値で比べ、書込みの
+/// 許可は除く: 前の版で積んだ削除の fingerprint は、許可（`defaultWritable`）を含む行の JSON。
+fn check_group_unchanged(
+    current: Result<banto_tags::CollectionGroup, BantoError>,
+    expected: &str,
+) -> Result<(), PendingApplyError> {
+    let unchanged = match (current, serde_json::from_str::<serde_json::Value>(expected)) {
+        (Ok(row), Ok(mut expected)) => {
+            if let Some(fields) = expected.as_object_mut() {
+                fields.remove("writable");
+                fields.remove("defaultWritable");
+            }
+            group_change_base(&row) == expected
+        }
+        _ => false,
+    };
+    if unchanged {
+        Ok(())
+    } else {
+        Err(PendingApplyError::Conflict {
+            resource: "collection_groups",
+        })
+    }
+}
+
 /// #341（2026-09-14 オーナー回答「明示適用も無停止」）: かつてここには
 /// `CollectionState::Stopped` 要求（収集中は 409 `collection_edit_locked`）が
 /// あったが撤去した。ロックダウン済みで求められるワンクッションは
@@ -461,16 +486,7 @@ async fn execute_pending_apply(
             let body: PendingChangeWithIdAndInput<CollectionGroupPayload> =
                 decode_pending_payload(pending)?;
             if let Some(expected) = &pending.base_fingerprint {
-                check_fingerprint_unchanged(
-                    state
-                        .collection_groups
-                        .get(body.id)
-                        .await
-                        .map(|row| group_change_base(&row)),
-                    expected,
-                    "collection_groups",
-                )
-                .await?;
+                check_group_unchanged(state.collection_groups.get(body.id).await, expected)?;
             }
             state
                 .collection_groups
@@ -483,16 +499,7 @@ async fn execute_pending_apply(
         "collection_groups.delete" => {
             let body: PendingChangeWithId = decode_pending_payload(pending)?;
             if let Some(expected) = &pending.base_fingerprint {
-                check_fingerprint_unchanged(
-                    state
-                        .collection_groups
-                        .get(body.id)
-                        .await
-                        .map(|row| group_change_base(&row)),
-                    expected,
-                    "collection_groups",
-                )
-                .await?;
+                check_group_unchanged(state.collection_groups.get(body.id).await, expected)?;
             }
             // T19 S2-b（UX-38）: `plc_connections.delete`分岐と同じ理由で
             // `cascade_delete_tx` を使う。

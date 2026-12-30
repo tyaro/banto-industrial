@@ -197,13 +197,40 @@ async fn an_editor_switches_the_permission_after_confirming() {
     );
 }
 
-/// 受入 15（専用の口の分）: 確認の後に、対象のタグ・印・番地の種類・公開の設定が変わったら
-/// 409 で、何も保存しない。
+/// 受入 15（専用の口の分）: 確認の後に、対象のタグ・印・番地・名前・接続先・公開の設定が
+/// 変わったら 409 で、何も保存しない。
 #[tokio::test]
 async fn acceptance_15_a_change_after_the_confirmation_is_a_conflict() {
     let env = test_env().await;
     let (id, path) = group(&env).await;
+    let settings: String = sqlx::query_scalar(
+        "SELECT c.settings FROM plc_connections c
+         JOIN collection_groups g ON g.plc_connection_id = c.id WHERE g.id = ?",
+    )
+    .bind(id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    let restore = format!(
+        "UPDATE plc_connections SET settings = '{}'
+         WHERE id = (SELECT plc_connection_id FROM collection_groups WHERE name = 'fast')",
+        settings.replace('\'', "''")
+    );
     for (change, undo) in [
+        // 同じ ID のタグの改名・別の書ける番地・接続先の変更（可否は変わらない）。
+        (
+            "UPDATE tags SET name = 'output2' WHERE name = 'output'",
+            "UPDATE tags SET name = 'output' WHERE name = 'output2'",
+        ),
+        (
+            "UPDATE tags SET address = '40006' WHERE name = 'output'",
+            "UPDATE tags SET address = '40005' WHERE name = 'output'",
+        ),
+        (
+            "UPDATE plc_connections SET settings = json_set(settings, '$.host', '192.0.2.9')
+             WHERE id = (SELECT plc_connection_id FROM collection_groups WHERE name = 'fast')",
+            restore.as_str(),
+        ),
         // 同じ数の別のタグに入れ替わる。
         (
             "UPDATE tags SET writable = (name = 'temp01') WHERE name IN ('output', 'temp01')",
@@ -220,7 +247,10 @@ async fn acceptance_15_a_change_after_the_confirmation_is_a_conflict() {
         ),
     ] {
         let shown = show(&env, &path).await;
-        sqlx::query(change).execute(&env.pool).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(change))
+            .execute(&env.pool)
+            .await
+            .unwrap();
         let (status, body) = put(
             &env,
             &path,
@@ -230,7 +260,10 @@ async fn acceptance_15_a_change_after_the_confirmation_is_a_conflict() {
         )
         .await;
         assert_eq!(status, StatusCode::CONFLICT, "{change}: {body}");
-        sqlx::query(undo).execute(&env.pool).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(undo))
+            .execute(&env.pool)
+            .await
+            .unwrap();
         assert_eq!(show(&env, &path).await, shown, "{change}");
     }
     assert!(stored(&env, id).await.0);
@@ -411,7 +444,13 @@ async fn an_update_racing_with_the_switch_never_restores_the_permission() {
             )
         );
         assert_eq!(saved.0, StatusCode::OK, "{saved:?}");
-        assert_eq!(status, StatusCode::OK, "{body}");
+        // 更新が先に確定したら、確認した内容が変わっているので 409。読み直してやり直す。
+        if status == StatusCode::CONFLICT {
+            let (status, body) = switch(&env, &path, on).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        } else {
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
         assert_eq!(stored(&env, id).await, (on, period));
         assert_eq!(writable(&env, "line1.fast.output"), on, "round {round}");
     }
@@ -568,4 +607,52 @@ async fn acceptance_17_an_old_queued_group_change_is_refused_and_can_be_canceled
         .await
         .unwrap();
     assert_eq!(before, after);
+}
+
+/// 前の版で積んだグループの削除は、許可（`defaultWritable`）を含む行の JSON を元の行として
+/// 持つ。行がそのままなら適用でき、変わっていれば今までどおり断る。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_group_delete_queued_by_the_previous_version_still_applies() {
+    let env = test_env().await;
+    let (id, _) = group(&env).await;
+    let row = banto_tags::CollectionGroupService::new(env.pool.clone())
+        .get(id)
+        .await
+        .unwrap();
+    // 前の版の struct の欄の順。
+    let old = |name: &str| {
+        format!(
+            r#"{{"id":{id},"name":"{name}","plcConnectionId":{},"periodMs":{},"enabled":true,"defaultWritable":true,"querySql":null}}"#,
+            row.plc_connection_id, row.period_ms
+        )
+    };
+    for (name, expected) in [
+        ("renamed", StatusCode::CONFLICT),
+        (row.name.as_str(), StatusCode::OK),
+    ] {
+        let pending: i64 = sqlx::query_scalar(
+            "INSERT INTO pending_changes
+             (state, source, payload, base_configured_revision, base_fingerprint)
+             VALUES ('pending', 'collection_groups.delete', ?, 0, ?) RETURNING id",
+        )
+        .bind(json!({ "id": id }).to_string())
+        .bind(old(name))
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+        let (status, body) = admin_post(
+            &env.router,
+            &format!("/api/pending-changes/{pending}/apply"),
+            &env.admin_token,
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, expected, "{name}: {body}");
+    }
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM collection_groups WHERE id = ?")
+        .bind(id)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
 }
