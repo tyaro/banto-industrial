@@ -201,7 +201,7 @@ fn db_tag_input(name: &str, group_id: i64, column: &str) -> TagInput {
         unit: None,
         decimals: 3,
         enabled: true,
-        writable: false,
+        writable: Some(false),
         write_kind: None,
         tag_kind: DB_TAG_KIND.to_string(),
         expression: None,

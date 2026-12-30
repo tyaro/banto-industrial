@@ -83,7 +83,7 @@ fn tag(name: &str, group: i64, address: &str, data_type: &str) -> TagInput {
         unit: None,
         decimals: 0,
         enabled: true,
-        writable: false,
+        writable: Some(false),
         write_kind: None,
         tag_kind: "plc".to_string(),
         expression: None,
@@ -258,12 +258,12 @@ async fn grammar_errors_disabled_and_string_tags_are_refused_with_the_drivers_me
 async fn writable_area_and_64_bit_follow_the_drivers() {
     let f = fixture().await;
     let mut input_register = tag("w", f.modbus_group, "30001", "u16");
-    input_register.writable = true;
+    input_register.writable = Some(true);
     let errors = field_errors(f.tags.create(input_register.clone()).await.unwrap_err());
     assert_eq!(errors.len(), 1);
     assert_eq!(errors[0].0, "writable");
     assert!(errors[0].1.contains("読み取り専用領域"), "{}", errors[0].1);
-    input_register.writable = false;
+    input_register.writable = Some(false);
     assert_eq!(
         f.tags.create(input_register).await.unwrap().address,
         "300001"
@@ -323,7 +323,7 @@ async fn writable_area_and_64_bit_follow_the_drivers() {
     // #1501 段 ③-a (design §10.5): a label is a writable area now, so a
     // `writable` label tag is saved.
     let mut writable_label = tag("label-w", f.slmp_group, "@Tank1.Level", "f32");
-    writable_label.writable = true;
+    writable_label.writable = Some(true);
     let saved = f.tags.create(writable_label).await.unwrap();
     assert_eq!(
         (saved.address.as_str(), saved.stored_writable),

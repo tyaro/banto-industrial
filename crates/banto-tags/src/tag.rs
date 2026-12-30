@@ -120,7 +120,7 @@ fn default_string_encoding() -> String {
 /// `tags.write_kind` vocabulary (#1502 段 1a, docs/hub/hub-heartbeat-write-design.md
 /// §3.1) - mirrors the SQL `CHECK` in `migrations/0030_tags_write_kind.sql`.
 /// `"heartbeat"` marks a tag the PLC watches as the Hub's liveness signal; it is
-/// only allowed on a `writable` tag ([`validate_tag_input`]). 段 1a only stores
+/// refused with `writable: Some(false)` and on never-writable kinds ([`validate_tag_input`]). 段 1a only stores
 /// and validates the value - the write path does not read it yet.
 pub const ALLOWED_WRITE_KINDS: &[&str] = &["normal", "heartbeat"];
 
@@ -412,18 +412,22 @@ pub struct TagInput {
     pub decimals: i64,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
-    /// `#[serde(default)]` (= `false`): an existing API client's payload
-    /// (written before this field existed) still deserializes and creates a
-    /// non-writable tag, exactly the pre-T2 behaviour (design §10-2:
-    /// "既存の API クライアントのペイロードは無変更で通る").
+    /// The tag's stored write mark (`tags.writable`). It is not the answer to
+    /// "can this tag be written" (the host decides that); a stored `0` means
+    /// "read-only by an earlier setting" (docs/simple-tag-setup-design.md §4.4).
+    /// `None` (omitted): on create no mark (`1`, whatever the kind, address or
+    /// connection), on update the stored value is kept. The checks tied to
+    /// `writable` run only for `Some(true)`; on update, `Some(true)` on a tag
+    /// already stored as `true` counts as omitted ([`fill_stored_marks`]).
     #[serde(default)]
-    pub writable: bool,
+    pub writable: Option<bool>,
     /// #1502 段 1a: `"normal"` or `"heartbeat"` ([`ALLOWED_WRITE_KINDS`]).
-    /// `"heartbeat"` needs `writable` ([`validate_tag_input`], field `writeKind`).
+    /// `"heartbeat"` is refused with `writable: Some(false)` and on the kinds that
+    /// are never writable (computed, db, push; field `writeKind`).
     /// `None` (omitted): on create it means `"normal"`, on update the stored
     /// value is kept (so a client that does not know the field cannot reset a
     /// heartbeat tag). The merge happens before validation, see
-    /// [`fill_write_kind`].
+    /// [`fill_stored_marks`].
     #[serde(default)]
     pub write_kind: Option<String>,
     /// `#[serde(default = "default_tag_kind")]` (= `"plc"`) for the same
@@ -450,13 +454,14 @@ struct ValidatedTag {
     name: String,
     address: String,
     unit: Option<String>,
-    /// 外部 DB 連携 S2 (§6-10): the value actually persisted into
-    /// `tags.writable` - identical to `TagInput::writable` for every tag
-    /// kind except [`DB_TAG_KIND`], which is always normalized to `false`
+    /// 外部 DB 連携 S2 (§6-10): the value bound for `tags.writable` (`None` =
+    /// keep on update, `1` on create) - identical to `TagInput::writable` for
+    /// every tag kind except [`DB_TAG_KIND`], whose `Some(true)` is normalized
+    /// to `Some(false)`
     /// (see [`validate_tag_input`]'s DB branch). Every INSERT/UPDATE binds
     /// this field rather than the raw input so the normalization cannot be
     /// forgotten on one of the (single/tx/batch) write paths.
-    writable: bool,
+    writable: Option<bool>,
 }
 
 /// If `address` is unmistakably a Modbus reference number
@@ -698,7 +703,7 @@ fn validate_tag_input(input: &TagInput, rules: AddressRules) -> Result<Validated
             // address ではなく、その address に対して writable を立てたこと）。
             // Legacy rules only: with a registry the driver's `writable_area`
             // decides ([`normalize_tag_address`]).
-            if input.writable && rules == AddressRules::Legacy {
+            if input.writable == Some(true) && rules == AddressRules::Legacy {
                 if let Some(area) = modbus_read_only_area(trimmed_address) {
                     errors.push(FieldError {
                         field: "writable".to_string(),
@@ -734,7 +739,7 @@ fn validate_tag_input(input: &TagInput, rules: AddressRules) -> Result<Validated
             // gate 2 (`writable == false` -> 403) already the "computed タグ
             // への書き込みは常に403" rule from the T6-2 implementation
             // instructions, with no extra branch needed there.
-            if input.writable {
+            if input.writable == Some(true) {
                 errors.push(FieldError {
                     field: "writable".to_string(),
                     message: "computed タグは writable にできません（値は式が決まります）"
@@ -878,9 +883,10 @@ fn validate_tag_input(input: &TagInput, rules: AddressRules) -> Result<Validated
         }
     }
 
-    // #1502 段 1a: `writeKind` vocabulary, and `heartbeat` only on a tag that is
-    // actually writable (a `db` tag is normalized to non-writable below, so it
-    // cannot be a heartbeat either).
+    // #1502 段 1a: `writeKind` vocabulary, and no `heartbeat` on a tag marked
+    // read-only or of a kind that is never writable (`push` is a connection
+    // protocol: see `push_tag_rest_errors`). An omitted `writable` passes; the
+    // host refuses a heartbeat it cannot write.
     let write_kind = input.write_kind.as_deref().unwrap_or(WRITE_KIND_NORMAL);
     if !ALLOWED_WRITE_KINDS.contains(&write_kind) {
         errors.push(FieldError {
@@ -891,7 +897,9 @@ fn validate_tag_input(input: &TagInput, rules: AddressRules) -> Result<Validated
             ),
         });
     } else if write_kind == WRITE_KIND_HEARTBEAT
-        && !(input.writable && input.tag_kind != DB_TAG_KIND)
+        && (input.writable == Some(false)
+            || input.tag_kind == DB_TAG_KIND
+            || input.tag_kind == COMPUTED_TAG_KIND)
     {
         errors.push(FieldError {
             field: "writeKind".to_string(),
@@ -922,7 +930,9 @@ fn validate_tag_input(input: &TagInput, rules: AddressRules) -> Result<Validated
         // 外部 DB 連携 S2 (§6-10「v1 は読み取り専用」): the one normalization
         // this function performs on a boolean - see the `DB_TAG_KIND` arm
         // above for why `db` normalizes where `computed` errors.
-        writable: input.writable && input.tag_kind != DB_TAG_KIND,
+        writable: input
+            .writable
+            .map(|writable| writable && input.tag_kind != DB_TAG_KIND),
     })
 }
 
@@ -1220,8 +1230,8 @@ fn push_tag_errors(input: &TagInput) -> Vec<FieldError> {
     errors
 }
 
-/// [`push_tag_errors`] without the key itself: `string`, `writable` and
-/// scaling. Registry mode ([`normalize_tag_address`]) takes the key verdict
+/// [`push_tag_errors`] without the key itself: `string`, `writable`,
+/// `heartbeat` and scaling. Registry mode ([`normalize_tag_address`]) takes the key verdict
 /// from the `push` driver's `parse_address` (which wraps `validate_push_key`)
 /// and adds these, so a bad key is reported once.
 fn push_tag_rest_errors(input: &TagInput) -> Vec<FieldError> {
@@ -1232,11 +1242,17 @@ fn push_tag_rest_errors(input: &TagInput) -> Vec<FieldError> {
             message: "string 型は push 接続のタグに設定できません（数値・bit のみ）".to_string(),
         });
     }
-    if input.writable {
+    if input.writable == Some(true) {
         errors.push(FieldError {
             field: "writable".to_string(),
             message: "push 接続のタグは書き込み可にできません（値は送り手から受けるだけです）"
                 .to_string(),
+        });
+    }
+    if input.write_kind.as_deref() == Some(WRITE_KIND_HEARTBEAT) {
+        errors.push(FieldError {
+            field: "writeKind".to_string(),
+            message: "push 接続のタグは生存信号（heartbeat）にできません".to_string(),
         });
     }
     if scaling_is_not_identity(input) {
@@ -1532,7 +1548,7 @@ async fn placement_for_update_tx(
                     || before.string_encoding == input.string_encoding)
                 // With an unparseable address the driver cannot tell whether
                 // this is a writable area. Do not newly enable writing here.
-                && (!input.writable || before.stored_writable)
+                && (input.writable != Some(true) || before.stored_writable)
             {
                 let row: Option<(i64, String, String)> = sqlx::query_as(PLACEMENT_CONNECTION_SQL)
                     .bind(input.collection_group_id)
@@ -1730,7 +1746,7 @@ pub fn parse_tag_address(
         unit: None,
         decimals: default_decimals(),
         enabled: true,
-        writable: false,
+        writable: None,
         write_kind: None,
         tag_kind: probe.tag_kind.to_string(),
         expression: None,
@@ -1861,7 +1877,7 @@ fn normalize_plc_address(
                         normalized.canonical = parsed.canonical.clone();
                         // `push` has its own, differently worded `writable` rule
                         // below (a key is never writable), so it is not reported twice.
-                        if input.writable && !parsed.writable_area && !is_push {
+                        if input.writable == Some(true) && !parsed.writable_area && !is_push {
                             errors.push(FieldError {
                                 field: "writable".to_string(),
                                 message: format!(
@@ -1969,7 +1985,7 @@ fn insert_tag_sql() -> String {
             name, comment, collection_group_id, address, data_type, string_length, \
             string_encoding, raw_lo, raw_hi, eng_lo, eng_hi, unit, decimals, enabled, \
             writable, write_kind, tag_kind, expression, retain\
-         ) VALUES (?, COALESCE(?, ''), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+         ) VALUES (?, COALESCE(?, ''), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, 1), ?, ?, ?, ?) \
          RETURNING {COLUMNS}"
     )
 }
@@ -1997,7 +2013,7 @@ fn update_tag_sql(with_expected_revision: bool) -> String {
             name = ?, comment = COALESCE(?, comment), collection_group_id = ?, address = ?, data_type = ?, \
             string_length = ?, string_encoding = ?, raw_lo = ?, raw_hi = ?, eng_lo = ?, eng_hi = ?, unit = ?, decimals = ?, \
             enabled = ?, \
-            writable = ?, write_kind = ?, tag_kind = ?, expression = ?, retain = ?, revision = revision + 1 \
+            writable = COALESCE(?, writable), write_kind = ?, tag_kind = ?, expression = ?, retain = ?, revision = revision + 1 \
          {where_clause} RETURNING {COLUMNS}"
     )
 }
@@ -2007,18 +2023,31 @@ fn update_tag_sql(with_expected_revision: bool) -> String {
 /// [`TagService::update_tx`] to tell apart "no such tag" from "the tag
 /// exists but `expected_revision` was stale" after a
 /// [`update_tag_sql`]-with-lock `UPDATE` returns zero rows.
-/// #1502 段 1a: an update that omits `writeKind` keeps the stored value, so
-/// validation ("heartbeat needs writable") sees the merged result.
-async fn fill_write_kind(
+/// Merges an update with the stored row before validation, so the checks see
+/// what the update changes:
+/// - an omitted `writeKind` keeps the stored value (#1502 段 1a);
+/// - `writable: true` on a tag already stored as `true` is an echo of what a
+///   client read, not a claim: it becomes `None` (keep). Without this, a
+///   computed or read-only-address tag created without `writable` could not be
+///   sent back as it was read.
+async fn fill_stored_marks(
     connection: &mut SqliteConnection,
     id: i64,
     input: &mut TagInput,
 ) -> Result<(), sqlx::Error> {
-    if input.write_kind.is_none() {
-        input.write_kind = sqlx::query_scalar("SELECT write_kind FROM tags WHERE id = ?")
+    if input.write_kind.is_some() && input.writable != Some(true) {
+        return Ok(());
+    }
+    let stored: Option<(String, bool)> =
+        sqlx::query_as("SELECT write_kind, writable FROM tags WHERE id = ?")
             .bind(id)
             .fetch_optional(&mut *connection)
             .await?;
+    if let Some((write_kind, writable)) = stored {
+        input.write_kind.get_or_insert(write_kind);
+        if writable && input.writable == Some(true) {
+            input.writable = None;
+        }
     }
     Ok(())
 }
@@ -2057,7 +2086,9 @@ impl Tag {
             unit: self.unit.clone(),
             decimals: self.decimals,
             enabled: self.enabled,
-            writable: self.stored_writable,
+            // The stored mark is not a claim that the tag is writable, so a
+            // re-parse must not refuse a change because of it.
+            writable: None,
             write_kind: Some(self.write_kind.clone()),
             tag_kind: self.tag_kind.clone(),
             expression: self.expression.clone(),
@@ -2642,13 +2673,13 @@ impl TagService {
             };
         }
         {
-            // #1502 段 1a: 省略された writeKind は保存済みの値を保つ。
+            // 省略された writeKind と、保存値と同じ writable: true は、保存済みの値を保つ。
             let mut conn = self
                 .pool
                 .acquire()
                 .await
                 .map_err(banto_storage::storage_error)?;
-            fill_write_kind(&mut conn, id, &mut input)
+            fill_stored_marks(&mut conn, id, &mut input)
                 .await
                 .map_err(banto_storage::storage_error)?;
         }
@@ -2747,8 +2778,8 @@ impl TagService {
         id: i64,
         mut input: TagInput,
     ) -> Result<Tag, TagUpdateError> {
-        // #1502 段 1a: 省略された writeKind は保存済みの値を保つ。
-        fill_write_kind(connection, id, &mut input)
+        // 省略された writeKind と、保存値と同じ writable: true は、保存済みの値を保つ。
+        fill_stored_marks(connection, id, &mut input)
             .await
             .map_err(banto_storage::storage_error)?;
         let mut validated = validate_tag_input(&input, self.rules())?;
@@ -2916,10 +2947,10 @@ impl TagService {
         connection: &mut SqliteConnection,
         updates: &[(i64, TagInput)],
     ) -> Result<BatchTagUpdateOutcome, BantoError> {
-        // #1502 段 1a: 省略された writeKind は保存済みの値を保つ（検証の前に埋める）。
+        // 省略された writeKind と、保存値と同じ writable: true は、保存済みの値を保つ（検証の前に埋める）。
         let mut merged: Vec<(i64, TagInput)> = updates.to_vec();
         for (id, input) in merged.iter_mut() {
-            fill_write_kind(connection, *id, input)
+            fill_stored_marks(connection, *id, input)
                 .await
                 .map_err(banto_storage::storage_error)?;
         }
@@ -3962,7 +3993,7 @@ mod tests {
             unit: None,
             decimals: 0,
             enabled: true,
-            writable: false,
+            writable: Some(false),
             write_kind: None,
             tag_kind: PLC_TAG_KIND.to_string(),
             expression: None,
@@ -5283,7 +5314,7 @@ mod tests {
         assert_eq!(plain.write_kind, "normal");
 
         let mut input = sample_input("Beat", group_id);
-        input.writable = true;
+        input.writable = Some(true);
         input.write_kind = Some("heartbeat".to_string());
         let created = svc.create(input.clone()).await.expect("heartbeat create");
         assert_eq!(created.write_kind, "heartbeat");
@@ -5315,13 +5346,13 @@ mod tests {
             other => panic!("expected Validation, got {other:?}"),
         }
 
-        input.writable = true;
+        input.writable = Some(true);
         let created = svc.create(input.clone()).await.expect("writable heartbeat");
-        input.writable = false;
+        input.writable = Some(false);
         let err = svc.update(created.id, input.clone()).await.unwrap_err();
         assert!(matches!(err, BantoError::Validation { .. }));
 
-        input.writable = true;
+        input.writable = Some(true);
         input.write_kind = Some("pulse".to_string());
         let err = svc.update(created.id, input).await.unwrap_err();
         assert!(matches!(err, BantoError::Validation { .. }));
@@ -5561,7 +5592,7 @@ mod tests {
     async fn create_then_get_round_trips_writable_and_kind_columns() {
         let (svc, group_id) = setup().await;
         let mut input = sample_input("X", group_id);
-        input.writable = true;
+        input.writable = Some(true);
         input.retain = true;
         let created = svc.create(input).await.expect("create should succeed");
         assert!(created.stored_writable);
@@ -5581,8 +5612,8 @@ mod tests {
     }
 
     /// An existing API client's payload (no `writable`/`tagKind`/`expression`/
-    /// `retain` fields at all) must still deserialize and create the exact
-    /// pre-T2 tag - design §10-2's "既存の API クライアントのペイロードは
+    /// `retain` fields at all) must still deserialize and create the plain
+    /// tag (an omitted `writable` leaves no read-only mark) - design §10-2's "既存の API クライアントのペイロードは
     /// 無変更で通る" backward-compatibility guarantee, exercised at the
     /// `TagInput` deserialization boundary rather than through the Rust
     /// struct literal every other test uses.
@@ -5602,7 +5633,7 @@ mod tests {
         });
         let input: TagInput = serde_json::from_value(payload).expect("legacy payload deserializes");
         let created = svc.create(input).await.expect("create should succeed");
-        assert!(!created.stored_writable);
+        assert!(created.stored_writable);
         assert_eq!(created.tag_kind, "plc");
         assert_eq!(created.expression, None);
         assert!(!created.retain);
@@ -5692,7 +5723,7 @@ mod tests {
         let mut input = sample_input("setpoint1", mem_group);
         input.tag_kind = INTERNAL_TAG_KIND.to_string();
         input.address = String::new();
-        input.writable = true;
+        input.writable = Some(true);
         input.retain = true;
         let created = svc
             .create(input)
@@ -5822,7 +5853,7 @@ mod tests {
         input.tag_kind = COMPUTED_TAG_KIND.to_string();
         input.address = String::new();
         input.expression = Some("1 + 1".to_string());
-        input.writable = true;
+        input.writable = Some(true);
         let err = svc.create(input).await.unwrap_err();
         match err {
             BantoError::Validation { field_errors } => {
@@ -5843,7 +5874,7 @@ mod tests {
         let mut input = sample_input("DI1", group_id);
         input.address = "10001".to_string();
         input.data_type = "bit".to_string();
-        input.writable = true;
+        input.writable = Some(true);
         let err = svc.create(input).await.unwrap_err();
         match err {
             BantoError::Validation { field_errors } => {
@@ -5860,7 +5891,7 @@ mod tests {
         let (svc, group_id) = setup().await;
         let mut input = sample_input("IR1", group_id);
         input.address = "30001".to_string();
-        input.writable = true;
+        input.writable = Some(true);
         let err = svc.create(input).await.unwrap_err();
         match err {
             BantoError::Validation { field_errors } => {
@@ -5884,12 +5915,12 @@ mod tests {
         let mut coil = sample_input("Coil1", group_id);
         coil.address = "00001".to_string();
         coil.data_type = "bit".to_string();
-        coil.writable = true;
+        coil.writable = Some(true);
         assert!(svc.create(coil).await.unwrap().stored_writable);
 
         let mut holding = sample_input("HR1", group_id);
         holding.address = "40001".to_string();
-        holding.writable = true;
+        holding.writable = Some(true);
         assert!(svc.create(holding).await.unwrap().stored_writable);
     }
 
@@ -5903,7 +5934,7 @@ mod tests {
         let mut input = sample_input("DI2", group_id);
         input.address = "10001".to_string();
         input.data_type = "bit".to_string();
-        input.writable = false;
+        input.writable = Some(false);
         assert!(!svc.create(input).await.unwrap().stored_writable);
     }
 
@@ -6607,7 +6638,7 @@ mod tests {
         let (svc, _group_id) = setup().await;
         let group_id = postgres_group(&svc.pool).await;
         let mut input = db_tag_input("Rate", group_id, "rate");
-        input.writable = true;
+        input.writable = Some(true);
         let created = svc
             .create(input)
             .await
@@ -6617,7 +6648,7 @@ mod tests {
         // ...and the same on the update path (a tag flipped writable later
         // must not become writable either).
         let mut update = db_tag_input("Rate", group_id, "rate");
-        update.writable = true;
+        update.writable = Some(true);
         let updated = svc.update(created.id, update).await.expect("update");
         assert!(!updated.stored_writable);
     }
@@ -8423,6 +8454,180 @@ mod tests {
         }
     }
 
+    // --- omitted `writable` (docs/simple-tag-setup-design.md §7 4a) ---------
+
+    #[tokio::test]
+    async fn omitted_writable_marks_nothing_on_create_for_every_kind() {
+        let (svc, group) = setup().await;
+        let omitted = |mut input: TagInput| {
+            input.writable = None;
+            input
+        };
+        let mut computed =
+            sample_input("calc", virtual_group(&svc.pool, CALC_CONNECTION_NAME).await);
+        computed.address = String::new();
+        computed.tag_kind = COMPUTED_TAG_KIND.to_string();
+        computed.expression = Some("1 + 1".to_string());
+        let inputs = [
+            sample_input("plc", group),
+            tag_with_address("input_register", group, "30001"),
+            computed,
+            db_tag_input("db", postgres_group(&svc.pool).await, "rate"),
+            tag_with_address("push", push_group(&svc.pool, "Bridge").await, "k"),
+        ];
+        for input in inputs {
+            let created = svc.create(omitted(input)).await.expect("create");
+            assert!(created.stored_writable, "{}", created.name);
+        }
+        // The batch path binds the same way.
+        let outcome = svc
+            .create_batch(
+                vec![omitted(tag_with_address("batch", group, "30002"))],
+                false,
+            )
+            .await
+            .unwrap();
+        let BatchTagOutcome::Valid {
+            tags: Some(tags), ..
+        } = outcome
+        else {
+            panic!("expected Valid");
+        };
+        assert!(tags[0].stored_writable);
+        // A JSON payload without the field is the omission.
+        let input: TagInput = serde_json::from_value(serde_json::json!({
+            "name": "json", "collection_group_id": group, "address": "40002", "data_type": "i16",
+        }))
+        .unwrap();
+        assert_eq!(input.writable, None);
+    }
+
+    #[tokio::test]
+    async fn omitted_writable_keeps_the_stored_mark_on_update() {
+        let (svc, group) = setup().await;
+        let other = CollectionGroupService::new(svc.pool.clone())
+            .create(CollectionGroupInput {
+                name: "Group2".to_string(),
+                plc_connection_id: sqlx::query_scalar(
+                    "SELECT plc_connection_id FROM collection_groups WHERE id = ?",
+                )
+                .bind(group)
+                .fetch_one(&svc.pool)
+                .await
+                .unwrap(),
+                period_ms: 1_000,
+                enabled: true,
+                writable: true,
+                query_sql: None,
+            })
+            .await
+            .unwrap()
+            .id;
+        for stored in [false, true] {
+            let mut input = sample_input(&format!("t{stored}"), group);
+            input.writable = Some(stored);
+            let id = svc.create(input.clone()).await.unwrap().id;
+            // Rename and move to another group.
+            input.writable = None;
+            input.name = format!("moved{stored}");
+            input.collection_group_id = other;
+            let updated = svc.update(id, input.clone()).await.unwrap();
+            assert_eq!(updated.stored_writable, stored);
+            // Batch update.
+            input.name = format!("batch{stored}");
+            let mut tx = svc.pool.begin().await.unwrap();
+            let outcome = svc.update_batch_tx(&mut tx, &[(id, input)]).await.unwrap();
+            tx.commit().await.unwrap();
+            assert!(matches!(outcome, BatchTagUpdateOutcome::Valid { .. }));
+            assert_eq!(svc.get(id).await.unwrap().stored_writable, stored);
+        }
+        // A read-only address changed to a writable one has no mark to honour.
+        let mut input = tag_with_address("ro", group, "30001");
+        input.writable = None;
+        let id = svc.create(input.clone()).await.unwrap().id;
+        input.address = "40009".to_string();
+        assert!(svc.update(id, input).await.unwrap().stored_writable);
+    }
+
+    /// What was read can be sent back: `true` on a tag stored as `true` is no claim.
+    #[tokio::test]
+    async fn a_read_back_true_is_accepted_and_keeps_the_mark() {
+        let (svc, group) = setup().await;
+        let mut computed =
+            sample_input("calc", virtual_group(&svc.pool, CALC_CONNECTION_NAME).await);
+        computed.address = String::new();
+        computed.tag_kind = COMPUTED_TAG_KIND.to_string();
+        computed.expression = Some("1 + 1".to_string());
+        for mut input in [
+            computed,
+            tag_with_address("input_register", group, "30001"),
+            db_tag_input("db", postgres_group(&svc.pool).await, "rate"),
+            tag_with_address("push", push_group(&svc.pool, "Bridge").await, "k"),
+        ] {
+            input.writable = None;
+            let id = svc.create(input.clone()).await.expect("create").id;
+            input.writable = Some(true);
+            let updated = svc.update(id, input.clone()).await.expect("echo");
+            assert!(updated.stored_writable, "{}", updated.name);
+            let mut tx = svc.pool.begin().await.unwrap();
+            let outcome = svc
+                .update_batch_tx(&mut tx, &[(id, input.clone())])
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            assert!(matches!(outcome, BatchTagUpdateOutcome::Valid { .. }));
+            assert!(svc.get(id).await.unwrap().stored_writable);
+        }
+        // From `false`, `true` is still a change and is checked.
+        let mut input = tag_with_address("marked", group, "30002");
+        input.writable = Some(false);
+        let id = svc.create(input.clone()).await.unwrap().id;
+        input.writable = Some(true);
+        let errors = field_errors_of(svc.update(id, input).await.unwrap_err());
+        assert_eq!(errors[0].field, "writable");
+    }
+
+    #[tokio::test]
+    async fn omitted_writable_passes_heartbeat_except_on_never_writable_kinds() {
+        let (svc, group) = setup().await;
+        let heartbeat = |mut input: TagInput, writable| {
+            input.writable = writable;
+            input.write_kind = Some(WRITE_KIND_HEARTBEAT.to_string());
+            input
+        };
+        let refused = |err| {
+            let errors = field_errors_of(err);
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert_eq!(errors[0].field, "writeKind");
+        };
+        svc.create(heartbeat(sample_input("ok", group), None))
+            .await
+            .expect("omitted passes");
+        refused(
+            svc.create(heartbeat(sample_input("no", group), Some(false)))
+                .await
+                .unwrap_err(),
+        );
+        let pg = postgres_group(&svc.pool).await;
+        refused(
+            svc.create(heartbeat(db_tag_input("db", pg, "v"), None))
+                .await
+                .unwrap_err(),
+        );
+        let mut computed =
+            sample_input("calc", virtual_group(&svc.pool, CALC_CONNECTION_NAME).await);
+        computed.address = String::new();
+        computed.tag_kind = COMPUTED_TAG_KIND.to_string();
+        computed.expression = Some("1 + 1".to_string());
+        refused(svc.create(heartbeat(computed, None)).await.unwrap_err());
+        let push = push_group(&svc.pool, "Bridge").await;
+        refused(
+            svc.create(heartbeat(tag_with_address("push", push, "k"), None))
+                .await
+                .unwrap_err(),
+        );
+    }
+
     /// The scaling rule is push-only: a PLC tag keeps its scaling.
     #[tokio::test]
     async fn a_plc_tag_still_accepts_scaling() {
@@ -8510,7 +8715,7 @@ mod tests {
         let group = push_group(&svc.pool, "Bridge1").await;
 
         let mut bad = tag_with_address("Bad", group, &"k".repeat(257));
-        bad.writable = true;
+        bad.writable = Some(true);
         bad.raw_lo = Some(0.0);
         bad.raw_hi = Some(100.0);
         bad.eng_lo = Some(0.0);
@@ -8826,7 +9031,7 @@ mod tests {
         // push -> modbus and modbus -> push (a writable/scaled PLC tag would ride in).
         expect_move_refused(groups.update(gb, input("B-g", plc_conn)).await.unwrap_err());
         let mut plc_tag = sample_input("w", plc_group);
-        plc_tag.writable = true;
+        plc_tag.writable = Some(true);
         svc.create(plc_tag).await.unwrap();
         expect_move_refused(groups.update(plc_group, input("G1", a)).await.unwrap_err());
         let keys_in_a: i64 = sqlx::query_scalar(
@@ -9038,6 +9243,53 @@ mod tests {
                 string_length: None,
                 string_encoding: "utf8",
             }
+        }
+
+        /// A stored mark is not a claim: a driver change that turns the address
+        /// read-only is not refused because of it (protocol change and group move).
+        #[tokio::test]
+        async fn a_stored_mark_does_not_refuse_a_driver_change() {
+            let (_, svc, group) = reg_setup().await;
+            let mut input = tag_at("read", group, "D100");
+            input.writable = Some(true);
+            let id = svc.create(input).await.unwrap().id;
+            // Saved as writable, then re-addressed to what only the other driver
+            // would call read-only, without the registry.
+            sqlx::query("UPDATE tags SET address = 'r100' WHERE id = ?")
+                .bind(id)
+                .execute(&svc.pool)
+                .await
+                .unwrap();
+            let (_, other) = conn_and_group(&svc.pool, "S2", "slmp").await;
+            let conn_of = |group: i64| {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT plc_connection_id FROM collection_groups WHERE id = ?",
+                )
+                .bind(group)
+                .fetch_one(&svc.pool)
+            };
+            CollectionGroupService::with_registry(svc.pool.clone(), registry())
+                .update(
+                    group,
+                    CollectionGroupInput {
+                        name: "moved".to_string(),
+                        plc_connection_id: conn_of(other).await.unwrap(),
+                        period_ms: 1_000,
+                        enabled: true,
+                        writable: true,
+                        query_sql: None,
+                    },
+                )
+                .await
+                .expect("group move");
+            PlcConnectionService::with_registry(svc.pool.clone(), registry())
+                .update(
+                    conn_of(group).await.unwrap(),
+                    conn_input("S2", "modbus-tcp"),
+                )
+                .await
+                .expect("protocol change");
+            assert!(svc.get(id).await.unwrap().stored_writable);
         }
 
         /// `parse_tag_address` runs the field validation first: an invalid `dataType`
@@ -9422,7 +9674,7 @@ mod tests {
         async fn writable_follows_the_drivers_writable_area_not_the_legacy_modbus_copy() {
             let (legacy, svc, group) = reg_setup().await;
             let mut input = tag_at("w", group, "r100");
-            input.writable = true;
+            input.writable = Some(true);
             let errors = field_errors_of(svc.create(input.clone()).await.unwrap_err());
             assert_eq!(
                 fields(&errors),
@@ -9434,7 +9686,7 @@ mod tests {
             // `30001` is a Modbus input register: the legacy copy refuses it, but with a
             // registry only the driver's `writable_area` counts (the fake says writable).
             let mut input = tag_at("w", group, "30001");
-            input.writable = true;
+            input.writable = Some(true);
             assert!(legacy.create(input.clone()).await.is_err());
             assert_eq!(svc.create(input).await.unwrap().address, "30001");
         }
@@ -9505,7 +9757,7 @@ mod tests {
             );
             // `writable` is refused once, with the push wording, and so are string / scaling.
             let mut bad = tag_with_address("k4", group, "k4");
-            bad.writable = true;
+            bad.writable = Some(true);
             bad.data_type = "string".to_string();
             bad.string_length = Some(2);
             let errors = field_errors_of(svc.create(bad).await.unwrap_err());
@@ -9561,7 +9813,7 @@ mod tests {
             let mut computed = tag_at("c", calc, "");
             computed.tag_kind = COMPUTED_TAG_KIND.to_string();
             computed.expression = Some("1 + 1".to_string());
-            computed.writable = false;
+            computed.writable = Some(false);
             assert_eq!(svc.create(computed.clone()).await.unwrap().address, "");
             computed.address = "x".to_string();
             computed.name = "c2".to_string();
@@ -9672,7 +9924,7 @@ mod tests {
             let read_only = tags.create(tag_at("Read", group, "r100")).await.unwrap();
             let mut writable = tag_at("Read", group, "R100");
             writable.enabled = false;
-            writable.writable = true;
+            writable.writable = Some(true);
             assert_eq!(
                 field_errors_of(tags.update(read_only.id, writable).await.unwrap_err())[0].field,
                 "writable"
@@ -9682,7 +9934,7 @@ mod tests {
             let old = legacy.create(tag_at("Old", group, "bad!")).await.unwrap();
             let mut writable = tag_at("Old", group, "bad!");
             writable.enabled = false;
-            writable.writable = true;
+            writable.writable = Some(true);
             assert!(tags.update(old.id, writable).await.is_err());
             assert!(tags.get(old.id).await.unwrap().enabled);
         }
@@ -9695,14 +9947,14 @@ mod tests {
                 let created = tags.create(tag_at(name, group, address)).await.unwrap();
                 let mut disabled = tag_at(name, group, address);
                 disabled.enabled = false;
-                disabled.writable = true;
+                disabled.writable = Some(true);
                 assert_eq!(
                     field_errors_of(tags.update(created.id, disabled.clone()).await.unwrap_err())
                         [0]
                     .field,
                     "writable"
                 );
-                disabled.writable = false;
+                disabled.writable = Some(false);
                 disabled.raw_lo = Some(0.0);
                 disabled.raw_hi = Some(100.0);
                 disabled.eng_lo = Some(0.0);
@@ -9733,7 +9985,7 @@ mod tests {
             disabled.enabled = false;
             let mut driver_write = tag_at("Read", group, "R100");
             driver_write.enabled = false;
-            driver_write.writable = true;
+            driver_write.writable = Some(true);
             let mut push_scaling = tag_at("Push", push, "temperature");
             push_scaling.enabled = false;
             push_scaling.raw_lo = Some(0.0);

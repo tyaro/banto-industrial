@@ -290,7 +290,7 @@ async fn saved_settings_broker_and_rest_enforce_modbus_policy_and_audit() {
         ("input", "300001", "u16", false),
     ] {
         let mut input = super::tag_input(name, group.id, address, kind);
-        input.writable = writable;
+        input.writable = Some(writable);
         let tag = app.manager.tags().create(input).await.unwrap();
         records.push((name, tag.id));
     }
@@ -639,7 +639,7 @@ async fn save_line_with(
     let mut ids = Vec::new();
     for (tag, address, kind) in tags {
         let mut input = super::tag_input(tag, group.id, address, kind);
-        input.writable = true;
+        input.writable = Some(true);
         ids.push(app.manager.tags().create(input).await.unwrap().id);
     }
     (saved.id, ids)
@@ -1478,7 +1478,7 @@ async fn holding_string_tag_rest_write_is_one_fc16_audited_and_read_back() {
     for (tag, address, words) in [("s40101", "40101", 4), ("s40111", "40111", 4)] {
         let mut input = super::tag_input(tag, group.id, address, "string");
         input.string_length = Some(words);
-        input.writable = true;
+        input.writable = Some(true);
         ids.push(app.manager.tags().create(input).await.unwrap().id);
     }
     app.commit_and_start().await;

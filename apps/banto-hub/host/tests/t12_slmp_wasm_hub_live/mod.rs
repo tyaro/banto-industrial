@@ -77,7 +77,7 @@ fn approved_tag(tag: &TagInput, group_id: i64) -> bool {
         && tag.data_type == "u16"
         && tag.tag_kind == "plc"
         && tag.enabled
-        && tag.writable
+        && tag.writable == Some(true)
 }
 
 fn read_u16(body: &serde_json::Value) -> u16 {
@@ -138,7 +138,7 @@ fn hub_live_fixture_rejects_other_endpoints_and_tags_before_activation() {
     assert!(!approved_input(&wrong));
 
     let mut tag = super::tag_input("word", 1, "D3010", "u16");
-    tag.writable = true;
+    tag.writable = Some(true);
     assert!(approved_tag(&tag, 1));
     for address in ["D3000", "D3001", "D3011"] {
         tag.address = address.into();
@@ -203,7 +203,7 @@ async fn hub_api_wasm_r_d3010_write_readback_restore_once() {
     .await
     .unwrap();
     let mut tag = super::tag_input("word", group.id, "D3010", "u16");
-    tag.writable = true;
+    tag.writable = Some(true);
     assert!(approved_tag(&tag, group.id));
     let tag_id = app.manager.tags().create(tag).await.unwrap().id;
 

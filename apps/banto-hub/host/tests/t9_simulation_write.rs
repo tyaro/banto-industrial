@@ -138,7 +138,7 @@ fn tag_input(
         unit: None,
         decimals: 0,
         enabled: true,
-        writable,
+        writable: Some(writable),
         write_kind: None,
         tag_kind: "plc".to_string(),
         expression: None,

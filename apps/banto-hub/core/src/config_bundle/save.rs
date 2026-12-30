@@ -217,7 +217,7 @@ fn tag_input(t: &Tag, group_id: i64, current: Option<&banto_tags::Tag>) -> TagIn
         address: t.address.clone(),
         data_type: t.data_type.clone(),
         enabled: t.enabled,
-        writable: t.writable,
+        writable: Some(t.writable),
         write_kind: Some(t.write_kind.clone()),
         tag_kind: PLC_TAG_KIND.into(),
         // 変更対象は数値・ビットの PLC タグのみ。コメントは省略で維持。

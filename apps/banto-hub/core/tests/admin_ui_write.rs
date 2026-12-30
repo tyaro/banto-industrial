@@ -105,7 +105,7 @@ async fn run() {
             unit: None,
             decimals: 0,
             enabled: true,
-            writable: true,
+            writable: Some(true),
             write_kind: None,
             tag_kind: "internal".into(),
             expression: None,

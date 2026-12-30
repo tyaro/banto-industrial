@@ -376,7 +376,7 @@ async fn saved_app(
     for (tag_name, address, data_type, string_length, writable) in tags {
         let mut input = super::tag_input(tag_name, group.id, address, data_type);
         input.string_length = *string_length;
-        input.writable = *writable;
+        input.writable = Some(*writable);
         let created = app.manager.tags().create(input).await;
         match created {
             Ok(tag) => {

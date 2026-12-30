@@ -125,7 +125,7 @@ fn tag_input(
         unit: None,
         decimals: 0,
         enabled,
-        writable,
+        writable: Some(writable),
         write_kind: None,
         tag_kind: "plc".to_string(),
         expression: None,
@@ -701,6 +701,51 @@ async fn mcp_post_raw(router: &Router, bearer: &str, body: &'static [u8]) -> (St
 /// `UPDATE_MCP_TOOLS_SNAPSHOT=1 cargo test -p banto-hub-host --test mcp tools_list_snapshot`。
 /// 比較は `serde_json::Value`（オブジェクトのキー順は問わないが、配列の
 /// ツールの順は問う）、ファイルは整形した JSON。
+/// `create_tag`/`update_tag` は `writable` を省ける（作成は印なし、更新は今の印を保つ）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tag_tools_accept_an_omitted_writable() {
+    let app = test_app("tag-writable-omitted").await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
+    let conn_id = create_test_connection(&app, "line1", 15024).await;
+    let group = CollectionGroupService::new(app.pool.clone())
+        .create(group_input("fast", conn_id, 100))
+        .await
+        .unwrap();
+    let call = async |name: &str, args: Value| {
+        let (status, body) = mcp_post(&app.router, Some(&admin_key), tools_call(name, args)).await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert_eq!(body["result"]["isError"], false, "{body:?}");
+        let text = body["result"]["content"][0]["text"].as_str().unwrap();
+        serde_json::from_str::<Value>(text).unwrap()
+    };
+    let stored = async |id: i64| -> bool {
+        sqlx::query_scalar("SELECT writable FROM tags WHERE id = ?")
+            .bind(id)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap()
+    };
+    let created = call(
+        "create_tag",
+        json!({"name": "temp01", "collectionGroupId": group.id, "address": "D100",
+            "dataType": "u16"}),
+    )
+    .await;
+    let id = created["created"]["id"].as_i64().unwrap();
+    assert!(stored(id).await);
+
+    for mark in [false, true] {
+        let mut args = full_tag_update_args(id, group.id, "temp01", "D100", None);
+        args["writable"] = json!(mark);
+        call("update_tag", args.clone()).await;
+        args.as_object_mut().unwrap().remove("writable");
+        call("update_tag", args).await;
+        assert_eq!(stored(id).await, mark);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tools_list_snapshot_matches() {
     let app = test_app("tools-list-snapshot").await;

@@ -327,7 +327,7 @@ async fn env() -> Env {
         unit: None,
         decimals: 0,
         enabled: true,
-        writable: true,
+        writable: Some(true),
         write_kind: Some(write_kind.into()),
         tag_kind: "plc".into(),
         expression: None,

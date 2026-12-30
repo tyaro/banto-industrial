@@ -537,6 +537,7 @@ pub(super) async fn seed_scope_fixture(router: &Router, admin_token: &str) {
                 "collectionGroupId": group1["id"],
                 "address": address,
                 "dataType": "i16",
+                "writable": false,
             }),
         )
         .await;
@@ -568,6 +569,7 @@ pub(super) async fn seed_scope_fixture(router: &Router, admin_token: &str) {
             "collectionGroupId": group2["id"],
             "address": "40001",
             "dataType": "i16",
+            "writable": false,
         }),
     )
     .await;

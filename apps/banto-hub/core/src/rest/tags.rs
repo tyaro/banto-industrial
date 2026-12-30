@@ -108,15 +108,14 @@ pub struct TagPayload {
     pub threshold_ll: Option<f64>,
     #[serde(default)]
     pub enabled: bool,
-    /// T2-3 (docs/hub/tag-server-design.md §10-2/§6 item 1): `#[serde(default)]`
-    /// (= `false`) so an existing API client's payload (written before this
-    /// field existed) still deserializes and creates a non-writable tag,
-    /// exactly the pre-T2 behaviour (design §10-2: "既存の API クライアント
-    /// のペイロードは無変更で通る").
+    /// タグに保存する書込みの印（`banto_tags::TagInput::writable` 参照）。書けるかは
+    /// グループの許可と番地などの種類でも決まる（`crate::write_permission`）。省略
+    /// （`None`）は、作成では印なし（書ける）、更新では保存済みの値を保つ。未適用キューにも
+    /// 省略のまま（`null`）積む。
     #[serde(default)]
-    pub writable: bool,
-    /// #1502 段 1a: `"normal"` か `"heartbeat"`（生存信号、`writable` のタグだけ。
-    /// 満たさなければ保存の検証が 422・`writeKind`）。省略は、作成では `normal`、
+    pub writable: Option<bool>,
+    /// #1502 段 1a: `"normal"` か `"heartbeat"`（生存信号。`writable: false` と、書けない
+    /// 種類のタグは保存の検証が 422・`writeKind`）。省略は、作成では `normal`、
     /// 更新では保存済みの値を保つ（画面・一括・CSV がまだ送らないので、
     /// 生存信号のタグを編集しても外れない）。`TagService` が検証の前に埋める。
     #[serde(default)]

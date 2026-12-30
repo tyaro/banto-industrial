@@ -235,7 +235,7 @@ mod tests {
             unit: None,
             decimals: 0,
             enabled: true,
-            writable: false,
+            writable: Some(false),
             write_kind: None,
             tag_kind: PLC_TAG_KIND.to_string(),
             expression: None,

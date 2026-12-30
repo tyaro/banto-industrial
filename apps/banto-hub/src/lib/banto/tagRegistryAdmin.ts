@@ -495,10 +495,9 @@ export interface TagInput {
 	unit?: string | null;
 	decimals: number;
 	enabled: boolean;
-	/** T2-3: `#[serde(default)]` on the backend - omitting this still creates
-	 * a non-writable tag, so existing callers of `createTag`/`updateTag` are
-	 * unaffected. The admin UI (this app's tags page) always sends it
-	 * explicitly from its new checkbox. */
+	/** The stored write mark. Omitted: no mark on create, the stored value is kept
+	 * on update. The admin UI (this app's tags page) always sends it explicitly
+	 * from its checkbox. */
 	writable?: boolean;
 	/** #1502 段 1a: `#[serde(default)]`（= `'normal'`）on the backend。 */
 	writeKind?: TagWriteKind;

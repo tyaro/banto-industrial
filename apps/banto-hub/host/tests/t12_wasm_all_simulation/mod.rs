@@ -134,7 +134,7 @@ async fn seed(app: &super::TestApp, host: &CountingHost, simulation: bool) -> i6
     .await
     .unwrap();
     let mut input = super::tag_input("hold", group.id, "400001", "u16");
-    input.writable = true;
+    input.writable = Some(true);
     let tag = app.manager.tags().create(input).await.unwrap();
     // 製品と同じ入口で catalog だけを commit する（停止中なのでダイヤルしない）。
     // REST の書込みがタグの外部名を解決するのに要る。

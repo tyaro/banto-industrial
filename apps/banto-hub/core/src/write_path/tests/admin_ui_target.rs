@@ -321,7 +321,7 @@ async fn env_with(inner: FakePlcDriver) -> Env {
         unit: None,
         decimals: 0,
         enabled: true,
-        writable: true,
+        writable: Some(true),
         write_kind: None,
         tag_kind: "plc".into(),
         expression: None,
