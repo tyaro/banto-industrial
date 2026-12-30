@@ -358,8 +358,13 @@ test('Hub /tags: 書けないタグの複製・オフセットコピーは、書
 			writable: boolean;
 		}[]
 	}));
-	expect(result.posts).toHaveLength(1);
-	expect(result.posts[0]).not.toContain('writable');
+	// 番地の入力の後に走る検査だけの送信（dryRun）は、間に合えば混ざる。
+	for (const post of result.posts) expect(post).not.toContain('writable');
+	expect(result.posts.filter((post) => JSON.parse(post).dryRun !== true)).toHaveLength(1);
+	expect(result.tags.find((t) => t.name === 'demo_marked_copy')).toMatchObject({
+		address: '40310',
+		writable: true
+	});
 	expect(result.tags.find((t) => t.name === 'demo_marked')).toMatchObject({
 		address: '40300',
 		writable: false
