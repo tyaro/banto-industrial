@@ -413,6 +413,48 @@ async fn acceptance_13_only_a_fresh_confirmation_releases_a_held_group() {
     assert_eq!(written(&env).len(), 2);
 }
 
+/// 受入 13: Hub を起動し直して、同じ構成・同じ catalog の版でまた止まっても、前の起動の停止で
+/// 読んだ確認の値では解けない。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acceptance_13_a_confirmation_from_an_earlier_run_does_not_release_a_held_group() {
+    let actor = AuditActor::account("testadmin", 1, None, "admin");
+    let mut runs = Vec::new();
+    // 作り方が同じ 2 つの Hub。止める前の確認の値と catalog の版が同じことも確かめる。
+    for _ in 0..2 {
+        let env = env().await;
+        let group = ids(&env, HIGH).0;
+        let show = async || {
+            let shown = env.manager.group_write_permission(group).await.unwrap();
+            serde_json::to_value(shown).unwrap()["confirmation"].clone()
+        };
+        let before = show().await;
+        env.manager.roll_back_next_permission_for_test();
+        let result = env.manager.set_group_write_for_test(group, false).await;
+        assert!(matches!(result, Err(SwitchError::NotApplied)), "{result:?}");
+        let held = show().await;
+        let revision = env.manager.revision();
+        runs.push((env, group, (before, revision), held));
+    }
+    assert_eq!(runs[0].2, runs[1].2);
+    let old = runs[0].3.clone();
+    let (env, group, _, held) = &runs[1];
+    let put = async |confirmation: &serde_json::Value| {
+        let request = serde_json::from_value(serde_json::json!({ "writable": true })).unwrap();
+        env.manager
+            .replace_group_write_permission(*group, request, confirmation.as_str().unwrap(), &actor)
+            .await
+    };
+    let result = put(&old).await;
+    assert!(
+        matches!(result, Err(SwitchError::Banto(BantoError::Conflict { .. }))),
+        "{result:?}"
+    );
+    assert!(api(env, ExternalChannel::Rest, HIGH).await.result.is_err());
+    assert_eq!(written(env), Vec::<String>::new());
+    assert!(put(held).await.unwrap().1);
+    api(env, ExternalChannel::Rest, HIGH).await.result.unwrap();
+}
+
 /// 切り替えの前に読んだ構成を後から反映しても（失敗した適用の巻き戻しも同じ形）、許可は
 /// 戻らない。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

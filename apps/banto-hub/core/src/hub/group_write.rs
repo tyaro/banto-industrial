@@ -84,6 +84,17 @@ impl From<BantoError> for SwitchError {
     }
 }
 
+/// 1 回の停止の識別。catalog の版は Hub の起動ごとに 0 から始まるので、乱数も合わせて、前の
+/// 起動の停止とも重ならないようにする（前の停止で読んだ確認の値で、今の停止を解かせない）。
+pub(super) type HoldId = (u64, [u8; 16]);
+
+fn hold_id(revision: u64) -> HoldId {
+    let mut nonce = [0; 16];
+    // 失敗しても止めることを優先する（同じ起動の中では版だけで重ならない）。
+    let _ = getrandom::fill(&mut nonce);
+    (revision, nonce)
+}
+
 /// 1 つのタグの、今の許可での可否と、切り替えた後の可否。
 struct Row {
     tag: SwitchedTag,
@@ -100,8 +111,8 @@ struct State {
     stops: Vec<Route>,
     /// グループ・接続・タグの行の中身（許可を除く。許可は `writable`）。確認の値にだけ使う。
     content: Vec<u8>,
-    /// 止めたままなら、止めたときの版（`Inner::held_groups`）。
-    held: Option<u64>,
+    /// 止めたままなら、その停止の識別（`Inner::held_groups`）。
+    held: Option<HoldId>,
 }
 
 impl State {
@@ -326,7 +337,7 @@ impl CollectorManager {
             inner.revision += 1;
             let revision = inner.revision;
             if hold {
-                inner.held_groups.insert(group, revision);
+                inner.held_groups.insert(group, hold_id(revision));
             } else {
                 inner.held_groups.remove(&group);
             }
@@ -335,7 +346,7 @@ impl CollectorManager {
         self.revision_tx.send_replace(revision);
     }
 
-    fn held_at(&self, group: i64) -> Option<u64> {
+    fn held_at(&self, group: i64) -> Option<HoldId> {
         let inner = self.inner.lock().expect("hub state lock poisoned");
         inner.held_groups.get(&group).copied()
     }

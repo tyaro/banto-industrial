@@ -1049,7 +1049,7 @@ struct Inner {
     bundle_pending: bool,
     /// 書込みの許可の切り替えを反映できず、書込みを止めたままのグループ
     /// （`group_write` の doc）。
-    held_groups: HashMap<i64, u64>,
+    held_groups: HashMap<i64, group_write::HoldId>,
     map: Arc<TagMap>,
     publication: Arc<publication::Stops>,
     revision: u64,
