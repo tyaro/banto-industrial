@@ -495,9 +495,7 @@ export interface TagInput {
 	unit?: string | null;
 	decimals: number;
 	enabled: boolean;
-	/** The stored write mark. Omitted: no mark on create, the stored value is kept
-	 * on update. The admin UI (this app's tags page) always sends it explicitly
-	 * from its checkbox. */
+	/** 保存する書込みの印。送らない。サーバーが断るようになったら消す（デモの模擬だけが使う）。 */
 	writable?: boolean;
 	/** #1502 段 1a: `#[serde(default)]`（= `'normal'`）on the backend。 */
 	writeKind?: TagWriteKind;

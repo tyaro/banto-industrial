@@ -463,7 +463,7 @@ export function createHubRoutes(registry: HubRegistry = new HubRegistry()): Demo
 		},
 		{
 			// 管理画面からの手動書き込み（#1280、設計 hub-manual-write-design.md §7.3）。
-			// 書ける条件はタグの `writable` と有効だけ。接続の模擬（simulation）は送り先を
+			// 書ける条件はタグの実効の可否と有効だけ。接続の模擬（simulation）は送り先を
 			// 「シミュレータ」にする。`target` は設定から作る印（照合の食い違いは `expectedTarget` の不一致で返す）。
 			method: 'GET',
 			path: '/api/tags/:id/write-target',

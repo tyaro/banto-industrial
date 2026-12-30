@@ -28,8 +28,8 @@ describe('hasFieldError', () => {
 		expect(hasFieldError({ name: 'required' }, DISPLAY_SCALING_FIELDS)).toBe(false);
 	});
 
-	it('WRITE_SAFETY_FIELDS（writable）にエラーがあれば true', () => {
-		expect(hasFieldError({ writable: 'invalid' }, WRITE_SAFETY_FIELDS)).toBe(true);
+	it('WRITE_SAFETY_FIELDS（writeKind）にエラーがあれば true', () => {
+		expect(hasFieldError({ writeKind: 'invalid' }, WRITE_SAFETY_FIELDS)).toBe(true);
 	});
 
 	it('writeKind のエラーも書き込み安全設定として開く', () => {

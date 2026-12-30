@@ -57,9 +57,9 @@ describe('normalizeTagCellValue', () => {
 		expect(normalizeTagCellValue('decimals', NaN)).toBe(0);
 	});
 
-	it('enabled/writable: 真偽値へ揃える', () => {
+	it('enabled: 真偽値へ揃える', () => {
 		expect(normalizeTagCellValue('enabled', true)).toBe(true);
-		expect(normalizeTagCellValue('writable', false)).toBe(false);
+		expect(normalizeTagCellValue('enabled', false)).toBe(false);
 	});
 });
 
@@ -90,11 +90,11 @@ describe('mergeTagCellEdits', () => {
 	it('複数行はそれぞれ独立したエントリになる', () => {
 		const edits: TagCellEditInput[] = [
 			{ id: 1, field: 'enabled', value: false },
-			{ id: 2, field: 'writable', value: true }
+			{ id: 2, field: 'decimals', value: 2 }
 		];
 		const merged = mergeTagCellEdits(edits);
 		expect(merged.get(1)).toEqual({ enabled: false });
-		expect(merged.get(2)).toEqual({ writable: true });
+		expect(merged.get(2)).toEqual({ decimals: 2 });
 	});
 
 	it('unit の空文字編集は null へ正規化してマージする', () => {
@@ -137,7 +137,7 @@ describe('buildTagCellEditBatch', () => {
 		expect(row.expectedRevision).toBe(7);
 		expect(row.enabled).toBe(false);
 		// 変更していないフィールドはそのまま引き継ぐ。
-		expect(row.writable).toBe(tag.writable);
+		expect(row).not.toHaveProperty('writable');
 		expect(row.unit).toBe(tag.unit);
 		expect(row.decimals).toBe(tag.decimals);
 		expect(row.name).toBe(tag.name);
@@ -153,10 +153,9 @@ describe('buildTagCellEditBatch', () => {
 	});
 
 	it('複数セル編集（同一行）: 変更フィールドをまとめて1行にする', () => {
-		const tag = makeTag({ id: 5, enabled: true, writable: false, unit: '℃', decimals: 1 });
+		const tag = makeTag({ id: 5, enabled: true, unit: '℃', decimals: 1 });
 		const edits: TagCellEditInput[] = [
 			{ id: 5, field: 'enabled', value: false },
-			{ id: 5, field: 'writable', value: true },
 			{ id: 5, field: 'unit', value: 'kPa' },
 			{ id: 5, field: 'decimals', value: 3 }
 		];
@@ -165,15 +164,13 @@ describe('buildTagCellEditBatch', () => {
 		expect(result.rows).toHaveLength(1);
 		const [row] = result.rows;
 		expect(row.enabled).toBe(false);
-		expect(row.writable).toBe(true);
 		expect(row.unit).toBe('kPa');
 		expect(row.decimals).toBe(3);
 
 		expect(result.diffRows[0].diffs.map((d) => d.key).sort()).toEqual([
 			'decimals',
 			'enabled',
-			'unit',
-			'writable'
+			'unit'
 		]);
 	});
 
@@ -217,11 +214,11 @@ describe('buildTagCellEditBatch', () => {
 	it('複数行の編集をそれぞれ独立した行として組み立てる', () => {
 		const tags = [
 			makeTag({ id: 1, revision: 1, enabled: true }),
-			makeTag({ id: 2, revision: 9, writable: false })
+			makeTag({ id: 2, revision: 9, decimals: 1 })
 		];
 		const edits: TagCellEditInput[] = [
 			{ id: 1, field: 'enabled', value: false },
-			{ id: 2, field: 'writable', value: true }
+			{ id: 2, field: 'decimals', value: 2 }
 		];
 		const result = buildTagCellEditBatch(edits, tags);
 		expect(result.rows.map((r) => [r.id, r.expectedRevision])).toEqual([
@@ -229,7 +226,7 @@ describe('buildTagCellEditBatch', () => {
 			[2, 9]
 		]);
 		expect(result.rows[0].enabled).toBe(false);
-		expect(result.rows[1].writable).toBe(true);
+		expect(result.rows[1].decimals).toBe(2);
 	});
 
 	it('削除済み等で対応する tag が見つからない id は静かにスキップする', () => {

@@ -64,7 +64,6 @@ export interface ContinuousRegistrationCommon {
 	engLo?: number | null;
 	engHi?: number | null;
 	enabled: boolean;
-	writable: boolean;
 }
 
 export interface ContinuousRegistrationParams extends ContinuousRegistrationCommon {
@@ -116,7 +115,6 @@ export interface ContinuousFormState {
 	engLo: string | number | null;
 	engHi: string | number | null;
 	enabled: boolean;
-	writable: boolean;
 }
 
 /**
@@ -296,8 +294,7 @@ export function generateContinuousTags(
 		engHi: params.engHi,
 		unit: params.unit,
 		decimals: params.decimals,
-		enabled: params.enabled,
-		writable: params.writable
+		enabled: params.enabled
 	}));
 
 	return { ok: true, rows, tags };
@@ -368,7 +365,6 @@ export function buildContinuousParams(
 		rawHi: toOptionalNumberOrNull(form.rawHi),
 		engLo: toOptionalNumberOrNull(form.engLo),
 		engHi: toOptionalNumberOrNull(form.engHi),
-		enabled: form.enabled,
-		writable: form.writable
+		enabled: form.enabled
 	};
 }

@@ -16,7 +16,6 @@ describe('carryFormForNext', () => {
 			unit: '℃',
 			decimals: '1',
 			enabled: true,
-			writable: true,
 			tagKind: 'plc',
 			retain: false
 		};

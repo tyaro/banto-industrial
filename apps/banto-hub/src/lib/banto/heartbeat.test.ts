@@ -13,16 +13,16 @@ import {
 	writerText
 } from './heartbeat';
 
-describe('書込みの種類と writable の組', () => {
-	it('書込み可がオフなら通常に揃える', () => {
-		expect(effectiveWriteKind(false, 'heartbeat')).toBe('normal');
-		expect(effectiveWriteKind(true, 'heartbeat')).toBe('heartbeat');
-		expect(effectiveWriteKind(true, 'normal')).toBe('normal');
+describe('書込みの種類と、種類で書けないタグ', () => {
+	it('書けないと分かるときだけ通常に揃える', () => {
+		expect(effectiveWriteKind(true, 'heartbeat')).toBe('normal');
+		expect(effectiveWriteKind(false, 'heartbeat')).toBe('heartbeat');
+		expect(effectiveWriteKind(false, 'normal')).toBe('normal');
 	});
-	it('生存信号のまま書込み可がオフのときだけ注記する', () => {
-		expect(writeKindWillReset(false, 'heartbeat')).toBe(true);
-		expect(writeKindWillReset(true, 'heartbeat')).toBe(false);
-		expect(writeKindWillReset(false, 'normal')).toBe(false);
+	it('生存信号のまま書けないタグになったときだけ注記する', () => {
+		expect(writeKindWillReset(true, 'heartbeat')).toBe(true);
+		expect(writeKindWillReset(false, 'heartbeat')).toBe(false);
+		expect(writeKindWillReset(true, 'normal')).toBe(false);
 	});
 });
 
