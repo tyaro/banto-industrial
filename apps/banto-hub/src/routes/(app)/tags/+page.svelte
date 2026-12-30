@@ -9332,7 +9332,6 @@
 								<th>データ型</th>
 								<th>種別</th>
 								<th>有効</th>
-								<th>書き込み可</th>
 							</tr>
 						</thead>
 						<tbody>
@@ -9346,7 +9345,6 @@
 									<td>{row.tag.dataType}</td>
 									<td>{row.tag.tagKind ?? 'plc'}</td>
 									<td>{row.tag.enabled ? 'はい' : 'いいえ'}</td>
-									<td>{row.tag.writable ? 'はい' : 'いいえ'}</td>
 								</tr>
 							{/each}
 						</tbody>

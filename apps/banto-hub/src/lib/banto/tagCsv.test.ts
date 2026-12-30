@@ -150,7 +150,6 @@ const DEFAULT_ROW: CsvRowFields = {
 	engLo: '',
 	engHi: '',
 	enabled: '',
-	writable: '',
 	tagKind: '',
 	expression: '',
 	retain: '',
@@ -434,8 +433,8 @@ describe('serializeCsv', () => {
 // ==============================================================================
 
 describe('TAG_CSV_COLUMNS', () => {
-	it('19 列である（コメント列を末尾に追加）', () => {
-		expect(TAG_CSV_COLUMNS.length).toBe(19);
+	it('18 列である（コメント列を末尾に追加）', () => {
+		expect(TAG_CSV_COLUMNS.length).toBe(18);
 	});
 
 	it('列順のスナップショット', () => {
@@ -454,7 +453,6 @@ describe('TAG_CSV_COLUMNS', () => {
 			'engLo',
 			'engHi',
 			'enabled',
-			'writable',
 			'tagKind',
 			'expression',
 			'retain',
@@ -544,7 +542,6 @@ describe('exportTagsCsv', () => {
 		const [, dataRow] = parseCsv(stripBom(csv));
 		const idx = (c: CsvColumn) => TAG_CSV_COLUMNS.indexOf(c);
 		expect(dataRow[idx('enabled')]).toBe('false');
-		expect(dataRow[idx('writable')]).toBe('true');
 		expect(dataRow[idx('retain')]).toBe('true');
 	});
 
@@ -634,7 +631,6 @@ describe('exportTagsCsv', () => {
 				unit: '℃',
 				decimals: 2,
 				enabled: true,
-				writable: true,
 				tagKind: 'plc',
 				expression: undefined,
 				retain: false
@@ -678,7 +674,7 @@ describe('exportTagsCsv', () => {
 			}
 		);
 
-		it('computed タグ(address/writable が強制される)', () => {
+		it('computed タグ(address が空に強制され、writable は送らない)', () => {
 			const tag = makeTag({
 				id: 102,
 				name: 'CalcTag',
@@ -695,7 +691,7 @@ describe('exportTagsCsv', () => {
 			expect(rows[0].tag.tagKind).toBe('computed');
 			expect(rows[0].tag.expression).toBe('a + b');
 			expect(rows[0].tag.address).toBe('');
-			expect(rows[0].tag.writable).toBe(false);
+			expect(rows[0].tag).not.toHaveProperty('writable');
 		});
 
 		it('internal タグ(retain が保存される)', () => {
@@ -827,7 +823,6 @@ describe('parseTagsCsv', () => {
 					unit: undefined,
 					decimals: 0,
 					enabled: true,
-					writable: false,
 					tagKind: 'plc',
 					expression: undefined,
 					retain: false
@@ -965,9 +960,7 @@ describe('parseTagsCsv', () => {
 			expect(rows[0].tag.tagKind).toBe('db');
 			expect(rows[0].tag.address).toBe('temperature');
 			expect(rows[0].tag.dataType).toBe('f64');
-			// §6-10: db タグは常に writable=false に強制される（CSV に何が
-			// 書いてあっても無視する - computed と同じ扱い）。
-			expect(rows[0].tag.writable).toBe(false);
+			expect(rows[0].tag).not.toHaveProperty('writable');
 		});
 
 		it('S3: "db" は postgres 以外の接続配下ではエラー（配置規則）', () => {
@@ -1178,12 +1171,11 @@ describe('parseTagsCsv', () => {
 		});
 	});
 
-	describe('boolean 欄(enabled/writable/retain)', () => {
-		it('すべて空欄なら既定値になる(enabled:true, writable:false, retain:false)', () => {
-			const text = buildCsv([row({ enabled: '', writable: '', retain: '', tagKind: 'internal' })]);
+	describe('boolean 欄(enabled/retain)', () => {
+		it('すべて空欄なら既定値になる(enabled:true, retain:false)', () => {
+			const text = buildCsv([row({ enabled: '', retain: '', tagKind: 'internal' })]);
 			const rows = expectOk(parseTagsCsv(text, CONNECTIONS, GROUPS));
 			expect(rows[0].tag.enabled).toBe(true);
-			expect(rows[0].tag.writable).toBe(false);
 			expect(rows[0].tag.retain).toBe(false);
 		});
 
@@ -1197,19 +1189,13 @@ describe('parseTagsCsv', () => {
 			}
 		);
 
-		it('writable も true/false 表記を受理する', () => {
-			const text = buildCsv([row({ writable: 'true' })]);
-			const rows = expectOk(parseTagsCsv(text, CONNECTIONS, GROUPS));
-			expect(rows[0].tag.writable).toBe(true);
-		});
-
 		it('retain(tagKind=internal) も true/false 表記を受理する', () => {
 			const text = buildCsv([row({ tagKind: 'internal', retain: 'true' })]);
 			const rows = expectOk(parseTagsCsv(text, CONNECTIONS, GROUPS));
 			expect(rows[0].tag.retain).toBe(true);
 		});
 
-		test.each(['enabled', 'writable', 'retain'] as const)('%s の不正値はエラー', (field) => {
+		test.each(['enabled', 'retain'] as const)('%s の不正値はエラー', (field) => {
 			const text = buildCsv([row({ [field]: 'yes' } as Partial<CsvRowFields>)]);
 			const errors = expectErr(parseTagsCsv(text, CONNECTIONS, GROUPS));
 			expect(errors).toContainEqual({
@@ -1267,11 +1253,25 @@ describe('parseTagsCsv', () => {
 		);
 	});
 
-	describe('writable', () => {
-		it('tagKind=computed では writable=true と書いても false に強制される', () => {
-			const text = buildCsv([row({ tagKind: 'computed', expression: 'a+b', writable: 'true' })]);
-			const rows = expectOk(parseTagsCsv(text, CONNECTIONS, GROUPS));
-			expect(rows[0].tag.writable).toBe(false);
+	describe('writable の列', () => {
+		const message = '書込みの可否はグループで決めます。writable の列を消してください。';
+		const header = [...TAG_CSV_COLUMNS];
+		const withWritable = [...header.slice(0, 14), 'writable', ...header.slice(14)];
+
+		it.each([
+			['データ行あり', `${withWritable.join(',')}\nConnA,GroupX,Tag1\n`],
+			['ヘッダだけ', `${withWritable.join(',')}\n`],
+			['comment 列の無い旧ヘッダ', `${withWritable.slice(0, -1).join(',')}\n`]
+		])('何も取り込まずに全体を断る（%s）', (_label, text) => {
+			expect(expectErr(parseTagsCsv(text, CONNECTIONS, GROUPS))).toEqual([
+				{ lineNumber: 1, message }
+			]);
+		});
+
+		it('書き出しにもテンプレートにも出さない', () => {
+			const csv = exportTagsCsv([makeTag({ writable: true })], CONNECTIONS, GROUPS);
+			expect(parseCsv(stripBom(csv))[0]).not.toContain('writable');
+			expect(parseCsv(stripBom(buildTagCsvTemplate()))[0]).not.toContain('writable');
 		});
 	});
 

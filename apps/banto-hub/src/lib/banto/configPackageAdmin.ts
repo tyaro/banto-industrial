@@ -18,6 +18,7 @@ import {
 	type Tag,
 	type TagInput
 } from './tagRegistryAdmin';
+import { getGroupWritePermission } from './groupWritePermission';
 import { getGrpcSettings, saveGrpcSettings } from './grpcSettingsAdmin';
 import { getMqttSettings, saveMqttSettings, type MqttSettings } from './mqttSettingsAdmin';
 import {
@@ -155,9 +156,9 @@ function groupPermissionWarnings(
 	const current = buildKeyedMap(currentGroups, keys.groupKey);
 	return pkg.collectionGroups.flatMap((group) => {
 		const now = current.get(configPackageGroupKey(group.plcConnectionName, group.name));
-		if (now === undefined || now.writable === group.defaultWritable) return [];
+		if (now === undefined || now.writable === group.writable) return [];
 		return [
-			`接続 '${group.plcConnectionName}' のグループ '${group.name}' の書込みの許可は、取り込みでは変わりません（今の設定: ${label(now.writable)}、ファイル: ${label(group.defaultWritable)}）`
+			`接続 '${group.plcConnectionName}' のグループ '${group.name}' の書込みの許可は、取り込みでは変わりません（今の設定: ${label(now.writable)}、ファイル: ${label(group.writable)}）`
 		];
 	});
 }
@@ -256,6 +257,47 @@ function resolveMqttCredentials(
 	};
 }
 
+/** 同時に確かめるグループの数。 */
+const PERMISSION_CHECK_CONCURRENCY = 4;
+
+/**
+ * パッケージはタグの「以前の設定で読み取り専用」の印を持たないので、印が残ったまま書き出すと
+ * 取り込んだ先で書けるようになる。残っていれば書き出さない。確かめられないときも書き出さない。
+ */
+async function assertNoReadOnlyTags(
+	connections: readonly PlcConnection[],
+	groups: readonly CollectionGroup[]
+): Promise<void> {
+	const connectionNameById = new Map(connections.map((c) => [c.id, c.name]));
+	const describe = (group: CollectionGroup) =>
+		`接続 '${connectionNameById.get(group.plcConnectionId)}' のグループ '${group.name}'`;
+	const marked: string[] = [];
+	for (let i = 0; i < groups.length; i += PERMISSION_CHECK_CONCURRENCY) {
+		const results = await Promise.all(
+			groups.slice(i, i + PERMISSION_CHECK_CONCURRENCY).map(async (group) => {
+				try {
+					const { readOnlyTags } = await getGroupWritePermission(group.id);
+					return { group, count: readOnlyTags.length };
+				} catch (error) {
+					const message = error instanceof Error ? error.message : String(error);
+					throw new Error(
+						`${describe(group)} の書込みの可否を確認できないため、書き出せません（${message}）`,
+						{ cause: error }
+					);
+				}
+			})
+		);
+		for (const { group, count } of results) {
+			if (count > 0) marked.push(`${describe(group)}: ${count} 件`);
+		}
+	}
+	if (marked.length > 0) {
+		throw new Error(
+			`「以前の設定で読み取り専用」のタグがあるため、書き出せません（${marked.join('、')}）。先にグループの設定に合わせてから書き出してください`
+		);
+	}
+}
+
 export async function loadConfigPackage(): Promise<ConfigPackage> {
 	const [plcConnections, collectionGroups, tags, sinkGroups, mqtt, grpc, dbResources] =
 		await Promise.all([
@@ -267,6 +309,8 @@ export async function loadConfigPackage(): Promise<ConfigPackage> {
 			getGrpcSettings(),
 			listDbResources()
 		]);
+	// 設定を読んだ後に確かめる（読んだ時点の印を見落とす隙を短くする）。
+	await assertNoReadOnlyTags(plcConnections, collectionGroups);
 	return buildConfigPackage({
 		plcConnections,
 		collectionGroups,
@@ -654,7 +698,7 @@ async function applyConfigPackageInner(
 			const updated = await updateCollectionGroup(existing.id, input);
 			groupByKey.set(groupKey, updated);
 		} else {
-			const created = await createCollectionGroup({ ...input, writable: group.defaultWritable });
+			const created = await createCollectionGroup({ ...input, writable: group.writable });
 			groupByKey.set(groupKey, created);
 		}
 	}
@@ -685,7 +729,6 @@ async function applyConfigPackageInner(
 			unit: tag.unit,
 			decimals: tag.decimals,
 			enabled: tag.enabled,
-			writable: tag.writable,
 			...(tag.writeKind === undefined ? {} : { writeKind: tag.writeKind }),
 			tagKind: tag.tagKind,
 			expression: tag.expression,

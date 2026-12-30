@@ -3394,11 +3394,15 @@ T11-2（[ux-plan.md](../archive/ux-plan.md) §3）・T18-3d（[banto-hub-t18-des
   | `decimals`       | 小数桁数（空欄は0）                                                                                                                                                                                                                                                                                |
   | `rawLo`〜`engHi` | スケーリング（すべて任意、数値）                                                                                                                                                                                                                                                                   |
   | `enabled`        | 真偽値（`true`/`false`/`1`/`0`、空欄は `true`）                                                                                                                                                                                                                                                    |
-  | `writable`       | 真偽値（空欄は `false`）                                                                                                                                                                                                                                                                           |
   | `tagKind`        | `plc`/`computed`/`internal`（空欄は `plc`）                                                                                                                                                                                                                                                        |
   | `expression`     | `tagKind=computed` のとき必須。それ以外は無視                                                                                                                                                                                                                                                      |
   | `retain`         | 真偽値（空欄は `false`）。`tagKind=internal` 以外は常に `false`                                                                                                                                                                                                                                    |
 
+- **`writable` の列はありません**: 書込みの可否はグループで決めます。`writable` の列を
+  持つ CSV（前の版で書き出したもの）は、何も取り込まずに全体を断ります。列を消してから
+  取り込んでください。新規の行はグループの書込みの許可に従い、既存更新では今の
+  「以前の設定で読み取り専用」の印を保ちます。印は CSV に出ないので、印のあるタグを
+  CSV で別の環境に作り直すと、グループの許可に従って書けるようになります。
 - **しきい値の列（#533、2026-10-09）**: banto-hub はしきい値（H/HH/L/LL）を
   持ちません（2026-10-08 オーナー決定。しきい値は記録計・SCADA の側の設定で、Hub は
   警報を判定しません）。CSV の列からも外しました。#533 より前のエクスポート
@@ -3443,6 +3447,15 @@ T11-2（[ux-plan.md](../archive/ux-plan.md) §3）・T18-3d（[banto-hub-t18-des
   出たら、取り込み元の banto-hub を更新してから書き出し直してください。接続の
   `/api/plc-connections` と `/api/plc-connections/test` も同じ `{ protocol, settings }` の
   形になりました。MCP の接続のツール（`create_connection` / `update_connection` / `test_connection` / `list_connections`）も R2b-7a から同じ形です（直下の `host`・`unitId` などは受けません。[banto-hub-mcp-reference.md](banto-hub-mcp-reference.md) §5）。接続の項目エラーはドライバの欄で `settings.<key>` を返します（R2b-7b）。`list_drivers` でドライバの設定スキーマを取得できます。
+- **設定パッケージの版 4**: 書込みの可否をグループで決めるのに合わせ、版を
+  `schemaVersion: 4` に上げました。グループは `writable`（版 3 の `defaultWritable`。
+  必須の真偽値）を持ち、タグは `writable` を持ちません（あれば項目の場所を示して断ります）。
+  **版 3 以前のパッケージは読み込めません**。取り込み元の banto-hub を更新してから
+  書き出し直してください。取り込みは、今あるグループの許可と、今あるタグの
+  「以前の設定で読み取り専用」の印を変えません。この印はパッケージで運べないので、
+  印のあるタグが 1 つでも残っている間と、印の有無を確かめられないときは、書き出しを断ります。
+  グループの許可に合わせて印を外してから（
+  [使い方](hub-access-simplification-design.md#57-グループの書込みの許可)）書き出してください。
 - **取り込み口 `push` 接続と設定パッケージ（R2a-2e、2026-10-21、
   [banto-hub-ingest-design.md](banto-hub-ingest-design.md) §5.1）**: `push` 接続は
   `settings`（受信のタイムアウト `stale_timeout_ms` と DB ブリッジの区画）ごと

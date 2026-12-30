@@ -410,14 +410,14 @@ describe('configPackage', () => {
 				plcConnectionName: 'line-a',
 				periodMs: 1000,
 				enabled: true,
-				defaultWritable: true
+				writable: true
 			},
 			{
 				name: 'group-calc',
 				plcConnectionName: 'calc',
 				periodMs: 1000,
 				enabled: true,
-				defaultWritable: true
+				writable: true
 			}
 		]);
 		expect(pkg.tags).toEqual([
@@ -437,7 +437,6 @@ describe('configPackage', () => {
 				unit: null,
 				decimals: 0,
 				enabled: true,
-				writable: false,
 				writeKind: 'normal',
 				tagKind: 'plc',
 				expression: null,
@@ -459,7 +458,6 @@ describe('configPackage', () => {
 				unit: null,
 				decimals: 0,
 				enabled: true,
-				writable: false,
 				writeKind: 'normal',
 				tagKind: 'computed',
 				expression: 'tag-a * 2',
@@ -538,7 +536,7 @@ describe('configPackage', () => {
 						plcConnectionName: 'calc',
 						periodMs: 1000,
 						enabled: true,
-						defaultWritable: true
+						writable: true
 					}
 				],
 				tags: []
@@ -550,7 +548,7 @@ describe('configPackage', () => {
 	});
 
 	it('parseConfigPackage は不正な schemaVersion を拒否する', () => {
-		const text = JSON.stringify({ ...makePackage(), schemaVersion: 4 }, null, 2);
+		const text = JSON.stringify({ ...makePackage(), schemaVersion: 5 }, null, 2);
 		expect(() => parseConfigPackage(text)).toThrow(/schemaVersion/);
 	});
 
@@ -565,7 +563,7 @@ describe('configPackage', () => {
 			tags: pkg.tags.map(({ plcConnectionName: _c, ...rest }) => rest)
 		};
 		expect(() => parseConfigPackage(JSON.stringify(v1))).toThrow(
-			/schemaVersion 1 は未対応です（期待値: 3）。古い版の構成パッケージは読み込めません/
+			/schemaVersion 1 は未対応です（期待値: 4）。古い版の構成パッケージは読み込めません/
 		);
 	});
 
@@ -589,7 +587,7 @@ describe('configPackage', () => {
 			]
 		};
 		expect(() => parseConfigPackage(JSON.stringify(v2))).toThrow(
-			/schemaVersion 2 は未対応です（期待値: 3）。古い版の構成パッケージは読み込めません。今の banto-hub で書き出し直してください/
+			/schemaVersion 2 は未対応です（期待値: 4）。古い版の構成パッケージは読み込めません。今の banto-hub で書き出し直してください/
 		);
 	});
 
@@ -659,30 +657,54 @@ describe('configPackage', () => {
 		);
 	});
 
-	// --- T19 S1-b（UX-34）+ 版 2: defaultWritable は必須。
+	// --- 版 4: グループの writable は必須で、タグは writable を持たない。
 
-	it('parseConfigPackage は defaultWritable を持たないグループを、項目の場所を示して拒否する', () => {
+	it('parseConfigPackage は writable を持たないグループを、項目の場所を示して拒否する', () => {
 		const pkg = makePackage();
-		const withoutDefaultWritable = {
+		const without = {
 			...pkg,
-			collectionGroups: pkg.collectionGroups.map(
-				({ defaultWritable: _defaultWritable, ...rest }) => rest
-			)
+			collectionGroups: pkg.collectionGroups.map(({ writable: _writable, ...rest }) => rest)
 		};
-		expect(() => parseConfigPackage(JSON.stringify(withoutDefaultWritable))).toThrow(
-			/collectionGroups\[0\]\.defaultWritable/
+		expect(() => parseConfigPackage(JSON.stringify(without))).toThrow(
+			/collectionGroups\[0\]\.writable/
 		);
 	});
 
-	it('parseConfigPackage は不正な defaultWritable を拒否する', () => {
+	it('parseConfigPackage は不正なグループの writable を拒否する', () => {
 		const pkg = makePackage();
-		const withBadDefaultWritable = {
+		const bad = {
 			...pkg,
-			collectionGroups: pkg.collectionGroups.map((g) => ({ ...g, defaultWritable: 'yes' }))
+			collectionGroups: pkg.collectionGroups.map((g) => ({ ...g, writable: 'yes' }))
 		};
-		expect(() => parseConfigPackage(JSON.stringify(withBadDefaultWritable))).toThrow(
-			/defaultWritable/
-		);
+		expect(() => parseConfigPackage(JSON.stringify(bad))).toThrow(/writable/);
+	});
+
+	it.each([true, false, null])(
+		'parseConfigPackage はタグの writable（%s）を黙って捨てずに拒否する',
+		(writable) => {
+			const pkg = makePackage();
+			const bad = { ...pkg, tags: pkg.tags.map((t) => ({ ...t, writable })) };
+			expect(() => parseConfigPackage(JSON.stringify(bad))).toThrow(
+				/tags\[0\]\.writable は使えません/
+			);
+		}
+	);
+
+	it('writable を持たない計算タグ・読み取り専用の番地のタグが、書き出して読み戻せる', () => {
+		const { writable: _writable, ...unmarked } = BASE_TAG;
+		const pkg = buildConfigPackage({
+			plcConnections: [BASE_CONNECTION],
+			collectionGroups: [BASE_GROUP],
+			tags: [
+				{ ...unmarked, address: '30001' },
+				{ ...unmarked, id: 101, name: 'calc', tagKind: 'computed', expression: '1' }
+			] as Tag[],
+			mqtt: MQTT,
+			grpc: GRPC
+		});
+		const parsed = parseConfigPackage(serializeConfigPackage(pkg));
+		expect(parsed.tags).toHaveLength(2);
+		for (const tag of parsed.tags) expect(tag).not.toHaveProperty('writable');
 	});
 
 	// --- stringEncoding は既存のタグ登録経路には存在するが config package の
@@ -736,7 +758,7 @@ describe('configPackage', () => {
 		const pkg = makePackage();
 		const text = serializeConfigPackage(pkg);
 		expect(text).not.toContain('threshold');
-		expect(CONFIG_PACKAGE_SCHEMA_VERSION).toBe(3);
+		expect(CONFIG_PACKAGE_SCHEMA_VERSION).toBe(4);
 	});
 
 	it('#533: parseConfigPackage は しきい値が null の旧パッケージを受け入れ、しきい値を持ち込まない', () => {
@@ -859,14 +881,13 @@ describe('configPackage', () => {
 			plcConnectionName: 'pg-a',
 			periodMs: 1000,
 			enabled: true,
-			defaultWritable: false,
+			writable: false,
 			querySql: 'SELECT id, temperature, running FROM sensors'
 		});
 		const dbTag = pkg.tags.find((t) => t.name === 'tag-db');
 		expect(dbTag).toMatchObject({
 			tagKind: 'db',
 			address: 'temperature',
-			writable: false,
 			expression: null
 		});
 	});

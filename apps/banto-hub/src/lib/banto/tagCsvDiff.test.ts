@@ -119,7 +119,6 @@ const DEFAULT_ROW: CsvRowFields = {
 	engLo: '',
 	engHi: '',
 	enabled: '',
-	writable: '',
 	tagKind: '',
 	expression: '',
 	retain: '',

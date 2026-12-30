@@ -583,7 +583,7 @@ interface HttpInit {
 	signal?: AbortSignal;
 }
 
-async function httpRequest<T>(path: string, init: HttpInit): Promise<T> {
+export async function httpRequest<T>(path: string, init: HttpInit): Promise<T> {
 	/**
 	 * T19 S2-c2 (UX-40, docs/hub/banto-hub-t19-design.md §3.10): 変更系リクエストの
 	 * 直前で、タグ削除の取り消し猶予（`deferredDelete.svelte.ts`）を打ち切って

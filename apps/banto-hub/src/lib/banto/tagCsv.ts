@@ -161,7 +161,6 @@ export const TAG_CSV_COLUMNS = [
 	'engLo',
 	'engHi',
 	'enabled',
-	'writable',
 	'tagKind',
 	'expression',
 	'retain',
@@ -211,7 +210,6 @@ export function exportTagsCsv(
 			numCell(t.engLo),
 			numCell(t.engHi),
 			t.enabled ? 'true' : 'false',
-			t.writable ? 'true' : 'false',
 			t.tagKind,
 			t.expression ?? '',
 			t.retain ? 'true' : 'false',
@@ -317,6 +315,18 @@ export function parseTagsCsv(
 	if (table.length === 0) return { ok: true, rows: [] };
 
 	const header = table[0];
+	// 黙って無視すると「書込み不可」のつもりの行が書けるようになるので、全体を断る。
+	if (header.includes('writable')) {
+		return {
+			ok: false,
+			errors: [
+				{
+					lineNumber: 1,
+					message: '書込みの可否はグループで決めます。writable の列を消してください。'
+				}
+			]
+		};
+	}
 	const hasCommentColumn =
 		header.length === TAG_CSV_COLUMNS.length &&
 		TAG_CSV_COLUMNS.every((col, i) => header[i] === col);
@@ -482,7 +492,6 @@ export function parseTagsCsv(
 			return parsed;
 		};
 		const enabled = boolField('enabled', 'enabled', true);
-		const writableRaw = boolField('writable', 'writable', false);
 
 		const expressionRaw = col('expression');
 		let expression: string | undefined;
@@ -517,9 +526,6 @@ export function parseTagsCsv(
 			unit,
 			decimals,
 			enabled,
-			// computed/db は toInput() と同じく常に writable=false（computed:
-			// 値は式が決める。db: v1 は読み取り専用 §6-10）。
-			writable: tagKind === 'computed' || tagKind === 'db' ? false : writableRaw,
 			tagKind,
 			expression,
 			retain
