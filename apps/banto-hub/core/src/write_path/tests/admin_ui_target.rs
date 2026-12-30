@@ -246,11 +246,16 @@ fn canonical(text: &str) -> String {
 }
 
 async fn env() -> Env {
+    env_with(FakePlcDriver::new("modbus-tcp")).await
+}
+
+/// `inner` の能力を名乗る記録用のドライバで環境を作る。
+async fn env_with(inner: FakePlcDriver) -> Env {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let mut registry = DriverRegistry::new();
     registry
         .register(DriverEntry::session(Arc::new(RecordingDriver {
-            inner: FakePlcDriver::new("modbus-tcp"),
+            inner,
             seen: Arc::clone(&seen),
         })))
         .unwrap();
@@ -843,4 +848,128 @@ async fn api_batch_checks_the_applied_string_format() {
             );
         }
     }
+}
+
+/// catalog・公開の件数・一括適用の比較・DB の関門・write-target・書込みの関門が、
+/// `env.tag_id` の可否を同じく答える。DB の印は立ったまま。
+async fn assert_writability_on_every_path(
+    env: &Env,
+    group_id: i64,
+    address: &str,
+    writable: bool,
+    reason: Option<&str>,
+) {
+    let map = env.manager.tag_map();
+    let entry = super::catalog_entry_by_id(&env.manager, env.tag_id).unwrap();
+    assert_eq!(entry.writable, writable, "{address}: catalog");
+
+    let in_catalog = map
+        .iter()
+        .filter(|e| e.ids.1 == group_id && e.writable)
+        .count();
+    let shown = serde_json::to_value(env.manager.group_publication(group_id).await.unwrap());
+    assert_eq!(
+        shown.unwrap()["writableTagCount"],
+        in_catalog,
+        "{address}: publication"
+    );
+
+    let mut tx = env.pool.begin().await.unwrap();
+    let snapshot = crate::config_bundle::snapshot::load(&mut tx, env.manager.registry()).await;
+    drop(tx);
+    assert_eq!(
+        snapshot.unwrap().effective_writable.contains(&(
+            entry.connection.clone(),
+            entry.group.clone(),
+            entry.name.clone()
+        )),
+        writable,
+        "{address}: config bundle"
+    );
+
+    let set = super::read_write_set(&env.manager, env.tag_id, None)
+        .await
+        .unwrap();
+    assert!(set.matches_catalog(&entry), "{address}: applied");
+    assert_eq!(set.gate_reason(true), reason, "{address}: DB gate");
+
+    let target = admin_write_target(&env.deps(), env.tag_id).await.unwrap();
+    assert_eq!(target.reason, reason, "{address}: write-target");
+    assert_eq!(target.writable, writable, "{address}: write-target");
+
+    let gate = super::resolve_write_target(
+        &map,
+        &env.deps(),
+        None,
+        &entry.external_name,
+        Some(RequestedValue::Num(50.0)),
+    )
+    .await;
+    assert_eq!(
+        gate.err().map(|e| e.rest_error_code()),
+        reason,
+        "{address}: write gate"
+    );
+    let stored = env.manager.tags().get(env.tag_id).await.unwrap();
+    assert!(stored.stored_writable, "{address}: the stored flag stays");
+}
+
+/// 以前の行の印: 読み取り専用の番地(`30001`)や解釈できない番地に `writable = 1` が残って
+/// いても、catalog・公開の件数・一括適用の比較・書込みの関門・write-target が同じく
+/// 「書けない」と答える(`crate::write_permission`)。DB の印そのものは変えない。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_old_writable_flag_on_a_read_only_address_is_not_writable_on_any_path() {
+    let env = env().await;
+    env.write_control.enable();
+    let group_id = super::catalog_entry_by_id(&env.manager, env.tag_id)
+        .unwrap()
+        .ids
+        .1;
+
+    for (address, enabled, writable, reason) in [
+        ("40001", 1, true, None),
+        ("30001", 1, false, Some("not_writable")),
+        // 解釈できない番地の行は、有効なままだと収集の計画が断るので無効にしておく。
+        ("bogus", 0, false, Some("not_writable")),
+    ] {
+        env.sql(&format!(
+            "UPDATE tags SET address = '{address}', enabled = {enabled}, writable = 1 \
+             WHERE id = {}",
+            env.tag_id
+        ))
+        .await;
+        env.commit().await;
+        assert_writability_on_every_path(&env, group_id, address, writable, reason).await;
+    }
+
+    let target = env.target(env.tag_id).await;
+    let outcome = admin_write(&env, env.tag_id, &target, RequestedValue::Num(50.0), "old").await;
+    assert!(
+        matches!(outcome.result, Err(WriteRejection::NotWritable)),
+        "{:?}",
+        outcome.result
+    );
+    assert_eq!(env.seen(), vec![], "nothing reached any device");
+}
+
+/// 書込みの能力が無いドライバ(読み取り専用の WASM など)は、番地が書ける領域でも
+/// どの経路でも「書けない」。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_driver_without_the_write_capability_is_not_writable_on_any_path() {
+    let env = env_with(FakePlcDriver::new("modbus-tcp").read_only()).await;
+    env.write_control.enable();
+    let group_id = super::catalog_entry_by_id(&env.manager, env.tag_id)
+        .unwrap()
+        .ids
+        .1;
+    assert_writability_on_every_path(&env, group_id, "40001", false, Some("not_writable")).await;
+
+    let target = env.target(env.tag_id).await;
+    let outcome = admin_write(&env, env.tag_id, &target, RequestedValue::Num(50.0), "ro").await;
+    assert!(
+        matches!(outcome.result, Err(WriteRejection::NotWritable)),
+        "{:?}",
+        outcome.result
+    );
+    assert_eq!(env.seen(), vec![], "nothing reached any device");
 }

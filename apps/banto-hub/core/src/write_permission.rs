@@ -1,0 +1,118 @@
+//! タグの**実効の書込み可否**を求める、ただ 1 つの場所
+//! （docs/simple-tag-setup-design.md §4.2・§4.3）。
+//!
+//! 書けるのは「タグに保存された印（`tags.writable`）が真」かつ「書ける種類」のときだけ。
+//! catalog（`crate::hub`）・書込みの関門（`crate::write_path`）・公開の件数
+//! （`crate::hub::publication`）・一括適用の差分（`crate::config_bundle`）は、どれも
+//! [`effective_writable`] の答えを使う。DB の印を直接読むと、読み取り専用の番地に残った
+//! 古い印を「書ける」と数えたり、catalog と DB の照合が食い違ったりするため、
+//! `banto_tags::Tag` の欄は生の値と分かる名前（`stored_writable`）にしてある。
+//!
+//! - 「書ける種類」（[`write_capability`]）は人が設定しない。番地の種類は接続のドライバに
+//!   尋ねる（`crate::read_path::parse_plc_address`。実際の書込みと同じ解釈）。ドライバが
+//!   無い・番地を解釈できないタグは、読み取り専用と決めつけずに [`WriteCapability::Unknown`]
+//!   とする（設定の移行で区別が要る。設計 §4.4）。実効の可否では書けない。
+//!   番地が書ける領域でも、書込みの能力が無いドライバ（`capabilities.write` が偽。
+//!   読み取り専用の WASM など）のタグは読み取り専用。
+//! - グループの行は、グループの書込みの許可を条件に足すために引数に入れてある。
+//!   **まだ見ない**（足すのは [`effective_writable`] の 1 か所だけ）。
+//! - ドライバのレジストリは起動の後に変わらないので、同じ行からは同じ答えになる。
+
+use banto_driver_api::DriverRegistry;
+use banto_tags::{CollectionGroup, PlcConnection, Tag};
+use sqlx::SqliteConnection;
+use std::collections::{HashMap, HashSet};
+
+/// タグが書ける種類か（書込みの許可の設定とは別）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WriteCapability {
+    Writable,
+    /// 計算・DB・push のタグ、ドライバが読み取り専用と答えた番地、書込みの能力が無い
+    /// ドライバのタグ。
+    ReadOnly,
+    /// ドライバが無い、または番地を解釈できない PLC タグ。
+    Unknown,
+}
+
+/// `tag` が書ける種類か。PLC タグだけ番地を 1 回解釈する。
+pub(crate) fn write_capability(
+    registry: &DriverRegistry,
+    conn: &PlcConnection,
+    tag: &Tag,
+) -> WriteCapability {
+    match tag.tag_kind.as_str() {
+        banto_tags::INTERNAL_TAG_KIND => WriteCapability::Writable,
+        banto_tags::PLC_TAG_KIND if conn.protocol != banto_tags::PUSH_PROTOCOL => {
+            match crate::read_path::parse_plc_address(registry, &conn.protocol, &tag.address, tag) {
+                Ok(spec)
+                    if spec.address.writable_area
+                        && registry
+                            .get(&conn.protocol)
+                            .is_some_and(|d| d.base().descriptor().capabilities.write) =>
+                {
+                    WriteCapability::Writable
+                }
+                Ok(_) => WriteCapability::ReadOnly,
+                Err(_) => WriteCapability::Unknown,
+            }
+        }
+        _ => WriteCapability::ReadOnly,
+    }
+}
+
+/// 実効の書込み可否。印が無いタグは番地を解釈しない。
+pub(crate) fn effective_writable(
+    registry: &DriverRegistry,
+    conn: &PlcConnection,
+    _group: &CollectionGroup,
+    tag: &Tag,
+) -> bool {
+    tag.stored_writable && write_capability(registry, conn, tag) == WriteCapability::Writable
+}
+
+/// `conn` の取引の中で読んだ行から、実効で書けるタグの ID を求める。`group` があれば
+/// そのグループだけ。接続の秘密の表は読まない。
+pub(crate) async fn effective_writable_tags(
+    conn: &mut SqliteConnection,
+    registry: &DriverRegistry,
+    group: Option<i64>,
+) -> Result<HashSet<i64>, sqlx::Error> {
+    let connections: HashMap<i64, PlcConnection> = sqlx::query_as::<_, PlcConnection>(
+        "SELECT * FROM plc_connections WHERE ?1 IS NULL
+         OR id = (SELECT plc_connection_id FROM collection_groups WHERE id = ?1)",
+    )
+    .bind(group)
+    .fetch_all(&mut *conn)
+    .await?
+    .into_iter()
+    .map(|c| (c.id, c))
+    .collect();
+    let groups: HashMap<i64, CollectionGroup> = sqlx::query_as::<_, CollectionGroup>(
+        "SELECT * FROM collection_groups WHERE ?1 IS NULL OR id = ?1",
+    )
+    .bind(group)
+    .fetch_all(&mut *conn)
+    .await?
+    .into_iter()
+    .map(|g| (g.id, g))
+    .collect();
+    let tags =
+        sqlx::query_as::<_, Tag>("SELECT * FROM tags WHERE ?1 IS NULL OR collection_group_id = ?1")
+            .bind(group)
+            .fetch_all(&mut *conn)
+            .await?;
+    Ok(tags
+        .iter()
+        .filter(|tag| {
+            groups.get(&tag.collection_group_id).is_some_and(|group| {
+                connections
+                    .get(&group.plc_connection_id)
+                    .is_some_and(|conn| effective_writable(registry, conn, group, tag))
+            })
+        })
+        .map(|tag| tag.id)
+        .collect())
+}
+
+#[cfg(test)]
+mod tests;

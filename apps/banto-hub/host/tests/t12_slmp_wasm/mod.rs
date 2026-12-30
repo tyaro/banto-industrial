@@ -543,7 +543,7 @@ async fn numeric_hub_case(component: &[u8], scenario: Scenario) {
             .create(tag_input(kind, group.id, &address, kind))
             .await
             .unwrap();
-        assert!(!tag.writable);
+        assert!(!tag.stored_writable);
         tag_ids.push((kind, tag.id, expected));
     }
     app.commit_and_start().await;

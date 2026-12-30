@@ -4568,7 +4568,7 @@ async fn update_tag_with_admin_scope_updates_and_audits() {
     let stored = TagService::new(app.pool.clone()).get(tag.id).await.unwrap();
     assert_eq!(stored.name, "temp01-renamed");
     assert_eq!(stored.address, "D200");
-    assert!(stored.writable, "writable:true must be applied");
+    assert!(stored.stored_writable, "writable:true must be applied");
 
     let audit_count_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_log")
         .fetch_one(&app.pool)

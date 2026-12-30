@@ -1229,7 +1229,7 @@ fn preflight_snapshot(
     snapshot: &RegistrySnapshot,
     registry: &banto_driver_api::DriverRegistry,
 ) -> Result<(), ApiError> {
-    let map = crate::hub::build_catalog_from(snapshot)
+    let map = crate::hub::build_catalog_from(snapshot, registry)
         .map_err(|err| preflight_api_error(format!("catalog の検証に失敗しました: {err}")))?;
     crate::computed::build_plan(&map)
         .map_err(|err| preflight_api_error(format!("演算タグの検証に失敗しました: {err}")))?;

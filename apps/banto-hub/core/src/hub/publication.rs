@@ -403,10 +403,11 @@ pub(crate) struct ExpectedPublication {
 
 async fn read_group(
     conn: &mut sqlx::SqliteConnection,
+    registry: &banto_driver_api::DriverRegistry,
     id: i64,
 ) -> Result<(GroupPublication, HashSet<Route>), BantoError> {
-    let (tag_count, writable_tag_count) = sqlx::query_as::<_, (i64, i64)>(
-        "SELECT COUNT(t.id), COUNT(CASE WHEN t.writable = 1 THEN t.id END)
+    let tag_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(t.id)
          FROM collection_groups g LEFT JOIN tags t ON t.collection_group_id = g.id
          WHERE g.id = ? GROUP BY g.id",
     )
@@ -418,6 +419,11 @@ async fn read_group(
         resource: "collection_groups".into(),
         id: id.to_string(),
     })?;
+    let writable_tag_count =
+        crate::write_permission::effective_writable_tags(&mut *conn, registry, Some(id))
+            .await
+            .map_err(storage_error)?
+            .len() as i64;
     let stops: HashSet<Route> =
         sqlx::query_scalar("SELECT route FROM hub_group_publication WHERE group_id = ?")
             .bind(id)
@@ -444,7 +450,7 @@ async fn read_group(
 impl CollectorManager {
     pub(crate) async fn group_publication(&self, id: i64) -> Result<GroupPublication, BantoError> {
         let mut tx = self.pool.begin().await.map_err(storage_error)?;
-        let (result, _) = read_group(&mut tx, id).await?;
+        let (result, _) = read_group(&mut tx, self.registry(), id).await?;
         tx.commit().await.map_err(storage_error)?;
         Ok(result)
     }
@@ -466,7 +472,7 @@ impl CollectorManager {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(storage_error)?;
-        let (mut result, mut stops) = read_group(&mut tx, id).await?;
+        let (mut result, mut stops) = read_group(&mut tx, self.registry(), id).await?;
         if expected.is_some_and(|saved| {
             saved.configured != result.configured
                 || saved.tag_count != result.tag_count

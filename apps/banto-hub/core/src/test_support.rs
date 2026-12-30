@@ -309,6 +309,12 @@ impl FakePlcDriver {
         }
     }
 
+    /// 書込みの能力が無い(読み取り専用の WASM のような)ドライバにする。
+    pub(crate) fn read_only(mut self) -> Self {
+        self.descriptor.capabilities = banto_driver_api::Capabilities::READ_ONLY;
+        self
+    }
+
     /// #1668: 1 回の要求で書く口に対応すると宣言する。
     pub(crate) fn with_write_together(mut self) -> Self {
         self.descriptor.capabilities = self.descriptor.capabilities.with_write_together();

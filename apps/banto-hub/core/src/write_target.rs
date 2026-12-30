@@ -200,7 +200,7 @@ mod tests {
             unit: Some("mm".into()),
             decimals: 1,
             enabled: true,
-            writable: true,
+            stored_writable: true,
             write_kind: "normal".to_string(),
             tag_kind: "plc".into(),
             expression: None,

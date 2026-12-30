@@ -2901,7 +2901,7 @@ pub(crate) mod tests {
             unit: None,
             decimals: 0,
             enabled: true,
-            writable: false,
+            stored_writable: false,
             write_kind: "normal".to_string(),
             tag_kind: "plc".to_string(),
             expression: None,

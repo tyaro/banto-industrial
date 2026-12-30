@@ -539,7 +539,7 @@ mod tests {
             unit: None,
             decimals: 0,
             enabled,
-            writable: false,
+            stored_writable: false,
             write_kind: "normal".to_string(),
             tag_kind: DB_TAG_KIND.to_string(),
             expression: None,
