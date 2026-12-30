@@ -2877,3 +2877,146 @@ async fn heartbeat_loop_audits_only_first_failures_and_recovery() {
 
     sim.stop();
 }
+
+async fn admin_get(app: &TestApp, path: &str) -> (StatusCode, Value) {
+    let request = HttpRequest::get(path)
+        .header("Authorization", format!("Bearer {}", app.admin_token))
+        .header(CLIENT_HEADER.0, CLIENT_HEADER.1)
+        .body(Body::empty())
+        .unwrap();
+    let response = app.router.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+/// グループの書込みの許可を `writable` にする（今の内容を確認してから）。
+async fn switch_group_write(app: &TestApp, group: i64, writable: bool) -> Value {
+    let path = format!("/api/collection-groups/{group}/write-permission");
+    let (status, shown) = admin_get(app, &path).await;
+    assert_eq!(status, StatusCode::OK, "{shown:?}");
+    let response = app
+        .router
+        .clone()
+        .oneshot(
+            HttpRequest::put(&path)
+                .header("Authorization", format!("Bearer {}", app.admin_token))
+                .header(CLIENT_HEADER.0, CLIENT_HEADER.1)
+                .header("content-type", "application/json")
+                .header(
+                    "x-banto-expected-write-permission",
+                    shown["confirmation"].as_str().unwrap(),
+                )
+                .body(Body::from(json!({ "writable": writable }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    body
+}
+
+/// 受入 2・12（docs/simple-tag-setup-design.md §8）: ロックダウンの後の収集中に、グループの
+/// 書込みを止める。模擬 PLC へ何も届かず、収集は続き、起動し直しても止まったまま。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acceptance_2_a_group_switched_off_while_collecting_reaches_no_plc() {
+    let app = test_app("group-write-off").await;
+    let sim = banto_plc_write::modbus::simulator::Simulator::start().await;
+    let (tag_id, name) = make_tag(
+        &app,
+        "line1",
+        "modbus-tcp",
+        sim.addr.port(),
+        "temp01",
+        "40001",
+        "u16",
+        true,
+        true,
+    )
+    .await;
+    app.wait_connected().await;
+    app.write_control.enable();
+    let (key, _) = common::published_key(&app.pool, "writer", &[]).await;
+    let group: i64 = sqlx::query_scalar("SELECT collection_group_id FROM tags WHERE id = ?")
+        .bind(tag_id)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    let write = async |v: i64| {
+        let path = format!("/api/v1/values/{name}");
+        v1_post(&app.router, &path, &key, json!({ "v": v })).await
+    };
+    let collected = async |v: f64| {
+        wait_until(Duration::from_secs(10), || async {
+            app.manager
+                .current_values()
+                .and_then(|c| c.get(&format!("tag:{tag_id}")))
+                .and_then(|s| s.value)
+                == Some(v)
+        })
+        .await
+    };
+    let (status, body) = write(1).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert_eq!(sim.get_holding_register(0), 1);
+
+    let (running, sent) = (app.manager.running_revision(), sim.write_command_count());
+    let off = switch_group_write(&app, group, false).await;
+    assert_eq!(off["applied"], true);
+    let (status, body) = write(2).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body:?}");
+    assert_eq!(body["error"], "not_writable");
+    let (_, target) = admin_get(&app, &format!("/api/tags/{tag_id}/write-target")).await;
+    let (status, body) = admin_post(
+        &app.router,
+        &format!("/api/tags/{tag_id}/write"),
+        &app.admin_token,
+        json!({ "v": 4, "expectedTarget": target["target"] }),
+    )
+    .await;
+    assert!(!status.is_success(), "{status} {body:?}");
+    assert_eq!(sim.write_command_count(), sent, "nothing reached the PLC");
+
+    // 収集は同じ構成のまま続く。
+    assert_eq!(app.manager.running_revision(), running);
+    sim.set_holding_register(0, 55);
+    assert!(collected(55.0).await, "collection goes on");
+
+    // 起動し直した Hub と同じ順で DB を開き、catalog を作る。
+    let drivers = common::hub_drivers();
+    let pool =
+        banto_hub_core::db::init_db_with_registry(app._env.registry_path(), &drivers.registry)
+            .await
+            .unwrap();
+    let restarted = CollectorManager::new(
+        pool.clone(),
+        app._env.data_dir().join("restarted"),
+        Arc::new(SystemClock),
+        fast_options(),
+        Arc::new(HubSessions::new(
+            banto_broker::BackoffConfig::default(),
+            drivers,
+        )),
+        Arc::new(BrokerSimRegistry::new()),
+        Arc::new(ComputedEngine::new(Arc::new(ServerTagStore::new()))),
+    );
+    restarted
+        .commit_catalog(&banto_collect::RegistrySnapshot::load(&pool).await.unwrap())
+        .await
+        .unwrap();
+    assert!(!restarted.tag_map().get(&name).unwrap().writable);
+    pool.close().await;
+
+    switch_group_write(&app, group, true).await;
+    let (status, body) = write(5).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert_eq!(sim.get_holding_register(0), 5);
+    sim.stop();
+}

@@ -57,13 +57,7 @@ fn default_enabled() -> bool {
     true
 }
 
-/// T19 S1-b（UX-34、docs/hub/banto-hub-t19-design.md §2・§3.3、2026-09-02
-/// オーナー決定）: `writable` の既定値。UX-34 の全体方針「既定
-/// ON」に合わせ、`CollectionGroupInput` に列を省略した既存クライアント
-/// （relay-wright/chronogazer にはこの列自体が無いので該当しないが、将来
-/// 追従が遅れた banto-hub クライアントを想定した後方互換）は「既定 ON」の
-/// グループとして作成される - `migrations/0012_collection_groups_add_
-/// default_writable.sql` の列既定値 `1` と揃えてある。
+/// 省略したときの `writable`。列の既定値 `1` と揃える。
 fn group_writable_default() -> bool {
     true
 }
@@ -79,15 +73,9 @@ pub struct CollectionGroup {
     pub plc_connection_id: i64,
     pub period_ms: i64,
     pub enabled: bool,
-    /// T19 S1-b（UX-34）: このグループへ新規タグを登録するときの
-    /// `writable` チェックボックスの初期値（banto-hub の UI 向け既定値で
-    /// あり、`tags.writable` 自体の検証ルールとは無関係 - `tag.rs::
-    /// validate_tag_input` の computed タグ拒否・Modbus 読み取り専用領域
-    /// 拒否はこの値に関係なくそのまま効く）。relay-wright/chronogazer の
-    /// 収集・書き込み動作はこの列を一切参照しない（`migrations/0012_
-    /// collection_groups_add_default_writable.sql` 参照）。
-    /// 列名は migration 0031 で `writable` に替えた。外の名前は `defaultWritable` のまま。
-    #[serde(rename = "defaultWritable")]
+    /// グループの書込みの許可（docs/simple-tag-setup-design.md §4.2）。banto-hub だけが使う:
+    /// 偽なら、このグループのタグはどれも書けない（`banto_hub_core::write_permission`）。
+    /// ChronoGazer の収集はこの列を見ない。
     pub writable: bool,
     /// 外部 DB 連携 S2（docs/hub/banto-hub-external-db-design.md §4.1・§4.2、
     /// 2026-09-06 オーナー決定「案A」）: このグループが1周期ごとに実行する
@@ -106,10 +94,11 @@ pub struct CollectionGroupInput {
     pub period_ms: i64,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
-    /// T19 S1-b（UX-34）: 省略時は `group_writable_default`（既定 ON、
-    /// migration 0012 の列既定値と同じ）。
-    // 受け付ける JSON のキーは列の改名（0031）の前のまま。
-    #[serde(rename = "default_writable", default = "group_writable_default")]
+    /// グループの書込みの許可。**作成でだけ使う**（省略は許可）。更新
+    /// （[`CollectionGroupService::update_tx`]）はこの欄を見ず、DB の今の値を保つ:
+    /// banto-hub の専用の口だけが変える列で、読んでから書き戻すと、その間の切り替えを
+    /// 古い値で消してしまうため。
+    #[serde(default = "group_writable_default")]
     pub writable: bool,
     /// S2: [`CollectionGroup::query_sql`] の入力側。省略時は `None`
     /// （PLC 接続配下のグループはこれが正しい - `postgres` 接続配下で
@@ -344,7 +333,7 @@ fn column_map() -> ColumnMap {
         .column("plcConnectionId", "plc_connection_id")
         .column("periodMs", "period_ms")
         .column("enabled", "enabled")
-        .column("defaultWritable", "writable")
+        .column("writable", "writable")
         .column("querySql", "query_sql")
 }
 
@@ -610,14 +599,13 @@ impl CollectionGroupService {
         // AssertSqlSafe: get() と同じ理由 - COLUMNS 定数のみを埋め込む固定
         // 文字列。値はすべてプレースホルダでバインドする。
         let updated = sqlx::query_as::<_, CollectionGroup>(sqlx::AssertSqlSafe(format!(
-            "UPDATE collection_groups SET name = ?, plc_connection_id = ?, period_ms = ?, enabled = ?, writable = ?, query_sql = ? \
+            "UPDATE collection_groups SET name = ?, plc_connection_id = ?, period_ms = ?, enabled = ?, query_sql = ? \
              WHERE id = ? RETURNING {COLUMNS}"
         )))
         .bind(input.name.trim())
         .bind(input.plc_connection_id)
         .bind(input.period_ms)
         .bind(input.enabled)
-        .bind(input.writable)
         .bind(stored_query_sql)
         .bind(id)
         .fetch_one(&mut *connection)
@@ -873,23 +861,26 @@ mod tests {
         assert!(created.writable);
     }
 
-    /// T19 S1-b（UX-34「収集グループ単位で既定値を変更できる」）:
-    /// `writable: false` で作成・更新した値が往復する。
+    /// 作成で指定した許可は残り、更新はどちらの値を渡されても変えない
+    /// （docs/simple-tag-setup-design.md §4.2。変えるのは banto-hub の専用の口だけ）。
     #[tokio::test]
-    async fn create_and_update_round_trip_writable_false() {
+    async fn update_never_changes_writable() {
         let (_plc_svc, svc, conn_id) = setup().await;
-        let mut input = sample_input("OptOut", conn_id);
-        input.writable = false;
-        let created = svc.create(input).await.expect("create should succeed");
-        assert!(!created.writable);
+        for (name, writable) in [("Off", false), ("On", true)] {
+            let mut input = sample_input(name, conn_id);
+            input.writable = writable;
+            let created = svc.create(input).await.expect("create should succeed");
+            assert_eq!(created.writable, writable);
 
-        let mut update_input = sample_input("OptOut", conn_id);
-        update_input.writable = true;
-        let updated = svc
-            .update(created.id, update_input)
-            .await
-            .expect("update should succeed");
-        assert!(updated.writable);
+            let mut input = sample_input(name, conn_id);
+            input.writable = !writable;
+            input.period_ms = 5_000;
+            let updated = svc
+                .update(created.id, input)
+                .await
+                .expect("update should succeed");
+            assert_eq!((updated.writable, updated.period_ms), (writable, 5_000));
+        }
     }
 
     #[tokio::test]

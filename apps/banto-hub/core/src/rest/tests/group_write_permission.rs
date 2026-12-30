@@ -1,0 +1,658 @@
+//! グループの書込みの許可の管理 API と、ほかの口・反映待ちでは変えられないこと
+//! （docs/simple-tag-setup-design.md §8 の 4・5・12・15）。
+
+use super::common::*;
+use super::group_publication::fixture;
+use crate::db::Db;
+use crate::users::{Role, UsersService};
+use axum::body::Body;
+use axum::http::{Request as HttpRequest, StatusCode};
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+const HEADER: &str = "x-banto-expected-write-permission";
+
+/// `line1.fast` の ID と、専用の口のパス。
+async fn group(env: &TestEnv) -> (i64, String) {
+    fixture(env).await;
+    let id = env
+        .manager
+        .tag_map()
+        .get("line1.fast.output")
+        .unwrap()
+        .ids
+        .1;
+    (id, format!("/api/collection-groups/{id}/write-permission"))
+}
+
+async fn put(
+    env: &TestEnv,
+    path: &str,
+    token: &str,
+    expected: Option<&str>,
+    body: Value,
+) -> (StatusCode, Value) {
+    let mut request = HttpRequest::put(path)
+        .header("Authorization", format!("Bearer {token}"))
+        .header(CLIENT_HEADER.0, CLIENT_HEADER.1)
+        .header("content-type", "application/json");
+    if let Some(expected) = expected {
+        request = request.header(HEADER, expected);
+    }
+    let response = env
+        .router
+        .clone()
+        .oneshot(request.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap_or_default())
+}
+
+async fn show(env: &TestEnv, path: &str) -> Value {
+    let (status, body) = admin_get(&env.router, path, &env.admin_token).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body
+}
+
+async fn switch(env: &TestEnv, path: &str, writable: bool) -> (StatusCode, Value) {
+    let shown = show(env, path).await;
+    put(
+        env,
+        path,
+        &env.admin_token,
+        shown["confirmation"].as_str(),
+        json!({ "writable": writable }),
+    )
+    .await
+}
+
+fn writable(env: &TestEnv, tag: &str) -> bool {
+    env.manager.tag_map().get(tag).unwrap().writable
+}
+
+async fn stored(env: &TestEnv, id: i64) -> (bool, i64) {
+    sqlx::query_as("SELECT writable, period_ms FROM collection_groups WHERE id = ?")
+        .bind(id)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap()
+}
+
+async fn audits(env: &TestEnv) -> Vec<(String, String, Value)> {
+    sqlx::query_as::<_, (String, String, String)>(
+        "SELECT actor_username, entity_id, detail FROM audit_log
+         WHERE resource = 'group_write_permission' AND result = 'ok' ORDER BY id",
+    )
+    .fetch_all(&env.pool)
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|(a, b, c)| (a, b, serde_json::from_str(&c).unwrap()))
+    .collect()
+}
+
+/// ロックダウンの後の編集者が、確認してから切り替える。監査は変えたときに 1 行だけ。
+#[tokio::test]
+async fn an_editor_switches_the_permission_after_confirming() {
+    let env = test_env().await;
+    let (id, path) = group(&env).await;
+    let publication = path.replace("write-permission", "publication");
+    let hide = json!({"opcua": true, "rest": true, "grpc": false, "mcp": true, "mqtt": true});
+    let (status, _) = admin_put(&env.router, &publication, &env.admin_token, hide.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    UsersService::new(Db::Sqlite(env.pool.clone()))
+        .create_user("editor1", "password123", "編集者", Role::Editor)
+        .await
+        .unwrap();
+    let (_, login) = admin_post(
+        &env.router,
+        "/api/auth/login",
+        &env.admin_token,
+        json!({"username":"editor1","password":"password123"}),
+    )
+    .await;
+    let editor = login["token"].as_str().unwrap();
+
+    let shown = show(&env, &path).await;
+    let output = env
+        .manager
+        .tag_map()
+        .get("line1.fast.output")
+        .unwrap()
+        .ids
+        .2;
+    // temp01・temp02 は作成で `writable` を省いた（印が 0 の）タグ。
+    assert_eq!(
+        shown,
+        json!({
+            "groupId": id, "writable": true, "applied": true, "tagCount": 3,
+            "switchedTags": [{"id": output, "name": "output"}],
+            "heartbeatTags": [], "writeRoutes": ["rest", "mcp"],
+            "confirmation": shown["confirmation"],
+        })
+    );
+    let confirmation = shown["confirmation"].as_str();
+    let off = json!({ "writable": false });
+    assert_eq!(
+        put(&env, &path, &env.viewer_token, confirmation, off.clone())
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, body) = put(&env, &path, editor, None, off.clone()).await;
+    assert_eq!(status, StatusCode::PRECONDITION_REQUIRED, "{body}");
+    for bad in [json!({}), json!({"writable": false, "rest": true})] {
+        assert_eq!(
+            put(&env, &path, editor, confirmation, bad).await.0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+    assert!(writable(&env, "line1.fast.output"));
+
+    let running = env.manager.running_revision();
+    let (status, saved) = put(&env, &path, editor, confirmation, off.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(
+        (&saved["writable"], &saved["applied"]),
+        (&json!(false), &json!(true))
+    );
+    assert_eq!(saved["switchedTags"], shown["switchedTags"]);
+    assert_eq!(show(&env, &path).await, saved);
+    assert!(!writable(&env, "line1.fast.output"));
+    assert_eq!(env.manager.running_revision(), running);
+    assert_eq!(show(&env, &publication).await["writableTagCount"], 0);
+
+    // 同じ確認の値はもう使えない。同じ値への変更は何も残さない。
+    assert_eq!(
+        put(&env, &path, editor, confirmation, off.clone()).await.0,
+        StatusCode::CONFLICT
+    );
+    let again = put(&env, &path, editor, saved["confirmation"].as_str(), off).await;
+    assert_eq!(again, (StatusCode::OK, saved));
+    assert_eq!(
+        audits(&env).await,
+        [(
+            "editor1".to_string(),
+            id.to_string(),
+            json!({
+                "before": {"writable": true, "writableTagCount": 1},
+                "after": {"writable": false, "writableTagCount": 0},
+                "publication": hide,
+            })
+        )]
+    );
+    assert_eq!(
+        admin_get(
+            &env.router,
+            "/api/collection-groups/99999/write-permission",
+            &env.admin_token
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+}
+
+/// 受入 15（専用の口の分）: 確認の後に、対象のタグ・印・番地・名前・接続先・公開の設定が
+/// 変わったら 409 で、何も保存しない。
+#[tokio::test]
+async fn acceptance_15_a_change_after_the_confirmation_is_a_conflict() {
+    let env = test_env().await;
+    let (id, path) = group(&env).await;
+    let settings: String = sqlx::query_scalar(
+        "SELECT c.settings FROM plc_connections c
+         JOIN collection_groups g ON g.plc_connection_id = c.id WHERE g.id = ?",
+    )
+    .bind(id)
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    let restore = format!(
+        "UPDATE plc_connections SET settings = '{}'
+         WHERE id = (SELECT plc_connection_id FROM collection_groups WHERE name = 'fast')",
+        settings.replace('\'', "''")
+    );
+    for (change, undo) in [
+        // 同じ ID のタグの改名・別の書ける番地・接続先の変更（可否は変わらない）。
+        (
+            "UPDATE tags SET name = 'output2' WHERE name = 'output'",
+            "UPDATE tags SET name = 'output' WHERE name = 'output2'",
+        ),
+        (
+            "UPDATE tags SET address = '40006' WHERE name = 'output'",
+            "UPDATE tags SET address = '40005' WHERE name = 'output'",
+        ),
+        (
+            "UPDATE plc_connections SET settings = json_set(settings, '$.host', '192.0.2.9')
+             WHERE id = (SELECT plc_connection_id FROM collection_groups WHERE name = 'fast')",
+            restore.as_str(),
+        ),
+        // 同じ数の別のタグに入れ替わる。
+        (
+            "UPDATE tags SET writable = (name = 'temp01') WHERE name IN ('output', 'temp01')",
+            "UPDATE tags SET writable = (name = 'output') WHERE name IN ('output', 'temp01')",
+        ),
+        (
+            "UPDATE tags SET address = '30005' WHERE name = 'output'",
+            "UPDATE tags SET address = '40005' WHERE name = 'output'",
+        ),
+        (
+            "INSERT INTO hub_group_publication (group_id, route)
+             SELECT id, 'rest' FROM collection_groups WHERE name = 'fast'",
+            "DELETE FROM hub_group_publication",
+        ),
+    ] {
+        let shown = show(&env, &path).await;
+        sqlx::query(sqlx::AssertSqlSafe(change))
+            .execute(&env.pool)
+            .await
+            .unwrap();
+        let (status, body) = put(
+            &env,
+            &path,
+            &env.admin_token,
+            shown["confirmation"].as_str(),
+            json!({ "writable": false }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{change}: {body}");
+        sqlx::query(sqlx::AssertSqlSafe(undo))
+            .execute(&env.pool)
+            .await
+            .unwrap();
+        assert_eq!(show(&env, &path).await, shown, "{change}");
+    }
+    assert!(stored(&env, id).await.0);
+    assert_eq!(audits(&env).await, []);
+}
+
+/// 受入 5: 生存信号のタグがあるグループはオフにできず、タグの名前を示す。
+#[tokio::test]
+async fn acceptance_5_a_group_with_a_heartbeat_tag_cannot_be_switched_off() {
+    let env = test_env().await;
+    let (id, path) = group(&env).await;
+    let (status, body) = admin_post(
+        &env.router,
+        "/api/tags",
+        &env.admin_token,
+        json!({"name": "alive", "address": "40009", "dataType": "u16",
+            "collectionGroupId": id, "writable": true, "writeKind": "heartbeat"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(show(&env, &path).await["heartbeatTags"], json!(["alive"]));
+    let (status, body) = switch(&env, &path, false).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let message = body["field_errors"][0]["message"].as_str().unwrap();
+    assert!(message.contains("alive"), "{message}");
+    assert!(stored(&env, id).await.0);
+    assert!(writable(&env, "line1.fast.alive"));
+}
+
+/// 受入 4: 入力（`1xxxx`・`3xxxx`）のタグは、印が残っていても、許可したグループで書けない。
+#[tokio::test]
+async fn acceptance_4_input_addresses_stay_read_only_in_an_allowed_group() {
+    let env = test_env().await;
+    let (_, path) = group(&env).await;
+    sqlx::raw_sql(
+        "UPDATE tags SET address = '30001', writable = 1 WHERE name = 'temp01';
+         UPDATE tags SET address = '10001', data_type = 'bit', writable = 1
+         WHERE name = 'temp02';",
+    )
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    for on in [false, true] {
+        let (status, body) = switch(&env, &path, on).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["switchedTags"].as_array().unwrap().len(), 1, "{body}");
+        assert_eq!(writable(&env, "line1.fast.output"), on);
+        assert!(!writable(&env, "line1.fast.temp01"));
+        assert!(!writable(&env, "line1.fast.temp02"));
+    }
+}
+
+/// 反映に失敗したら 500 で、その後に同じ口でやり直せる（関門の側は
+/// `crate::write_path` の `acceptance_13_*`）。
+#[tokio::test]
+async fn acceptance_13_a_failed_switch_is_not_reported_as_a_success() {
+    let env = test_env().await;
+    let (_, path) = group(&env).await;
+    env.manager.fail_next_permission_for_test();
+    let (status, body) = switch(&env, &path, false).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(body["error"], "write_permission_not_applied");
+    assert_eq!(show(&env, &path).await["applied"], false);
+    assert!(!writable(&env, "line1.fast.output"));
+    let (status, body) = switch(&env, &path, true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["applied"], true);
+    assert!(writable(&env, "line1.fast.output"));
+}
+
+/// 作成では許可を選べる（省くと許可）。更新では変えられず、前の版の名前はどちらでも断る。
+#[tokio::test]
+async fn only_a_new_group_takes_the_permission_from_its_body() {
+    let env = test_env().await;
+    let (id, path) = group(&env).await;
+    let (_, current) = admin_get(
+        &env.router,
+        &format!("/api/collection-groups/{id}"),
+        &env.admin_token,
+    )
+    .await;
+    assert_eq!(current["writable"], true);
+    assert_eq!(current.get("defaultWritable"), None);
+    let body = |name: &str, extra: Value| {
+        let mut body = json!({"name": name, "plcConnectionId": current["plcConnectionId"],
+            "periodMs": 500});
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        body
+    };
+    let create = async |extra: Value| {
+        admin_post(
+            &env.router,
+            "/api/collection-groups",
+            &env.admin_token,
+            body("new", extra),
+        )
+        .await
+    };
+    let update = async |extra: Value| {
+        admin_put(
+            &env.router,
+            &format!("/api/collection-groups/{id}"),
+            &env.admin_token,
+            body("fast", extra),
+        )
+        .await
+    };
+    for old in ["defaultWritable", "default_writable"] {
+        for value in [json!(true), Value::Null] {
+            for (status, body) in [
+                create(json!({ old: value })).await,
+                update(json!({ old: value })).await,
+            ] {
+                assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+                let message = body["field_errors"][0]["message"].as_str().unwrap();
+                assert!(message.contains("write-permission"), "{message}");
+            }
+        }
+    }
+    assert_eq!(
+        create(json!({"writable": null})).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    for value in [true, false] {
+        let (status, body) = update(json!({ "writable": value })).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(body["field_errors"][0]["field"], "writable");
+    }
+    assert_eq!(stored(&env, id).await, (true, 100));
+
+    for (extra, expected) in [
+        (json!({"writable": false}), false),
+        (json!({"writable": true}), true),
+        (json!({}), true),
+    ] {
+        let (status, created) = create(extra).await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        assert_eq!(created["writable"], expected);
+        let path = format!("/api/collection-groups/{}", created["id"]);
+        admin_delete(&env.router, &path, &env.admin_token).await;
+    }
+
+    // 受入 12 の後半: 欄を省いた更新は、オフのまま。
+    assert_eq!(switch(&env, &path, false).await.0, StatusCode::OK);
+    let (status, updated) = update(json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["writable"], false);
+    assert_eq!(stored(&env, id).await, (false, 500));
+    assert!(!writable(&env, "line1.fast.output"));
+}
+
+/// 通常の更新と切り替えを同時に行っても、更新が読んだ古い許可で上書きしない。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_update_racing_with_the_switch_never_restores_the_permission() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = test_env_on_file_db(&dir.path().join("hub.sqlite3")).await;
+    let (id, path) = group(&env).await;
+    let url = format!("/api/collection-groups/{id}");
+    let (_, current) = admin_get(&env.router, &url, &env.admin_token).await;
+    for (round, period) in [200, 500, 1000, 2000, 5000, 10000, 60000, 100]
+        .into_iter()
+        .enumerate()
+    {
+        let on = round % 2 == 1;
+        let shown = show(&env, &path).await;
+        let update = json!({"name": "fast", "plcConnectionId": current["plcConnectionId"],
+            "periodMs": period});
+        let (saved, (status, body)) = tokio::join!(
+            admin_put(&env.router, &url, &env.admin_token, update),
+            put(
+                &env,
+                &path,
+                &env.admin_token,
+                shown["confirmation"].as_str(),
+                json!({ "writable": on })
+            )
+        );
+        assert_eq!(saved.0, StatusCode::OK, "{saved:?}");
+        // 更新が先に確定したら、確認した内容が変わっているので 409。読み直してやり直す。
+        if status == StatusCode::CONFLICT {
+            let (status, body) = switch(&env, &path, on).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        } else {
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+        assert_eq!(stored(&env, id).await, (on, period));
+        assert_eq!(writable(&env, "line1.fast.output"), on, "round {round}");
+    }
+}
+
+async fn start(env: &TestEnv) {
+    let (status, body) = admin_post(
+        &env.router,
+        "/api/collection/start",
+        &env.admin_token,
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// 受入 12: 周期の変更を反映待ちに積んだ後に専用の口でオフにしても、適用は通り、オフのまま。
+/// 切り替えは収集中・ロックダウンの後でも反映待ちに入らない。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acceptance_12_applying_a_queued_update_keeps_the_group_off() {
+    let env = test_env().await;
+    let (id, path) = group(&env).await;
+    let url = format!("/api/collection-groups/{id}");
+    let (_, current) = admin_get(&env.router, &url, &env.admin_token).await;
+    start(&env).await;
+    let queue = async |period: i64| {
+        let (status, body) = admin_put(
+            &env.router,
+            &url,
+            &env.admin_token,
+            json!({"name": "fast", "plcConnectionId": current["plcConnectionId"],
+                "periodMs": period}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(body["pending"]["payload"]["input"].get("writable"), None);
+        body["pending"]["id"].as_i64().unwrap()
+    };
+    let apply = async |pending: i64| {
+        admin_post(
+            &env.router,
+            &format!("/api/pending-changes/{pending}/apply"),
+            &env.admin_token,
+            json!({}),
+        )
+        .await
+    };
+    let pending = queue(500).await;
+    let (status, body) = switch(&env, &path, false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = apply(pending).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(stored(&env, id).await, (false, 500));
+    assert!(!writable(&env, "line1.fast.output"));
+
+    // 許可のほかが変わっていれば、今までどおり適用を断る。
+    let pending = queue(200).await;
+    sqlx::query("UPDATE collection_groups SET period_ms = 1000 WHERE id = ?")
+        .bind(id)
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(apply(pending).await.0, StatusCode::CONFLICT);
+    assert_eq!(stored(&env, id).await, (false, 1000));
+    env.manager.shutdown().await;
+}
+
+/// 受入 17: 前の版の形で積まれたグループの変更は適用されず、理由と共に一覧に残り、取り消せる。
+/// 入れ直しても適用されない。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acceptance_17_an_old_queued_group_change_is_refused_and_can_be_canceled() {
+    let env = test_env().await;
+    let (id, path) = group(&env).await;
+    assert_eq!(switch(&env, &path, false).await.0, StatusCode::OK);
+    let conn = env
+        .manager
+        .tag_map()
+        .get("line1.fast.output")
+        .unwrap()
+        .ids
+        .0;
+    let count = "SELECT count(*) FROM collection_groups";
+    let before: i64 = sqlx::query_scalar(count)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    for (source, payload) in [
+        (
+            "collection_groups.update",
+            json!({"id": id, "input": {"name": "fast", "plcConnectionId": conn,
+                "periodMs": 900, "enabled": true, "defaultWritable": true}}),
+        ),
+        // 前の版でも欄を省けたので、欄の有無では見分けない。
+        (
+            "collection_groups.create",
+            json!({"input": {"name": "old", "plcConnectionId": conn, "periodMs": 900}}),
+        ),
+    ] {
+        let pending: i64 = sqlx::query_scalar(
+            "INSERT INTO pending_changes (state, source, payload, base_configured_revision)
+             VALUES ('pending', ?, ?, 0) RETURNING id",
+        )
+        .bind(source)
+        .bind(payload.to_string())
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+        for again in [false, true] {
+            if again {
+                let (status, body) = admin_post(
+                    &env.router,
+                    &format!("/api/pending-changes/{pending}/requeue"),
+                    &env.admin_token,
+                    json!({}),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+            }
+            let (status, body) = admin_post(
+                &env.router,
+                &format!("/api/pending-changes/{pending}/apply"),
+                &env.admin_token,
+                json!({}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{body}");
+            assert_eq!(body["message"], crate::rest::OLD_GROUP_CHANGE_MESSAGE);
+        }
+        let row: (String, String) =
+            sqlx::query_as("SELECT state, failure_reason FROM pending_changes WHERE id = ?")
+                .bind(pending)
+                .fetch_one(&env.pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            row,
+            (
+                "failed".into(),
+                crate::rest::OLD_GROUP_CHANGE_MESSAGE.into()
+            )
+        );
+        let (status, body) = admin_post(
+            &env.router,
+            &format!("/api/pending-changes/{pending}/cancel"),
+            &env.admin_token,
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    assert_eq!(stored(&env, id).await, (false, 100));
+    let after: i64 = sqlx::query_scalar(count)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(before, after);
+}
+
+/// 前の版で積んだグループの削除は、許可（`defaultWritable`）を含む行の JSON を元の行として
+/// 持つ。行がそのままなら適用でき、変わっていれば今までどおり断る。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_group_delete_queued_by_the_previous_version_still_applies() {
+    let env = test_env().await;
+    let (id, _) = group(&env).await;
+    let row = banto_tags::CollectionGroupService::new(env.pool.clone())
+        .get(id)
+        .await
+        .unwrap();
+    // 前の版の struct の欄の順。
+    let old = |name: &str| {
+        format!(
+            r#"{{"id":{id},"name":"{name}","plcConnectionId":{},"periodMs":{},"enabled":true,"defaultWritable":true,"querySql":null}}"#,
+            row.plc_connection_id, row.period_ms
+        )
+    };
+    for (name, expected) in [
+        ("renamed", StatusCode::CONFLICT),
+        (row.name.as_str(), StatusCode::OK),
+    ] {
+        let pending: i64 = sqlx::query_scalar(
+            "INSERT INTO pending_changes
+             (state, source, payload, base_configured_revision, base_fingerprint)
+             VALUES ('pending', 'collection_groups.delete', ?, 0, ?) RETURNING id",
+        )
+        .bind(json!({ "id": id }).to_string())
+        .bind(old(name))
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+        let (status, body) = admin_post(
+            &env.router,
+            &format!("/api/pending-changes/{pending}/apply"),
+            &env.admin_token,
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, expected, "{name}: {body}");
+    }
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM collection_groups WHERE id = ?")
+        .bind(id)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+}

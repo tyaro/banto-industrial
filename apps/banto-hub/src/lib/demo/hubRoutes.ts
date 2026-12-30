@@ -25,6 +25,7 @@ import type { PendingChange } from '#lib/banto/pendingChangesAdmin.js';
 import type { AdminWriteTarget } from '#lib/banto/tagWrite.js';
 import type {
 	CollectionGroupInput,
+	CollectionGroupUpdate,
 	ParseAddressItem,
 	PlcConnectionInput,
 	PlcConnectionTestResult,
@@ -239,7 +240,11 @@ function writeTargetOf(registry: HubRegistry, tagId: number): AdminWriteTarget {
 				}
 			: null
 	};
-	const reason = !tag.writable ? 'not_writable' : !tag.enabled ? 'tag_disabled' : undefined;
+	const reason = !registry.tagWritable(tag)
+		? 'not_writable'
+		: !tag.enabled
+			? 'tag_disabled'
+			: undefined;
 	if (reason) return { ...base, writable: false, reason, target: '' };
 	return {
 		...base,
@@ -381,7 +386,7 @@ export function createHubRoutes(registry: HubRegistry = new HubRegistry()): Demo
 			method: 'PUT',
 			path: '/api/collection-groups/:id',
 			handle: guarded(async (req) =>
-				json(registry.updateGroup(idOf(req), await req.json<CollectionGroupInput>()))
+				json(registry.updateGroup(idOf(req), await req.json<CollectionGroupUpdate>()))
 			)
 		},
 		{

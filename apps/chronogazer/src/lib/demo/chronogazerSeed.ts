@@ -2,7 +2,7 @@
  * ChronoGazer の模擬の初期のデータ（設計 docs/demo-pages-design.md §3.3）: 模擬の PLC の接続
  * 2 本、収集グループ 2 つ、タグ 20 本（数値・bit）、表示グループ 2 つ。アドレスは見た目だけ。
  *
- * ChronoGazer の `Tag` は文字列型（`string`）を持たず、収集グループに `defaultWritable` も無い
+ * ChronoGazer の `Tag` は文字列型（`string`）を持たず、収集グループに `writable` も無い
  * （Hub との違い）。表示グループのペンは次の PR の `/monitor` で使う。
  */
 import { EMPTY_PEN_STYLE, type DisplayGroup, type Pen } from '#lib/banto/displayGroupsAdmin.js';

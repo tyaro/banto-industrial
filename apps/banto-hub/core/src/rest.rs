@@ -228,8 +228,9 @@ pub(crate) use crud::{
     LIVE_APPLY_RECOVERY_HINT,
 };
 use crud::{
-    default_payload_enabled, queue_pending_registry_change, redact_pending_change_for_response,
-    RegistryMutationError, RegistryMutationResult, TagRegistryState,
+    default_payload_enabled, group_change_base, queue_pending_registry_change,
+    redact_pending_change_for_response, RegistryMutationError, RegistryMutationResult,
+    TagRegistryState,
 };
 pub(crate) use drivers::driver_list;
 pub(crate) use plc_connections::{
@@ -253,6 +254,9 @@ mod diagnostics;
 mod drivers;
 mod tags;
 pub use collection_groups::CollectionGroupPayload;
+pub(crate) use collection_groups::{
+    queued_group_change, OLD_GROUP_CHANGE_MESSAGE, QUEUED_GROUP_FORM,
+};
 use tags::tag_registry_router;
 pub use tags::{
     BatchTagsDeleteRequest, BatchTagsRequest, BatchTagsUpdateRequest, TagBatchUpdatePayload,

@@ -6,6 +6,7 @@
 //! 親の `rest.rs` にある。どちらも `use super::{...}` で使う。外から使われるパス
 //! （`crate::rest::X`）は親の re-export で保つ。
 
+use crate::hub::group_write::{self, GroupWritePermission, SwitchError};
 use crate::hub::publication::{Activity, GroupPublication, RecentCount, Settings, RECENT_WINDOW};
 use std::sync::Arc;
 
@@ -62,18 +63,26 @@ use super::{
     RegistryMutationResult, Response, Serialize, State, StatusCode, TagRegistryState,
 };
 
-/// T19 S1-b（UX-34、docs/hub/banto-hub-t19-design.md §2）: a
-/// `CollectionGroupPayload` missing `defaultWritable` (an old client, or a
-/// create/update that never mentions it) keeps the same default as the
-/// column itself (`migrations/0012_collection_groups_add_default_writable
-/// .sql`'s `DEFAULT 1`, and `banto_tags::collection_group::
-/// group_writable_default`) - UX-34's overall "既定 ON" policy, mirrored the
-/// same way `default_plc_word_order` mirrors migration `0010`'s column
-/// default.
-fn default_group_writable() -> bool {
-    true
-}
+/// 未適用キューに積むグループの作成・更新の、今の形の番号（`payload.groupForm`）。
+///
+/// これが無い行は、グループの `defaultWritable` が「新しいタグの初期値」だった版で積まれた
+/// もの。同じ値の意味が違うので適用しない（docs/simple-tag-setup-design.md §4.4）。
+/// 入力の欄の有無では見分けない（更新の新しい形には許可の欄が無い）。
+pub(crate) const QUEUED_GROUP_FORM: i64 = 2;
 
+pub(crate) const OLD_GROUP_CHANGE_MESSAGE: &str =
+    "この変更は前の版の形で保存されたため適用できません。取り消して、もう一度変更してください。";
+
+const OLD_WRITABLE_KEY_MESSAGE: &str =
+    "defaultWritable はなくなりました。グループの書込みの許可は、作成では writable で指定し、\
+     作成した後は /api/collection-groups/{id}/write-permission で変えてください。";
+
+const WRITABLE_ON_UPDATE_MESSAGE: &str =
+    "グループの更新では書込みの許可を変えられません。writable を省いて送り、許可は \
+     /api/collection-groups/{id}/write-permission で変えてください。";
+
+/// REST・MCP のグループの作成・更新の本文。`writable`（書込みの許可）は作成でだけ指定できる。
+/// 使う前に [`Self::for_create`] か [`Self::for_update`] を通す。
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CollectionGroupPayload {
@@ -82,20 +91,69 @@ pub struct CollectionGroupPayload {
     pub period_ms: i64,
     #[serde(default = "default_payload_enabled")]
     pub enabled: bool,
-    /// T19 S1-b（UX-34）: このグループへ新規タグを登録するときの
-    /// `writable` チェックボックスの既定値。省略時は `default_group_writable`
-    /// （既定 ON、`banto_tags::collection_group::group_writable_default`と
-    /// 同じ既定値）。
-    #[serde(rename = "defaultWritable", default = "default_group_writable")]
-    pub writable: bool,
+    #[serde(
+        default,
+        deserialize_with = "given_bool",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub writable: Option<bool>,
+    /// 前の版の名前が（値によらず）あったか。黙って無視せずに断る。
+    #[serde(
+        default,
+        rename = "defaultWritable",
+        alias = "default_writable",
+        deserialize_with = "given",
+        skip_serializing
+    )]
+    old_writable: bool,
     /// 外部 DB 連携 S2（docs/hub/banto-hub-external-db-design.md §4.1・§4.2）:
     /// `protocol = "postgres"` の接続配下のグループが1周期ごとに実行する
     /// SELECT 文。`#[serde(default)]`（= `None`）なので、この列を知らない
-    /// 既存クライアントの PLC グループ payload は無変更で通る
-    /// （`defaultWritable`/`writable`/`tagKind` と同じ後方互換の扱い）。
+    /// 既存クライアントの PLC グループ payload は無変更で通る。
     /// 必須/禁止の2方向の検証は `banto_tags` 側の `validate_query_sql`。
     #[serde(default)]
     pub query_sql: Option<String>,
+}
+
+/// 欄があれば（`null` は断って）`Some`。
+fn given_bool<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<bool>, D::Error> {
+    bool::deserialize(value).map(Some)
+}
+
+/// 欄があれば、値によらず真。
+fn given<'de, D: serde::Deserializer<'de>>(value: D) -> Result<bool, D::Error> {
+    serde::de::IgnoredAny::deserialize(value).map(|_| true)
+}
+
+impl CollectionGroupPayload {
+    fn refuse(field: &str, message: &str) -> BantoError {
+        BantoError::Validation {
+            field_errors: vec![banto_core::FieldError {
+                field: field.into(),
+                message: message.into(),
+            }],
+        }
+    }
+
+    /// 作成の本文として確かめる。許可の省略は「許可する」。
+    pub(crate) fn for_create(mut self) -> Result<Self, BantoError> {
+        if self.old_writable {
+            return Err(Self::refuse("defaultWritable", OLD_WRITABLE_KEY_MESSAGE));
+        }
+        self.writable.get_or_insert(true);
+        Ok(self)
+    }
+
+    /// 更新の本文として確かめる。許可の欄があれば断る（省略すると今の値のまま）。
+    pub(crate) fn for_update(self) -> Result<Self, BantoError> {
+        if self.old_writable {
+            return Err(Self::refuse("defaultWritable", OLD_WRITABLE_KEY_MESSAGE));
+        }
+        if self.writable.is_some() {
+            return Err(Self::refuse("writable", WRITABLE_ON_UPDATE_MESSAGE));
+        }
+        Ok(self)
+    }
 }
 
 impl From<CollectionGroupPayload> for CollectionGroupInput {
@@ -105,15 +163,26 @@ impl From<CollectionGroupPayload> for CollectionGroupInput {
             plc_connection_id: payload.plc_connection_id,
             period_ms: payload.period_ms,
             enabled: payload.enabled,
-            // T19 S1-b: wired through - see `CollectionGroupPayload::
-            // writable`'s doc comment.
-            writable: payload.writable,
-            // 外部 DB 連携 S2: 同上 - `postgres` 接続配下のグループでは必須、
+            // 更新では使われない（`CollectionGroupService::update_tx` は今の値を保つ）。
+            writable: payload.writable.unwrap_or(true),
+            // 外部 DB 連携 S2: `postgres` 接続配下のグループでは必須、
             // それ以外では指定不可（`banto_tags` 側の `validate_query_sql`
             // が両方向を強制する）。
             query_sql: payload.query_sql,
         }
     }
+}
+
+/// 未適用キューに積む作成・更新の本文（[`QUEUED_GROUP_FORM`]）。`id` は更新だけ。
+pub(crate) fn queued_group_change(
+    id: Option<i64>,
+    input: &CollectionGroupPayload,
+) -> serde_json::Value {
+    let mut payload = json!({ "groupForm": QUEUED_GROUP_FORM, "input": input });
+    if let Some(id) = id {
+        payload["id"] = json!(id);
+    }
+    payload
 }
 
 pub(super) async fn collection_groups_list(
@@ -218,12 +287,13 @@ pub(super) async fn collection_groups_create(
         "/api/collection-groups",
     )
     .await?;
+    let input = input.for_create().map_err(ApiError)?;
     if let Some(status) = registry_change_should_queue(&state.controller, &state.local_admin) {
         return queue_pending_registry_change(
             &state,
             &headers,
             "collection_groups.create",
-            json!({ "input": input }),
+            queued_group_change(None, &input),
             status,
         )
         .await;
@@ -297,12 +367,13 @@ pub(super) async fn collection_groups_update(
         "/api/collection-groups/{id}",
     )
     .await?;
+    let input = input.for_update().map_err(ApiError)?;
     if let Some(status) = registry_change_should_queue(&state.controller, &state.local_admin) {
         return queue_pending_registry_change(
             &state,
             &headers,
             "collection_groups.update",
-            json!({ "id": id, "input": input }),
+            queued_group_change(Some(id), &input),
             status,
         )
         .await;
@@ -539,4 +610,98 @@ pub(super) async fn publication_put(
         sources.snapshot(&manager.publication_activity, opcua).await,
     )
     .into_response())
+}
+
+/// `GET /api/collection-groups/{id}/write-permission`: グループの書込みの許可と、切り替えると
+/// 可否が変わるタグ・書込みに使える公開中の経路（docs/simple-tag-setup-design.md §4.2）。
+pub(super) async fn write_permission_get(
+    State(state): State<TagRegistryState>,
+    Path(id): Path<i64>,
+) -> Result<Json<GroupWritePermission>, ApiError> {
+    Ok(Json(state.manager.group_write_permission(id).await?))
+}
+
+/// `PUT /api/collection-groups/{id}/write-permission`（本文 `{"writable": bool}`）。公開の設定と
+/// 同じく、反映待ちを通さず、収集を止めず、ロックダウンの後も使える。
+///
+/// `x-banto-expected-write-permission` に GET の `confirmation` を必ず付ける（無ければ 428、
+/// 違えば 409）。書けるタグが増える操作なので、確認を省けるようにはしない。
+pub(super) async fn write_permission_put(
+    State(state): State<TagRegistryState>,
+    Path(id): Path<i64>,
+    Extension(actor): Extension<AuditActor>,
+    headers: HeaderMap,
+    Json(request): Json<group_write::Request>,
+) -> Result<Response, ApiError> {
+    require_editor(
+        &state.auth,
+        &state.audit,
+        &headers,
+        "group_write_permission",
+        "PUT",
+        "/api/collection-groups/{id}/write-permission",
+    )
+    .await?;
+    let Some(expected) = headers.get("x-banto-expected-write-permission") else {
+        return Ok((
+            StatusCode::PRECONDITION_REQUIRED,
+            Json(json!({
+                "error": "confirmation_required",
+                "message": "書込みの許可を変える前に、今の内容を確認してください。",
+            })),
+        )
+            .into_response());
+    };
+    // 読めない値はどの確認とも合わないので 409 になる。
+    let expected = expected.to_str().unwrap_or_default().to_string();
+    let detached = state.manager.detached().clone();
+    let Some(task) = detached.spawn(async move {
+        let result = state
+            .manager
+            .replace_group_write_permission(id, request, &expected, &actor)
+            .await;
+        // 止めたままの失敗でも、書けるタグは変わっている。
+        if !matches!(result, Ok((_, false)) | Err(SwitchError::Banto(_))) {
+            state.controller.refresh_status();
+            let _ = state
+                .events
+                .send(banto_server::ServerEvent::ResourceChanged {
+                    resource: "collection_groups".into(),
+                });
+        }
+        if matches!(result, Err(SwitchError::NotApplied)) {
+            super::record_as(
+                &state.audit,
+                Some(&actor),
+                "rest",
+                "update",
+                "group_write_permission",
+                Some(&id.to_string()),
+                Some(json!({ "note": "確定できなかったため、このグループの書込みを止めた" })),
+                "failed",
+            )
+            .await;
+        }
+        result
+    }) else {
+        return Ok(super::shutting_down_response());
+    };
+    let result = task.await.map_err(|err| {
+        ApiError(BantoError::Other(format!(
+            "グループの書込みの許可の更新タスク: {err}"
+        )))
+    })?;
+    match result {
+        Ok((permission, _)) => Ok(Json(permission).into_response()),
+        Err(SwitchError::Banto(err)) => Err(ApiError(err)),
+        Err(SwitchError::NotApplied) => Ok((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "error": "write_permission_not_applied",
+                "message": "書込みの許可を反映できませんでした。このグループへの書込みを止めています。\
+                            今の内容を読み直して、もう一度許可を設定してください。",
+            })),
+        )
+            .into_response()),
+    }
 }

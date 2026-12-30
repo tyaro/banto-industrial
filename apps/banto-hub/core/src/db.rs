@@ -357,7 +357,7 @@ async fn init_db_on(
         pool.close().await;
         return Err(InitDbError::Upgrade(err));
     }
-    if let Err(err) = run_shared_migrations(&pool).await {
+    if let Err(err) = run_shared_migrations(&pool, registry.map(|r| &**r)).await {
         pool.close().await;
         return Err(err.into());
     }
@@ -428,7 +428,7 @@ pub(crate) async fn is_legacy_schema(pool: &SqlitePool) -> Result<Option<LegacyK
 
 async fn run_migrations(pool: &SqlitePool) -> Result<(), BantoError> {
     run_hub_migrations(pool).await?;
-    run_shared_migrations(pool).await
+    run_shared_migrations(pool, None).await
 }
 
 /// 起動前の照合と設計 §6.1 の 2-a の適用に共通の定義を使う。
@@ -448,13 +448,22 @@ async fn run_hub_migrations(pool: &SqlitePool) -> Result<(), BantoError> {
 }
 
 /// 設計 §6.1 の 2-c: 共有 crate の migrator（`banto_tags`・`banto_collect`）。
-async fn run_shared_migrations(pool: &SqlitePool) -> Result<(), BantoError> {
+async fn run_shared_migrations(
+    pool: &SqlitePool,
+    registry: Option<&banto_driver_api::DriverRegistry>,
+) -> Result<(), BantoError> {
     // I1: banto-tags owns its own migrations/ directory and is applied here,
     // right after this app's own schema. It records into its own
     // `_sqlx_migrations_banto_tags`, so it no longer collides with this
     // app's migrator.
     banto_tags::migrate(pool).await?;
     install_recovery_guards(pool)
+        .await
+        .map_err(banto_storage::storage_error)?;
+    // 上の監視は、一括適用の再反映待ちの間のグループの更新を止める。移行の前の DB に再反映待ちは
+    // 残っていない（`check_pending_bundle` が版の違う再反映待ちを先に断る）。もし残っていれば、
+    // ここで失敗して起動を止める。
+    crate::write_permission::migration::run(pool, registry)
         .await
         .map_err(banto_storage::storage_error)?;
     // 共有テーブルの作成後に登録。手動削除・親からの連鎖削除でも所有権を残さない。
@@ -697,7 +706,7 @@ mod tests {
             vec![
                 2, 3, 4, 5, 7, 8, 10, 12, 13, 14, 15, 17, 101, 102, 103, 104, 105, 106, 107, 108,
                 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124,
-                125, 126, 127, 128, 129, 130, 131
+                125, 126, 127, 128, 129, 130, 131, 132
             ]
         );
     }
@@ -831,7 +840,7 @@ mod tests {
             vec![
                 2, 3, 4, 5, 7, 8, 10, 12, 13, 14, 15, 17, 101, 102, 103, 104, 105, 106, 107, 108,
                 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124,
-                125, 126, 127, 128, 129, 130, 131
+                125, 126, 127, 128, 129, 130, 131, 132
             ]
         );
         let (pending_id, actor_uid): (Option<String>, Option<String>) =

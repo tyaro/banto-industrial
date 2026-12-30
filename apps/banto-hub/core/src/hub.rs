@@ -206,6 +206,7 @@
 //! に移った - このモジュールの doc 冒頭「broker セッションの削除同期
 //! （T7-2）」参照。
 
+pub(crate) mod group_write;
 pub mod publication;
 pub use publication::{Published, Route};
 
@@ -612,7 +613,7 @@ pub struct TagMap {
     visibility: Option<publication::Visibility>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct CatalogData {
     /// イベントの内部キー → 公開判定。イベントごとの全タグ走査を避ける。
     group_by_tag: HashMap<i64, i64>,
@@ -1046,6 +1047,9 @@ pub fn build_catalog_from(
 /// different (async-aware) lock.
 struct Inner {
     bundle_pending: bool,
+    /// 書込みの許可の切り替えを反映できず、書込みを止めたままのグループ
+    /// （`group_write` の doc）。
+    held_groups: HashMap<i64, group_write::HoldId>,
     map: Arc<TagMap>,
     publication: Arc<publication::Stops>,
     revision: u64,
@@ -1133,6 +1137,9 @@ pub struct CollectorManager {
     /// からしか触れず、`cargo build`（統合テスト・本番）には一切残らない。
     #[cfg(test)]
     fail_next_apply: std::sync::atomic::AtomicBool,
+    /// テスト専用: 次の書込みの許可の切り替えを、DB の確定の後で失敗させる（`group_write`）。
+    #[cfg(test)]
+    fail_next_permission: std::sync::atomic::AtomicU8,
     /// テスト専用（[`Self::fail_next_apply`] と同じ流儀）: 次の
     /// [`Self::apply_run`] をこのミリ秒だけ遅らせる。0 なら遅らせない。
     #[cfg(test)]
@@ -1304,6 +1311,10 @@ pub struct CollectorManager {
     pub(crate) publication_activity: publication::Activity,
     /// 公開変更で待機中の送信を取り消しても、生存信号の履歴はリセットしない。
     dispatch_epochs: HashMap<Route, Arc<std::sync::atomic::AtomicU64>>,
+    /// グループの書込みの許可の世代（`group_write`）。管理画面の書込みは確認済みの固定の一組へ
+    /// 送るので catalog の更新では取り消さないが、許可の切り替えの後に待機中のものを送らない
+    /// ように、この世代だけを照合する。
+    write_permission_epoch: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// #616: 同じ文面のシミュレーションの注意を、続けて出さない間隔（10 分）。永久には抑えない
@@ -1363,6 +1374,8 @@ impl CollectorManager {
             #[cfg(test)]
             fail_next_apply: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
+            fail_next_permission: std::sync::atomic::AtomicU8::new(0),
+            #[cfg(test)]
             delay_next_apply: std::sync::atomic::AtomicU64::new(0),
             pool,
             place: DataPlace::Path(data_dir),
@@ -1383,6 +1396,7 @@ impl CollectorManager {
             collector: AsyncMutex::new(None),
             inner: Mutex::new(Inner {
                 bundle_pending: false,
+                held_groups: HashMap::new(),
                 map: Arc::new(TagMap::empty()),
                 publication: Arc::default(),
                 revision: 0,
@@ -1405,11 +1419,13 @@ impl CollectorManager {
                 .into_iter()
                 .map(|route| (route, Arc::default()))
                 .collect(),
+            write_permission_epoch: Arc::default(),
         }
     }
 
     /// #1525: 適用済みの catalog・公開設定・送信待ちの検証用世代・生存信号の
     /// 状態用世代を一緒に取る。同一経路なら別グループの公開変更でも再試行とする。
+    /// `None`（管理画面）の検証用世代は、グループの書込みの許可の切り替えだけで進む。
     pub(crate) fn write_catalog(
         &self,
         route: Option<Route>,
@@ -1417,7 +1433,7 @@ impl CollectorManager {
         let inner = self.inner.lock().expect("hub state lock poisoned");
         let epoch = match route {
             Some(route) => &self.dispatch_epochs[&route],
-            None => &self.write_target_epoch,
+            None => &self.write_permission_epoch,
         };
         (
             inner.visible_map().project(&inner.publication, route),
@@ -1434,13 +1450,13 @@ impl CollectorManager {
     /// commit_catalog と同じ inner → server_store の順。retain の永続化はロック外。
     pub(crate) fn publish_internal_write(
         &self,
-        generation: Option<&banto_broker::WriteGeneration>,
+        generation: &banto_broker::WriteGeneration,
         key: &str,
         value: f64,
         now_ms: i64,
     ) -> bool {
         let _inner = self.inner.lock().expect("hub state lock poisoned");
-        if generation.is_some_and(|g| !g.is_current()) {
+        if !generation.is_current() {
             return false;
         }
         self.server_store()
@@ -2507,6 +2523,15 @@ impl CollectorManager {
             self.set_last_error(message.clone());
             message
         })?;
+        // 書込みの許可も同じ。呼び手の snapshot はこのロックの前に読んだものか、失敗した適用を
+        // 戻すための前の構成なので、その間の切り替え（`group_write`）を古い値で戻さない。
+        let snapshot = &group_write::with_current_permissions(&self.pool, snapshot)
+            .await
+            .map_err(|err| {
+                let message = format!("グループの書込みの許可を読めません: {err}");
+                self.set_last_error(message.clone());
+                message
+            })?;
         let prepared = self
             .prepare_catalog(snapshot, publication)
             .inspect_err(|message| self.set_last_error(message.clone()))?;
@@ -2598,6 +2623,7 @@ impl CollectorManager {
                 .observe_catalog(&inner.map, &new_map, self.clock.now_ms());
             warn_external_name_collisions(&inner.map, &new_map);
             inner.map = Arc::new(new_map);
+            inner.apply_held_groups();
             inner.publication = publication;
             inner.revision += 1;
             inner.last_error = None;

@@ -146,7 +146,7 @@ describe('HubRegistry（模擬の登録）', () => {
 			plcConnectionId: r.connections[0].id,
 			periodMs: 1000,
 			enabled: true,
-			defaultWritable: false
+			writable: false
 		});
 		const a = r.tags.find((t) => t.collectionGroupId === r.groups[0].id)!;
 		const b = r.createTag({ ...NEW_TAG, name: a.name, collectionGroupId: r.groups[1].id });
@@ -299,7 +299,7 @@ describe('/api/v1/stream の模擬', () => {
 		expect(rows[0].q).toBe('good');
 
 		// グループ。
-		const group = registry.groups[0];
+		const { writable: _writable, ...group } = registry.groups[0];
 		const inGroup = registry.tags.filter((t) => t.collectionGroupId === group.id).length;
 		from = peer.sent.length;
 		registry.updateGroup(group.id, { ...group, querySql: undefined, enabled: false });
@@ -471,7 +471,7 @@ describe('/api/tags/:id/write の模擬（#1280 PR2）', () => {
 		path: string,
 		body?: unknown
 	) => {
-		const pattern = path.replace(/\/\d+\//, '/:id/');
+		const pattern = path.replace(/\/\d+(?=\/|$)/, '/:id');
 		const route = routes.find((r) => r.method === method && r.path === pattern)!;
 		expect(route).toBeDefined();
 		return route.handle({
@@ -503,6 +503,24 @@ describe('/api/tags/:id/write の模擬（#1280 PR2）', () => {
 		).toThrow(DemoConflictError);
 		expect((await call(routes, 'PUT', path, { rest: false })).ok).toBe(false);
 		expect(await (await call(routes, 'GET', path)).json()).toMatchObject({ configured: next });
+	});
+
+	it('書き込みを許可しないグループのタグは書けず、グループの更新では許可を変えられない', async () => {
+		const registry = new HubRegistry();
+		const routes = createHubRoutes(registry);
+		const tag = registry.tags.find((t) => t.dataType === 'u16')!;
+		const group = registry.group(tag.collectionGroupId)!;
+		tag.writable = true;
+		group.writable = false;
+		const view = await (await call(routes, 'GET', `/api/tags/${tag.id}/write-target`)).json();
+		expect(view).toMatchObject({ writable: false, reason: 'not_writable' });
+		const { id, writable: _writable, querySql: _querySql, ...input } = group;
+		expect(registry.updateGroup(id, input).writable).toBe(false);
+		const res = await call(routes, 'PUT', `/api/collection-groups/${id}`, {
+			...input,
+			writable: true
+		});
+		expect(res.status).toBe(422);
 	});
 
 	it('書き込み不可のタグは理由を返し、書き込めるタグは ok で現在値に反映する', async () => {

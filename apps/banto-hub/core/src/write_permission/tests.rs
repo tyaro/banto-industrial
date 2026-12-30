@@ -6,14 +6,14 @@ use banto_driver_api::DriverEntry;
 use std::sync::Arc;
 use WriteCapability::{ReadOnly, Unknown, Writable};
 
-fn group() -> CollectionGroup {
+fn group(writable: bool) -> CollectionGroup {
     CollectionGroup {
         id: 1,
         name: "g".into(),
         plc_connection_id: 1,
         period_ms: 1_000,
         enabled: true,
-        writable: false,
+        writable,
         query_sql: None,
     }
 }
@@ -45,7 +45,7 @@ fn tag(tag_kind: &str, address: &str, data_type: &str, stored_writable: bool) ->
 }
 
 #[test]
-fn a_tag_is_writable_only_with_the_stored_flag_and_a_writable_kind() {
+fn acceptance_4_a_tag_needs_the_group_the_flag_and_a_writable_kind() {
     let registry = test_drivers().registry;
     for (protocol, kind, address, data_type, capability) in [
         ("slmp", "plc", "D100", "i16", Writable),
@@ -74,11 +74,13 @@ fn a_tag_is_writable_only_with_the_stored_flag_and_a_writable_kind() {
                 capability,
                 "{case}"
             );
-            assert_eq!(
-                effective_writable(&registry, &conn, &group(), &tag),
-                stored && capability == Writable,
-                "{case}"
-            );
+            for allowed in [true, false] {
+                assert_eq!(
+                    effective_writable(&registry, &conn, &group(allowed), &tag),
+                    allowed && stored && capability == Writable,
+                    "{case} group={allowed}"
+                );
+            }
         }
     }
 }
@@ -100,7 +102,7 @@ fn a_driver_without_the_write_capability_makes_a_writable_address_read_only() {
             capability
         );
         assert_eq!(
-            effective_writable(&registry, &conn, &group(), &tag_at("40001")),
+            effective_writable(&registry, &conn, &group(true), &tag_at("40001")),
             capability == Writable
         );
         assert_eq!(

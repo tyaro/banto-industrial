@@ -104,11 +104,11 @@ use crate::pending_changes::PendingChangesService;
 use crate::rest::{
     api_key_rejection_response, bearer_token, commit_catalog_and_notify,
     compute_pending_base_fingerprint, compute_status, parse_requested_value, preflight_transaction,
-    registry_before, run_plc_connection_test, unauthorized_response, validate_grpc_settings_body,
-    validate_mqtt_settings_request, validate_store_settings_request, CollectionGroupPayload,
-    CreateApiKeyRequest, GrpcSettingsBody, IssuedApiKeyResponse, MqttSettingsRequest,
-    MqttSettingsResponse, PlcConnectionPayload, PlcConnectionTestPayload, StoreSettingsRequest,
-    StoreSettingsResponse, TagPayload, TagSpaceState,
+    queued_group_change, registry_before, run_plc_connection_test, unauthorized_response,
+    validate_grpc_settings_body, validate_mqtt_settings_request, validate_store_settings_request,
+    CollectionGroupPayload, CreateApiKeyRequest, GrpcSettingsBody, IssuedApiKeyResponse,
+    MqttSettingsRequest, MqttSettingsResponse, PlcConnectionPayload, PlcConnectionTestPayload,
+    StoreSettingsRequest, StoreSettingsResponse, TagPayload, TagSpaceState,
 };
 use crate::sink::{SinkGroupInput, SinkGroupService, SinkStatusStore};
 
@@ -740,9 +740,9 @@ fn tool_registry() -> ToolRegistry<McpState, ApiKeyContext> {
                         "plcConnectionId": { "type": "integer", "description": "所属する接続の id。" },
                         "periodMs": { "type": "integer", "description": "収集周期(ミリ秒)。" },
                         "enabled": { "type": "boolean", "description": "既定値 true。" },
-                        "defaultWritable": {
+                        "writable": {
                             "type": "boolean",
-                            "description": "このグループへ新規登録するタグの writable 既定値。既定値 true。",
+                            "description": "グループの書込みの許可。false ならこのグループのタグはどれも書けない。既定値 true。作成した後はこのツールでは変えられない(管理画面で変える)。",
                         },
                         "querySql": {
                             "type": ["string", "null"],
@@ -758,7 +758,7 @@ fn tool_registry() -> ToolRegistry<McpState, ApiKeyContext> {
         .tool(
             json!({
                 "name": "update_group",
-                "description": "既存の収集グループを更新する(admin スコープ必須)。更新は全項目指定が必須(PUT 置換。省略項目は既定値で上書きされるため許可しない)。ロックダウン済みで収集中のときだけ直接反映せず、未適用キュー(pending queue)に保存する(ローカル管理中は収集中でも即時・無停止で反映する)。",
+                "description": "既存の収集グループを更新する(admin スコープ必須)。書込みの許可(writable)は変えられず、指定すると断る(今の値を保つ)。更新は全項目指定が必須(PUT 置換。省略項目は既定値で上書きされるため許可しない)。ロックダウン済みで収集中のときだけ直接反映せず、未適用キュー(pending queue)に保存する(ローカル管理中は収集中でも即時・無停止で反映する)。",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -767,10 +767,6 @@ fn tool_registry() -> ToolRegistry<McpState, ApiKeyContext> {
                         "plcConnectionId": { "type": "integer", "description": "所属する接続の id。" },
                         "periodMs": { "type": "integer", "description": "収集周期(ミリ秒)。" },
                         "enabled": { "type": "boolean", "description": "グループを有効にするか。" },
-                        "defaultWritable": {
-                            "type": "boolean",
-                            "description": "このグループへ新規登録するタグの writable 既定値。",
-                        },
                         "querySql": {
                             "type": ["string", "null"],
                             "description": "postgres 接続配下のグループが1周期ごとに実行する SELECT 文(1グループ = 1 SELECT = N タグ)。先頭が SELECT または WITH の単文のみ。PLC 接続配下のグループでは指定できない(null)。",
@@ -782,7 +778,6 @@ fn tool_registry() -> ToolRegistry<McpState, ApiKeyContext> {
                         "plcConnectionId",
                         "periodMs",
                         "enabled",
-                        "defaultWritable",
                         "querySql",
                     ],
                     "additionalProperties": false,
@@ -2273,13 +2268,12 @@ const UPDATE_CONNECTION_REQUIRED_FIELDS: [&str; 6] = [
 /// [`tool_update_group`]の必須キー一覧 - `CollectionGroupPayload`の
 /// wire フィールド（camelCase）全部 + `id`。inputSchema の
 /// `update_group.required`と同期させること。
-const UPDATE_GROUP_REQUIRED_FIELDS: [&str; 7] = [
+const UPDATE_GROUP_REQUIRED_FIELDS: [&str; 6] = [
     "id",
     "name",
     "plcConnectionId",
     "periodMs",
     "enabled",
-    "defaultWritable",
     // 外部 DB 連携 S2: PUT 置換の規約どおり「全項目必須 + null 許容」-
     // PLC グループでは `null` が正しい値、postgres グループでは `null` は
     // `banto_tags` 側の検証で「必須です」として弾かれる。
@@ -2566,11 +2560,15 @@ async fn tool_create_group(
     let arguments = arguments.ok_or_else(|| RpcError::invalid_params("arguments is required"))?;
     let input: CollectionGroupPayload = serde_json::from_value(arguments)
         .map_err(|err| RpcError::invalid_params(format!("グループの入力が不正です: {err}")))?;
+    let input = match input.for_create() {
+        Ok(input) => input,
+        Err(err) => return Ok(banto_error_tool_error(&err)),
+    };
 
     if crate::rest::registry_change_should_queue(&state.status.controller, &state.local_admin)
         .is_some()
     {
-        let payload = json!({ "input": input });
+        let payload = queued_group_change(None, &input);
         let base_fingerprint = compute_pending_base_fingerprint(
             &state.plc_connections,
             &state.collection_groups,
@@ -2694,11 +2692,15 @@ async fn tool_update_group(
         .ok_or_else(|| RpcError::invalid_params("arguments.id (integer) is required"))?;
     let input: CollectionGroupPayload = serde_json::from_value(arguments)
         .map_err(|err| RpcError::invalid_params(format!("グループの入力が不正です: {err}")))?;
+    let input = match input.for_update() {
+        Ok(input) => input,
+        Err(err) => return Ok(banto_error_tool_error(&err)),
+    };
 
     if crate::rest::registry_change_should_queue(&state.status.controller, &state.local_admin)
         .is_some()
     {
-        let payload = json!({ "id": id, "input": input });
+        let payload = queued_group_change(Some(id), &input);
         let base_fingerprint = compute_pending_base_fingerprint(
             &state.plc_connections,
             &state.collection_groups,

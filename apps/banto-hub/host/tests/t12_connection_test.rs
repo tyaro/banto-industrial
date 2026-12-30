@@ -2389,3 +2389,6 @@ async fn native_slmp_v_is_rejected_by_tag_rest_and_csv_style_batch() {
     assert_eq!(status, StatusCode::OK, "{body:?}");
     assert_eq!(body["address"], "M1", "{body:?}");
 }
+
+#[path = "t12_group_write_timing/mod.rs"]
+mod group_write_timing_test;

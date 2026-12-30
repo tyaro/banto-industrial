@@ -24,7 +24,7 @@ function group(id: number, name: string, plcConnectionId: number): CollectionGro
 		plcConnectionId,
 		periodMs: 1000,
 		enabled: true,
-		defaultWritable: true,
+		writable: true,
 		querySql: null
 	};
 }

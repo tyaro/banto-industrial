@@ -125,9 +125,11 @@ export function configPackagePushBridge(
 
 export interface ConfigPackageCollectionGroup extends Omit<
 	CollectionGroupInput,
-	'plcConnectionId'
+	'plcConnectionId' | 'writable'
 > {
 	plcConnectionName: string;
+	/** グループの書込みの許可。版 3 のキーは前の名前のまま。 */
+	defaultWritable: boolean;
 }
 
 /**
@@ -543,7 +545,9 @@ function sanitizeGroup(
 		plcConnectionName: connectionName,
 		periodMs: input.periodMs,
 		enabled: input.enabled,
-		defaultWritable: input.defaultWritable,
+		// 版 3 のファイルのキーは前の名前のまま（新しい版は画面と一緒に作る、
+		// docs/simple-tag-setup-design.md §7 の段 2）。
+		defaultWritable: input.writable,
 		// S3（docs/hub/banto-hub-external-db-design.md §4.1・§4.2）: `database`/
 		// `username`（S1）と同じ「postgres 以外では常に null → undefined」
 		// の変換（`CollectionGroupInput::querySql`は`string | undefined`）。

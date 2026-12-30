@@ -328,10 +328,6 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
-          "defaultWritable": {
-            "description": "このグループへ新規登録するタグの writable 既定値。既定値 true。",
-            "type": "boolean"
-          },
           "enabled": {
             "description": "既定値 true。",
             "type": "boolean"
@@ -354,6 +350,10 @@
               "string",
               "null"
             ]
+          },
+          "writable": {
+            "description": "グループの書込みの許可。false ならこのグループのタグはどれも書けない。既定値 true。作成した後はこのツールでは変えられない(管理画面で変える)。",
+            "type": "boolean"
           }
         },
         "required": [
@@ -366,14 +366,10 @@
       "name": "create_group"
     },
     {
-      "description": "既存の収集グループを更新する(admin スコープ必須)。更新は全項目指定が必須(PUT 置換。省略項目は既定値で上書きされるため許可しない)。ロックダウン済みで収集中のときだけ直接反映せず、未適用キュー(pending queue)に保存する(ローカル管理中は収集中でも即時・無停止で反映する)。",
+      "description": "既存の収集グループを更新する(admin スコープ必須)。書込みの許可(writable)は変えられず、指定すると断る(今の値を保つ)。更新は全項目指定が必須(PUT 置換。省略項目は既定値で上書きされるため許可しない)。ロックダウン済みで収集中のときだけ直接反映せず、未適用キュー(pending queue)に保存する(ローカル管理中は収集中でも即時・無停止で反映する)。",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
-          "defaultWritable": {
-            "description": "このグループへ新規登録するタグの writable 既定値。",
-            "type": "boolean"
-          },
           "enabled": {
             "description": "グループを有効にするか。",
             "type": "boolean"
@@ -408,7 +404,6 @@
           "plcConnectionId",
           "periodMs",
           "enabled",
-          "defaultWritable",
           "querySql"
         ],
         "type": "object"

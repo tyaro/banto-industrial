@@ -101,7 +101,7 @@ test.describe.serial('banto-hub DB Sink: sink group の作成・編集・状態�
 				plcConnectionId: plcConn.id,
 				periodMs: 1000,
 				enabled: true,
-				defaultWritable: true
+				writable: true
 			}
 		});
 		expect(groupRes.ok()).toBe(true);

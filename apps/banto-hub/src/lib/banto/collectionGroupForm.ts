@@ -29,7 +29,7 @@
  * 3回作成 → 3回とも `group1` が提案され全部衝突）。
  */
 import { nextSequentialName } from './sequentialName';
-import type { CollectionGroup, CollectionGroupInput } from './tagRegistryAdmin';
+import type { CollectionGroup, CollectionGroupUpdate } from './tagRegistryAdmin';
 
 /**
  * S3（docs/hub/banto-hub-external-db-design.md §4.2、2026-09-06 オーナー決定）:
@@ -80,12 +80,10 @@ export interface CollectionGroupFormState {
 	periodMs: string;
 	enabled: boolean;
 	/**
-	 * T19 S1-b（UX-34、2026-09-02 オーナー決定「グループ単位の既定値は
-	 * DB 列に持つ」）: このグループへ新規タグを登録するときの `writable`
-	 * チェックボックスの既定値。サーバー側 `CollectionGroup.defaultWritable`
-	 * と1対1（`periodMs`/`enabled` と同じ、単純なフォームフィールド）。
+	 * グループの書込みの許可（`CollectionGroup.writable`）。新規作成でだけ送る
+	 * （{@link formToGroupInput} は含めない）。編集では今の値を表示するだけ。
 	 */
-	defaultWritable: boolean;
+	writable: boolean;
 	/**
 	 * S3（docs/hub/banto-hub-external-db-design.md §4.1・§4.2）: `protocol ===
 	 * 'postgres'` 接続配下のグループが1周期ごとに実行する SELECT 文。
@@ -121,10 +119,8 @@ export function blankGroupForm(defaultPeriodMs: number): CollectionGroupFormStat
 		plcConnectionId: '',
 		periodMs: String(defaultPeriodMs),
 		enabled: true,
-		// T19 S1-b（UX-34 全体方針「既定 ON」）: 新規グループ自体の既定値
-		// も ON から始める（サーバー側の列既定値、`banto_tags::
-		// collection_group::group_writable_default` と揃える）。
-		defaultWritable: true,
+		// サーバー側の既定（`banto_tags::collection_group::group_writable_default`）と揃える。
+		writable: true,
 		// S3: 新規作成は接続を選ぶまで postgres かどうか決まらないため
 		// 空文字列から始める（`selectedIsDbSource`側で表示を出し分ける -
 		// `CollectionGroupDrawer.svelte`参照）。
@@ -139,13 +135,14 @@ export function groupToForm(g: CollectionGroup): CollectionGroupFormState {
 		plcConnectionId: String(g.plcConnectionId),
 		periodMs: String(g.periodMs),
 		enabled: g.enabled,
-		defaultWritable: g.defaultWritable,
+		writable: g.writable,
 		querySql: g.querySql ?? ''
 	};
 }
 
 /**
- * フォーム状態を API 入力（`CollectionGroupInput`）へ変換する。
+ * フォーム状態を、作成と更新に共通の API 入力へ変換する。書込みの許可（`writable`）は
+ * 更新では送れないので含めない（作成では呼び出し側が足す）。
  *
  * S3: `isDbSource`（選択中の PLC 接続が `protocol === 'postgres'` か）を
  * 明示的に渡す - このモジュールは「依存ゼロの純関数」方針
@@ -161,14 +158,13 @@ export function groupToForm(g: CollectionGroup): CollectionGroupFormState {
 export function formToGroupInput(
 	form: CollectionGroupFormState,
 	isDbSource: boolean
-): CollectionGroupInput {
+): CollectionGroupUpdate {
 	const trimmedSql = form.querySql.trim();
 	return {
 		name: form.name,
 		plcConnectionId: Number(form.plcConnectionId),
 		periodMs: Number(form.periodMs),
 		enabled: form.enabled,
-		defaultWritable: form.defaultWritable,
 		querySql: isDbSource && trimmedSql !== '' ? trimmedSql : undefined
 	};
 }
