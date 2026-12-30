@@ -90,6 +90,7 @@ POST /api/auth/login
 POST /api/auth/logout
 POST /api/collection-groups
 POST /api/collection-groups/{id}/describe
+POST /api/collection-groups/{id}/write-permission/clear-read-only
 POST /api/collection/mode
 POST /api/collection/reapply
 POST /api/collection/start

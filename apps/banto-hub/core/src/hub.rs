@@ -2527,7 +2527,7 @@ impl CollectorManager {
             self.set_last_error(message.clone());
             message
         })?;
-        // 書込みの許可も同じ。呼び手の snapshot はこのロックの前に読んだものか、失敗した適用を
+        // 書込みの許可とタグの印も同じ。呼び手の snapshot はこのロックの前に読んだものか、失敗した適用を
         // 戻すための前の構成なので、その間の切り替え（`group_write`）を古い値で戻さない。
         let snapshot = &group_write::with_current_permissions(&self.pool, snapshot)
             .await

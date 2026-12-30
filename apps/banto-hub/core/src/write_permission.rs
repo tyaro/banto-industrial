@@ -15,8 +15,8 @@
 //!   とする（設定の移行で区別が要る。設計 §4.4）。実効の可否では書けない。
 //!   番地が書ける領域でも、書込みの能力が無いドライバ（`capabilities.write` が偽。
 //!   読み取り専用の WASM など）のタグは読み取り専用。
-//! - グループの許可を見るのは [`effective_writable`] の 1 か所だけ。許可を切り替える口は
-//!   `crate::hub::group_write`、前の版の DB の値を決める移行は [`migration`]。
+//! - グループの許可を見るのは [`effective_writable`] の 1 か所だけ。許可を切り替える口と、
+//!   印（0 は「以前の設定で読み取り専用」）を外す口は `crate::hub::group_write`、前の版の DB の値を決める移行は [`migration`]。
 //! - ドライバのレジストリは起動の後に変わらないので、同じ行からは同じ答えになる。
 
 use banto_collect::RegistrySnapshot;

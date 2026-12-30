@@ -32,7 +32,29 @@ async fn put(
     expected: Option<&str>,
     body: Value,
 ) -> (StatusCode, Value) {
-    let mut request = HttpRequest::put(path)
+    send(env, HttpRequest::put(path), token, expected, body).await
+}
+
+/// 印を外す口。`path` は許可の口のパス。
+async fn clear(
+    env: &TestEnv,
+    path: &str,
+    token: &str,
+    expected: Option<&str>,
+    ids: &[i64],
+) -> (StatusCode, Value) {
+    let request = HttpRequest::post(format!("{path}/clear-read-only"));
+    send(env, request, token, expected, json!({ "tagIds": ids })).await
+}
+
+async fn send(
+    env: &TestEnv,
+    request: axum::http::request::Builder,
+    token: &str,
+    expected: Option<&str>,
+    body: Value,
+) -> (StatusCode, Value) {
+    let mut request = request
         .header("Authorization", format!("Bearer {token}"))
         .header(CLIENT_HEADER.0, CLIENT_HEADER.1)
         .header("content-type", "application/json");
@@ -131,6 +153,10 @@ async fn an_editor_switches_the_permission_after_confirming() {
         json!({
             "groupId": id, "writable": true, "applied": true, "tagCount": 3,
             "switchedTags": [{"id": output, "name": "output"}],
+            "readOnlyTags": [
+                {"id": tag_id(&env, "temp01").await, "name": "temp01"},
+                {"id": tag_id(&env, "temp02").await, "name": "temp02"},
+            ],
             "heartbeatTags": [], "writeRoutes": ["rest", "mcp"],
             "confirmation": shown["confirmation"],
         })
@@ -919,4 +945,211 @@ async fn an_omitted_writable_is_no_mark_on_create_and_keeps_the_mark_on_update()
         .unwrap();
     assert_eq!(stored, ("queued".to_string(), false));
     env.manager.shutdown().await;
+}
+
+/// 設計 §4.4: 収集中・ロックダウンの後に、確認した印だけを外せる。すぐ効き、反映待ちの適用・
+/// 失敗した適用の巻き戻し・収集の再起動の後も保つ。古い版のままのタグの保存は断られる。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clearing_a_read_only_mark_takes_effect_and_survives_later_changes() {
+    let env = test_env().await;
+    let (id, path) = group(&env).await;
+    let (temp01, temp02) = (tag_id(&env, "temp01").await, tag_id(&env, "temp02").await);
+    let url = format!("/api/tags/{temp01}");
+    let (_, opened) = admin_get(&env.router, &url, &env.admin_token).await;
+    start(&env).await;
+    let assert_kept = |step: &str| {
+        assert!(writable(&env, "line1.fast.temp01"), "{step}");
+        assert!(!writable(&env, "line1.fast.temp02"), "{step}");
+        assert!(writable(&env, "line1.fast.output"), "{step}");
+    };
+
+    let shown = show(&env, &path).await;
+    let confirmation = shown["confirmation"].as_str();
+    let token = env.admin_token.as_str();
+    let (status, _) = clear(&env, &path, &env.viewer_token, confirmation, &[temp01]).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, body) = clear(&env, &path, token, None, &[temp01]).await;
+    assert_eq!(status, StatusCode::PRECONDITION_REQUIRED, "{body}");
+    assert_eq!(show(&env, &path).await, shown);
+
+    let running = env.manager.running_revision();
+    // 重複した ID は 1 つと数える。
+    let (status, saved) = clear(&env, &path, token, confirmation, &[temp01, temp01]).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_kept("外した直後");
+    assert_eq!(env.manager.running_revision(), running);
+    assert_eq!(saved["applied"], true);
+    assert_eq!(
+        saved["readOnlyTags"],
+        json!([{"id": temp02, "name": "temp02"}])
+    );
+    assert_eq!(saved["switchedTags"].as_array().unwrap().len(), 2);
+    assert_eq!(show(&env, &path).await, saved);
+    assert_eq!(
+        clear(&env, &path, token, confirmation, &[temp02]).await.0,
+        StatusCode::CONFLICT
+    );
+    let all = json!({"opcua": true, "rest": true, "grpc": true, "mcp": true, "mqtt": true});
+    assert_eq!(
+        audits(&env).await,
+        [(
+            "testadmin".to_string(),
+            id.to_string(),
+            json!({
+                "before": {"writable": true, "writableTagCount": 1},
+                "after": {"writable": true, "writableTagCount": 2},
+                "clearedReadOnlyTags": [{"id": temp01, "name": "temp01"}],
+                "publication": all,
+            })
+        )]
+    );
+
+    let apply = async |body: Value| {
+        let (status, queued) = admin_put(&env.router, &url, token, body).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+        let pending = queued["pending"]["id"].as_i64().unwrap();
+        let path = format!("/api/pending-changes/{pending}/apply");
+        admin_post(&env.router, &path, token, json!({})).await
+    };
+    // 外す前に開いた編集の画面の保存は、印を戻さない。
+    let (status, body) = apply(edit_body(&opened, "stale")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["field_errors"][0]["field"], "expectedRevision");
+    assert_kept("古い版の保存の後");
+
+    let (_, current) = admin_get(&env.router, &url, token).await;
+    env.manager.fail_next_apply_for_test();
+    assert!(apply(edit_body(&current, "comment 1"))
+        .await
+        .0
+        .is_server_error());
+    assert_kept("失敗した適用の巻き戻しの後");
+    let (_, current) = admin_get(&env.router, &url, token).await;
+    assert_eq!(
+        apply(edit_body(&current, "comment 2")).await.0,
+        StatusCode::OK
+    );
+    assert_kept("別の変更の適用の後");
+    let (status, body) = admin_post(&env.router, "/api/collection/stop", token, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    start(&env).await;
+    assert_kept("収集の再起動の後");
+    env.manager.shutdown().await;
+}
+
+/// 編集の画面が送る形（開いたときの版と印を送り返す）で、説明だけを変える。
+fn edit_body(opened: &Value, comment: &str) -> Value {
+    json!({"name": opened["name"], "collectionGroupId": opened["collectionGroupId"],
+        "address": opened["address"], "dataType": opened["dataType"],
+        "writable": opened["writable"], "comment": comment,
+        "expectedRevision": opened["revision"]})
+}
+
+/// 一覧に出ないタグ（番地の種類で書けない・解釈できない・印が無い・別のグループ・知らない
+/// ID）が 1 つでもあれば、空の指定と同じく 422 で、何も変えない。
+#[tokio::test]
+async fn only_the_listed_read_only_tags_can_be_cleared() {
+    let env = test_env().await;
+    let (id, path) = group(&env).await;
+    let mut other = Vec::new();
+    for (name, address) in [("input", "30050"), ("broken", "40050")] {
+        let mut body = payload(name, id, address, "normal");
+        body["writable"] = json!(false);
+        let (status, reply) = admin_post(&env.router, "/api/tags", &env.admin_token, body).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        other.push(reply["id"].as_i64().unwrap());
+    }
+    sqlx::query("UPDATE tags SET address = 'bad' WHERE name = 'broken'")
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    for name in ["output", "press01"] {
+        other.push(tag_id(&env, name).await);
+    }
+    other.push(99_999);
+
+    let temp01 = tag_id(&env, "temp01").await;
+    let shown = show(&env, &path).await;
+    let names: Vec<_> = shown["readOnlyTags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tag| tag["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["temp01", "temp02"]);
+    let rows = tag_rows(&env).await;
+    let mut requests: Vec<Vec<i64>> = other.iter().map(|id| vec![temp01, *id]).collect();
+    requests.extend(other.iter().map(|id| vec![*id]));
+    requests.push(vec![]);
+    for ids in requests {
+        let (status, body) = clear(
+            &env,
+            &path,
+            &env.admin_token,
+            shown["confirmation"].as_str(),
+            &ids,
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{ids:?}: {body}");
+        assert_eq!(body["field_errors"][0]["field"], "tagIds", "{body}");
+    }
+    assert_eq!(show(&env, &path).await, shown);
+    assert_eq!(tag_rows(&env).await, rows);
+    assert_eq!(audits(&env).await, []);
+    assert!(!writable(&env, "line1.fast.temp01"));
+}
+
+/// 確認の後に、印のあるタグの番地・名前・印が変わったら 409 で、何も保存しない。
+#[tokio::test]
+async fn a_change_after_the_confirmation_keeps_the_read_only_marks() {
+    let env = test_env().await;
+    let (_, path) = group(&env).await;
+    let (temp01, temp02) = (tag_id(&env, "temp01").await, tag_id(&env, "temp02").await);
+    for change in [
+        "UPDATE tags SET address = '40077' WHERE name = 'temp01'",
+        "UPDATE tags SET name = 'temp03' WHERE name = 'temp01'",
+        "UPDATE tags SET address = '30077' WHERE name = 'temp03'",
+        "UPDATE tags SET writable = 1 WHERE name = 'temp03'",
+    ] {
+        let shown = show(&env, &path).await;
+        sqlx::query(change).execute(&env.pool).await.unwrap();
+        let (status, body) = clear(
+            &env,
+            &path,
+            &env.admin_token,
+            shown["confirmation"].as_str(),
+            &[temp02],
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{change}: {body}");
+    }
+    let marks: Vec<(i64, bool)> =
+        sqlx::query_as("SELECT id, writable FROM tags WHERE id IN (?, ?) ORDER BY id")
+            .bind(temp01)
+            .bind(temp02)
+            .fetch_all(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(marks, [(temp01, true), (temp02, false)]);
+    assert_eq!(audits(&env).await, []);
+}
+
+/// 許可していないグループでも印は外せるが、許可するまで書けない。
+#[tokio::test]
+async fn a_cleared_tag_in_a_denied_group_is_writable_only_after_the_switch() {
+    let env = test_env().await;
+    let (_, path) = group(&env).await;
+    let temp01 = tag_id(&env, "temp01").await;
+    let (_, off) = switch(&env, &path, false).await;
+    assert_eq!(off["readOnlyTags"].as_array().unwrap().len(), 2);
+    let confirmation = off["confirmation"].as_str();
+    let (status, body) = clear(&env, &path, &env.admin_token, confirmation, &[temp01]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["writable"], false);
+    assert_eq!(body["switchedTags"].as_array().unwrap().len(), 2, "{body}");
+    assert_eq!(show(&env, &path).await, body);
+    assert!(!writable(&env, "line1.fast.temp01"));
+    assert_eq!(switch(&env, &path, true).await.0, StatusCode::OK);
+    assert!(writable(&env, "line1.fast.temp01"));
+    assert!(!writable(&env, "line1.fast.temp02"));
 }

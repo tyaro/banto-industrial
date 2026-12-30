@@ -20,11 +20,15 @@
 //!   決めて成功したとき**（DB と同じ値への PUT でもよい。監査に残る）と、Hub を起動し直した
 //!   とき（DB の値で始まる）。止める前に読んだ確認の値では解けない。GET の `applied` が偽なら、この状態か反映の途中。
 //!   停止の識別に使う乱数を取れなかったときは、取り直せるまで PUT を断る（[`HoldId`]）。
+//!
+//! 「以前の設定で読み取り専用」の印（`tags.writable` が 0。§4.4）を外す操作も、同じ確認の値・
+//! 同じ反映の道を通る（[`CollectorManager::clear_read_only`]）。印を付ける操作は、この口には無い。
+//! 止めたままのグループは、許可を決め直すまで外せない。
 
 use super::publication::{Route, Settings};
 use super::CollectorManager;
 use crate::audit::{record_on_sqlite, AuditActor, AuditEntry};
-use crate::write_permission::effective_writable;
+use crate::write_permission::{effective_writable, write_capability, WriteCapability};
 use banto_collect::RegistrySnapshot;
 use banto_core::{BantoError, FieldError};
 use banto_storage::storage_error;
@@ -39,7 +43,7 @@ use std::sync::Arc;
 /// 書込みを受ける外の経路。OPC UA と MQTT は読取りだけ。
 const WRITE_ROUTES: [Route; 3] = [Route::Rest, Route::Grpc, Route::Mcp];
 
-/// 切り替えで可否が変わるタグ。
+/// 切り替えで可否が変わるタグ、または印のあるタグ。
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct SwitchedTag {
     id: i64,
@@ -57,6 +61,9 @@ pub(crate) struct GroupWritePermission {
     tag_count: usize,
     /// 切り替えると書けるようになる（今が許可なら、書けなくなる）タグ。
     switched_tags: Vec<SwitchedTag>,
+    /// 「以前の設定で読み取り専用」の印があるタグ。印を外してもグループの許可が無ければ
+    /// 書けない。番地などの種類で書けないタグと、番地を解釈できないタグは入れない。
+    read_only_tags: Vec<SwitchedTag>,
     /// 生存信号のタグの名前。1 つでもあれば許可を外せない。
     heartbeat_tags: Vec<String>,
     /// このグループを公開している、書込みを受ける経路。
@@ -69,6 +76,19 @@ pub(crate) struct GroupWritePermission {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Request {
     writable: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ClearRequest {
+    tag_ids: HashSet<i64>,
+}
+
+/// 専用の口での変更。
+#[derive(Debug)]
+pub(crate) enum Change {
+    Permission(Request),
+    ClearReadOnly(ClearRequest),
 }
 
 #[derive(Debug)]
@@ -85,6 +105,14 @@ impl From<BantoError> for SwitchError {
     }
 }
 
+fn conflict(message: &str) -> SwitchError {
+    BantoError::Conflict {
+        message: message.into(),
+        current: None,
+    }
+    .into()
+}
+
 /// 1 回の停止の識別。catalog の版は Hub の起動ごとに 0 から始まるので、乱数も合わせて、前の
 /// 起動の停止とも重ならないようにする（前の停止で読んだ確認の値で、今の停止を解かせない）。
 ///
@@ -97,6 +125,8 @@ struct Row {
     tag: SwitchedTag,
     now: bool,
     switched: bool,
+    /// 書ける種類なのに、印があって書けない。
+    read_only: bool,
 }
 
 /// 1 つの取引で読んだグループの内容。
@@ -106,8 +136,8 @@ struct State {
     rows: Vec<Row>,
     heartbeats: Vec<String>,
     stops: Vec<Route>,
-    /// グループ・接続・タグの行の中身（許可を除く。許可は `writable`）。確認の値にだけ使う。
-    content: Vec<u8>,
+    /// グループ（許可は偽にそろえる。許可は `writable`）・接続・タグの行。確認の値にだけ使う。
+    content: (CollectionGroup, PlcConnection, Vec<Tag>),
     /// 止めたままなら、その停止の識別（`Inner::held_groups`）。
     held: Option<HoldId>,
 }
@@ -154,22 +184,23 @@ impl State {
             writable: false,
             ..group.clone()
         };
-        let content =
-            serde_json::to_vec(&(&unswitched, &owner, &tags)).expect("registry rows serialize");
         let mut heartbeats = Vec::new();
         let rows = tags
-            .into_iter()
+            .iter()
             .map(|tag| {
                 if tag.write_kind == banto_tags::WRITE_KIND_HEARTBEAT {
                     heartbeats.push(tag.name.clone());
                 }
                 Row {
-                    // 許可の無い側は番地を解釈しないので、1 つのタグの解釈は 1 回。
-                    now: effective_writable(registry, &owner, &group, &tag),
-                    switched: effective_writable(registry, &owner, &opposite, &tag),
+                    // 許可の無い側と、印のあるタグの可否は番地を解釈しないので、1 つのタグの
+                    // 解釈は 1 回。
+                    now: effective_writable(registry, &owner, &group, tag),
+                    switched: effective_writable(registry, &owner, &opposite, tag),
+                    read_only: !tag.stored_writable
+                        && write_capability(registry, &owner, tag) == WriteCapability::Writable,
                     tag: SwitchedTag {
                         id: tag.id,
-                        name: tag.name,
+                        name: tag.name.clone(),
                     },
                 }
             })
@@ -189,7 +220,7 @@ impl State {
             .into_iter()
             .filter(|route| stops.remove(route))
             .collect(),
-            content,
+            content: (unswitched, owner, tags),
             held: None,
         })
     }
@@ -198,6 +229,19 @@ impl State {
         self.writable = !self.writable;
         for row in &mut self.rows {
             std::mem::swap(&mut row.now, &mut row.switched);
+        }
+    }
+
+    /// 印を外した後の内容にする（DB の行の版も 1 つ進む）。
+    fn clear_read_only(&mut self, ids: &HashSet<i64>) {
+        for row in self.rows.iter_mut().filter(|r| ids.contains(&r.tag.id)) {
+            row.read_only = false;
+            row.now = self.writable;
+            row.switched = !self.writable;
+        }
+        for tag in self.content.2.iter_mut().filter(|t| ids.contains(&t.id)) {
+            tag.stored_writable = true;
+            tag.revision += 1;
         }
     }
 
@@ -216,12 +260,12 @@ impl State {
         let tags: Vec<_> = self
             .rows
             .iter()
-            .map(|row| (row.tag.id, row.now, row.switched))
+            .map(|row| (row.tag.id, row.now, row.switched, row.read_only))
             .collect();
-        let bytes = serde_json::to_vec(&(self.writable, &self.stops, self.held, tags))
-            .expect("ids, flags and routes serialize");
+        let bytes =
+            serde_json::to_vec(&(&self.content, self.writable, &self.stops, self.held, tags))
+                .expect("registry rows, flags and routes serialize");
         let mut hash = Sha256::new();
-        hash.update(&self.content);
         hash.update(&bytes);
         hex::encode(hash.finalize())
     }
@@ -238,6 +282,12 @@ impl State {
                 .filter(|row| row.now != row.switched)
                 .map(|row| row.tag.clone())
                 .collect(),
+            read_only_tags: self
+                .rows
+                .iter()
+                .filter(|row| row.read_only)
+                .map(|row| row.tag.clone())
+                .collect(),
             heartbeat_tags: self.heartbeats.clone(),
             write_routes: WRITE_ROUTES
                 .into_iter()
@@ -248,25 +298,44 @@ impl State {
     }
 }
 
-/// `snapshot` のグループの許可を、DB の今の値にしたもの。DB から消えたグループは不可。
-/// 呼び手は `rebuild_lock` を握っている。
+/// `snapshot` のグループの許可とタグの印を、DB の今の値にしたもの。DB から消えたグループと
+/// タグは不可。呼び手は `rebuild_lock` を握っている。
 pub(super) async fn with_current_permissions<'a>(
     pool: &sqlx::SqlitePool,
     snapshot: &'a RegistrySnapshot,
 ) -> Result<Cow<'a, RegistrySnapshot>, sqlx::Error> {
-    let current: HashMap<i64, bool> =
+    let mut tx = pool.begin().await?;
+    let groups: HashMap<i64, bool> =
         sqlx::query_as::<_, (i64, bool)>("SELECT id, writable FROM collection_groups")
-            .fetch_all(pool)
+            .fetch_all(&mut *tx)
             .await?
             .into_iter()
             .collect();
-    let now = |group: &CollectionGroup| current.get(&group.id).copied().unwrap_or(false);
-    if snapshot.groups.iter().all(|g| g.writable == now(g)) {
+    let tags: HashMap<i64, bool> =
+        sqlx::query_as::<_, (i64, bool)>("SELECT id, writable FROM tags")
+            .fetch_all(&mut *tx)
+            .await?
+            .into_iter()
+            .collect();
+    tx.commit().await?;
+    let now = |rows: &HashMap<i64, bool>, id: i64| rows.get(&id).copied().unwrap_or(false);
+    if snapshot
+        .groups
+        .iter()
+        .all(|g| g.writable == now(&groups, g.id))
+        && snapshot
+            .tags
+            .iter()
+            .all(|t| t.stored_writable == now(&tags, t.id))
+    {
         return Ok(Cow::Borrowed(snapshot));
     }
     let mut snapshot = snapshot.clone();
     for group in &mut snapshot.groups {
-        group.writable = now(group);
+        group.writable = now(&groups, group.id);
+    }
+    for tag in &mut snapshot.tags {
+        tag.stored_writable = now(&tags, tag.id);
     }
     Ok(Cow::Owned(snapshot))
 }
@@ -394,6 +463,41 @@ impl CollectorManager {
         Ok(state.view(self.write_permission_applied(&state)))
     }
 
+    /// 専用の口での変更。引数と戻り値は [`Self::replace_group_write_permission`] と同じ。
+    pub(crate) async fn change_group_write(
+        &self,
+        id: i64,
+        change: Change,
+        expected: &str,
+        actor: &AuditActor,
+    ) -> Result<(GroupWritePermission, bool), SwitchError> {
+        match change {
+            Change::Permission(request) => {
+                self.replace_group_write_permission(id, request, expected, actor)
+                    .await
+            }
+            Change::ClearReadOnly(request) => self
+                .clear_read_only(id, &request.tag_ids, expected, actor)
+                .await
+                .map(|permission| (permission, true)),
+        }
+    }
+
+    /// 確認した内容（`expected`）のグループを、変更のために読む。`rebuild_lock` を握って呼ぶ。
+    async fn read_confirmed(
+        &self,
+        tx: &mut sqlx::SqliteConnection,
+        id: i64,
+        expected: &str,
+    ) -> Result<State, SwitchError> {
+        let mut state = State::read(tx, self.registry(), id).await?;
+        state.held = self.held_at(id);
+        if state.confirmation() != expected {
+            return Err(conflict("書込みの許可か、対象のタグ・公開の設定が変わりました。最新の内容を確認してからやり直してください。"));
+        }
+        Ok(state)
+    }
+
     /// 許可を `request` にする。`expected` は確認のときの [`GroupWritePermission`] の
     /// `confirmation`。戻り値の 2 つ目は、DB か稼働中の可否を変えたか。
     /// 呼び手は切断されても処理が続くように DetachedTasks で実行する。
@@ -410,21 +514,9 @@ impl CollectorManager {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(storage_error)?;
-        let mut state = State::read(&mut tx, self.registry(), id).await?;
-        state.held = self.held_at(id);
-        if state.confirmation() != expected {
-            return Err(BantoError::Conflict {
-                message: "書込みの許可か、対象のタグ・公開の設定が変わりました。最新の内容を確認してからやり直してください。".into(),
-                current: None,
-            }
-            .into());
-        }
+        let mut state = self.read_confirmed(&mut tx, id, expected).await?;
         if matches!(state.held, Some((_, None))) {
-            return Err(BantoError::Conflict {
-                message: "停止の確認に使う値を作れないため、まだ解除できません。最新の内容を確認してからやり直してください。続くときは Hub を起動し直してください。".into(),
-                current: None,
-            }
-            .into());
+            return Err(conflict("停止の確認に使う値を作れないため、まだ解除できません。最新の内容を確認してからやり直してください。続くときは Hub を起動し直してください。"));
         }
         if state.writable == request.writable {
             // DB はもう同じ値。止めたままのグループなら、監査を残して DB の値に戻す。
@@ -479,6 +571,71 @@ impl CollectorManager {
         Ok((state.view(true), true))
     }
 
+    /// `ids` のタグの「以前の設定で読み取り専用」の印を外す。1 つでも対象でなければ何も
+    /// 変えない。タグの行の版も進めるので、開いたままの編集の画面からの保存は断られる。
+    async fn clear_read_only(
+        &self,
+        id: i64,
+        ids: &HashSet<i64>,
+        expected: &str,
+        actor: &AuditActor,
+    ) -> Result<GroupWritePermission, SwitchError> {
+        let _guard = self.rebuild_lock.lock().await;
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(storage_error)?;
+        let mut state = self.read_confirmed(&mut tx, id, expected).await?;
+        if state.held.is_some() {
+            return Err(conflict(
+                "このグループの書込みを止めています。先に書込みの許可を設定し直してください。",
+            ));
+        }
+        let cleared: Vec<SwitchedTag> = state
+            .rows
+            .iter()
+            .filter(|row| row.read_only && ids.contains(&row.tag.id))
+            .map(|row| row.tag.clone())
+            .collect();
+        if ids.is_empty() || cleared.len() != ids.len() {
+            return Err(BantoError::Validation {
+                field_errors: vec![FieldError {
+                    field: "tagIds".into(),
+                    message: if ids.is_empty() {
+                        "タグを 1 つ以上指定してください。"
+                    } else {
+                        "「以前の設定で読み取り専用」でないタグ、番地などの種類で書けないタグ、またはこのグループに無いタグが含まれています。どのタグも変えていません。"
+                    }
+                    .into(),
+                }],
+            }
+            .into());
+        }
+        sqlx::query(
+            "UPDATE tags SET writable = 1, revision = revision + 1
+             WHERE id IN (SELECT value FROM json_each(?))",
+        )
+        .bind(serde_json::to_string(ids).expect("ids serialize"))
+        .execute(&mut *tx)
+        .await
+        .map_err(storage_error)?;
+        let before = state.writable_tags().len();
+        state.clear_read_only(ids);
+        let detail = serde_json::json!({
+            "before": { "writable": state.writable, "writableTagCount": before },
+            "after": {
+                "writable": state.writable,
+                "writableTagCount": state.writable_tags().len(),
+            },
+            "clearedReadOnlyTags": cleared,
+            "publication": Settings::from_stops(&state.stops.iter().copied().collect()),
+        });
+        self.commit_and_publish(tx, &mut state, detail, actor)
+            .await?;
+        Ok(state.view(true))
+    }
+
     /// 監査を同じ取引で書いて確定し、`state` の可否を反映する。確定の失敗では止める。
     async fn commit_and_publish(
         &self,
@@ -530,6 +687,23 @@ impl CollectorManager {
         self.replace_group_write_permission(
             id,
             Request { writable },
+            &shown.confirmation,
+            &AuditActor::account("testadmin", 1, None, "admin"),
+        )
+        .await
+    }
+
+    /// 今の内容を確認して、タグの印を外す（試験だけ）。
+    #[cfg(test)]
+    pub(crate) async fn clear_read_only_for_test(
+        &self,
+        id: i64,
+        tag: i64,
+    ) -> Result<GroupWritePermission, SwitchError> {
+        let shown = self.group_write_permission(id).await?;
+        self.clear_read_only(
+            id,
+            &HashSet::from([tag]),
             &shown.confirmation,
             &AuditActor::account("testadmin", 1, None, "admin"),
         )

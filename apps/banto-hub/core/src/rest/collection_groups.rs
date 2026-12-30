@@ -6,7 +6,7 @@
 //! 親の `rest.rs` にある。どちらも `use super::{...}` で使う。外から使われるパス
 //! （`crate::rest::X`）は親の re-export で保つ。
 
-use crate::hub::group_write::{self, GroupWritePermission, SwitchError};
+use crate::hub::group_write::{self, Change, GroupWritePermission, SwitchError};
 use crate::hub::publication::{Activity, GroupPublication, RecentCount, Settings, RECENT_WINDOW};
 use std::sync::Arc;
 
@@ -633,13 +633,44 @@ pub(super) async fn write_permission_put(
     headers: HeaderMap,
     Json(request): Json<group_write::Request>,
 ) -> Result<Response, ApiError> {
+    let route = ("PUT", "/api/collection-groups/{id}/write-permission");
+    let change = Change::Permission(request);
+    change_write_permission(state, id, actor, &headers, route, change).await
+}
+
+/// `POST /api/collection-groups/{id}/write-permission/clear-read-only`（本文
+/// `{"tagIds": [...]}`）。GET の `readOnlyTags` の印を外す（docs/simple-tag-setup-design.md
+/// §4.4）。確認のヘッダ・効き方・応答は [`write_permission_put`] と同じ。
+pub(super) async fn clear_read_only_post(
+    State(state): State<TagRegistryState>,
+    Path(id): Path<i64>,
+    Extension(actor): Extension<AuditActor>,
+    headers: HeaderMap,
+    Json(request): Json<group_write::ClearRequest>,
+) -> Result<Response, ApiError> {
+    let route = (
+        "POST",
+        "/api/collection-groups/{id}/write-permission/clear-read-only",
+    );
+    let change = Change::ClearReadOnly(request);
+    change_write_permission(state, id, actor, &headers, route, change).await
+}
+
+async fn change_write_permission(
+    state: TagRegistryState,
+    id: i64,
+    actor: AuditActor,
+    headers: &HeaderMap,
+    (method, path): (&str, &str),
+    change: Change,
+) -> Result<Response, ApiError> {
     require_editor(
         &state.auth,
         &state.audit,
-        &headers,
+        headers,
         "group_write_permission",
-        "PUT",
-        "/api/collection-groups/{id}/write-permission",
+        method,
+        path,
     )
     .await?;
     let Some(expected) = headers.get("x-banto-expected-write-permission") else {
@@ -654,20 +685,27 @@ pub(super) async fn write_permission_put(
     };
     // 読めない値はどの確認とも合わないので 409 になる。
     let expected = expected.to_str().unwrap_or_default().to_string();
+    // 印を外すと、タグの行も変わる。
+    let changed: &'static [&'static str] = match &change {
+        Change::Permission(_) => &["collection_groups"],
+        Change::ClearReadOnly(_) => &["collection_groups", "tags"],
+    };
     let detached = state.manager.detached().clone();
     let Some(task) = detached.spawn(async move {
         let result = state
             .manager
-            .replace_group_write_permission(id, request, &expected, &actor)
+            .change_group_write(id, change, &expected, &actor)
             .await;
         // 止めたままの失敗でも、書けるタグは変わっている。
         if !matches!(result, Ok((_, false)) | Err(SwitchError::Banto(_))) {
             state.controller.refresh_status();
-            let _ = state
-                .events
-                .send(banto_server::ServerEvent::ResourceChanged {
-                    resource: "collection_groups".into(),
-                });
+            for resource in changed {
+                let _ = state
+                    .events
+                    .send(banto_server::ServerEvent::ResourceChanged {
+                        resource: (*resource).into(),
+                    });
+            }
         }
         if matches!(result, Err(SwitchError::NotApplied)) {
             super::record_as(

@@ -20,6 +20,7 @@ banto-industrial のリリースノート。日付は JST。バージョンは [
 追加
 
 - 収集グループの書込みの許可を切り替える口 `GET`・`PUT /api/collection-groups/{id}/write-permission` を足しました（編集者以上。[使い方](docs/hub/hub-access-simplification-design.md#57-グループの書込みの許可)）。反映待ちを通さず、収集を止めずにすぐ効き、受け付けて待っている書込みも送りません。`GET` は、切り替えると可否が変わるタグと、書込みに使える公開中の経路を返します。生存信号のタグがあるグループは止められません。
+- 前の版で「書込み不可」にしていたタグを、グループの許可に合わせる口 `POST /api/collection-groups/{id}/write-permission/clear-read-only` を足しました（編集者以上。[使い方](docs/hub/hub-access-simplification-design.md#57-グループの書込みの許可)）。対象は `GET` の `readOnlyTags` に出ます。収集を止めずにすぐ効きます。画面はまだありません。
 
 変更
 

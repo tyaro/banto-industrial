@@ -533,3 +533,93 @@ async fn setting_the_same_value_changes_nothing() {
     outcome.result.unwrap();
     assert_eq!(env.manager.revision(), revision);
 }
+
+/// `tags` に「以前の設定で読み取り専用」の印を付けて反映する。
+async fn mark(env: &Env, tags: &[&str]) {
+    for tag in tags {
+        env.sql(&format!(
+            "UPDATE tags SET writable = 0 WHERE id = {}",
+            ids(env, tag).1
+        ))
+        .await;
+    }
+    env.commit().await;
+}
+
+/// 設計 §4.4: 印を外すと、応答の直後の書込みが届く。外していないタグは断る。外す前・印を
+/// 付ける前に読んだ構成を後から反映しても、可否は DB の今の値のまま。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cleared_tag_is_written_at_once_and_an_older_snapshot_changes_nothing() {
+    let env = env().await;
+    let load = async || {
+        banto_collect::RegistrySnapshot::load(&env.pool)
+            .await
+            .unwrap()
+    };
+    let refused = async |tag: &str| {
+        let result = api(&env, ExternalChannel::Rest, tag).await.result;
+        assert!(
+            matches!(result, Err(WriteRejection::NotWritable)),
+            "{tag}: {result:?}"
+        );
+    };
+    let unmarked = load().await;
+    mark(&env, &[HIGH, LOW]).await;
+    refused(HIGH).await;
+    // 印が付く前の構成でも、書けるようには戻らない。
+    env.manager.commit_catalog(&unmarked).await.unwrap();
+    refused(HIGH).await;
+    refused(LOW).await;
+
+    let marked = load().await;
+    let (group, high) = ids(&env, HIGH);
+    env.manager
+        .clear_read_only_for_test(group, high)
+        .await
+        .unwrap();
+    for commit in [false, true] {
+        if commit {
+            env.manager.commit_catalog(&marked).await.unwrap();
+        }
+        for channel in CHANNELS {
+            api(&env, channel, HIGH).await.result.unwrap();
+        }
+        let shown = admin_write_target(&deps(&env), high).await.unwrap();
+        assert!(shown.writable, "{:?}", shown.reason);
+        refused(LOW).await;
+    }
+    assert_eq!(written(&env), vec![wire("40011"); 6]);
+}
+
+/// 印を外す操作の確定の結果が分からなければ、グループを止める。この口では解けず、許可の口で
+/// 決め直すと、DB の印のとおりになる。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_clear_keeps_the_group_closed_until_the_permission_is_set_again() {
+    for stored in [true, false] {
+        let env = env().await;
+        mark(&env, &[HIGH]).await;
+        let (group, high) = ids(&env, HIGH);
+        if stored {
+            env.manager.fail_next_permission_for_test();
+        } else {
+            env.manager.roll_back_next_permission_for_test();
+        }
+        let result = env.manager.clear_read_only_for_test(group, high).await;
+        assert!(matches!(result, Err(SwitchError::NotApplied)), "{result:?}");
+        let result = env.manager.clear_read_only_for_test(group, high).await;
+        assert!(
+            matches!(result, Err(SwitchError::Banto(BantoError::Conflict { .. }))),
+            "{result:?}"
+        );
+        env.commit().await;
+        for tag in [HIGH, LOW] {
+            assert!(api(&env, ExternalChannel::Rest, tag).await.result.is_err());
+        }
+        assert_eq!(written(&env), Vec::<String>::new());
+
+        allow(&env, HIGH, true).await;
+        api(&env, ExternalChannel::Rest, LOW).await.result.unwrap();
+        let outcome = api(&env, ExternalChannel::Rest, HIGH).await;
+        assert_eq!(outcome.result.is_ok(), stored, "{:?}", outcome.result);
+    }
+}
