@@ -150,7 +150,7 @@ async fn register_internal_bit(hub: &TestHub) {
             unit: None,
             decimals: 0,
             enabled: true,
-            writable: false,
+            writable: Some(false),
             write_kind: None,
             tag_kind: "internal".into(),
             expression: None,

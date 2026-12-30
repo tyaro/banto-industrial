@@ -2571,7 +2571,7 @@ async fn saved_hub_settings_and_broker_use_the_same_q_and_r_write_policy() {
                 &format!("D{index}"),
                 "u16",
             );
-            tag.writable = true;
+            tag.writable = Some(true);
             app.manager.tags().create(tag).await.unwrap();
         }
         app.commit_and_start().await;
@@ -2658,7 +2658,7 @@ async fn rest_session_without_api_key_cannot_send_an_operational_write() {
         .await
         .unwrap();
         let mut tag = super::tag_input("word3010", group.id, "D3010", "u16");
-        tag.writable = true;
+        tag.writable = Some(true);
         app.manager.tags().create(tag).await.unwrap();
         app.commit_and_start().await;
         let mut status = app.sessions.status_watch(saved.id).unwrap();
@@ -2743,7 +2743,7 @@ async fn rest_scoped_write_and_denied_spans_are_audited_without_extra_frames() {
         for index in [3010, 3011, 3012, 3013, 3000, 3014] {
             let name = format!("word{index}");
             let mut tag = super::tag_input(&name, group.id, &format!("D{index}"), "u16");
-            tag.writable = true;
+            tag.writable = Some(true);
             ids.push(app.manager.tags().create(tag).await.unwrap().id);
             names.push(format!("normal-write-line.normal-write-group.{name}"));
         }
@@ -3091,7 +3091,7 @@ async fn new_guest_frame_3e_write_is_one_3e_frame_and_audited() {
     for index in [3010, 3011, 3012, 3013] {
         let name = format!("word{index}");
         let mut tag = super::tag_input(&name, group.id, &format!("D{index}"), "u16");
-        tag.writable = true;
+        tag.writable = Some(true);
         ids.push(app.manager.tags().create(tag).await.unwrap().id);
         names.push(format!("line.group.{name}"));
     }
@@ -3858,7 +3858,7 @@ async fn new_guest_rest_word_bit_writes_are_audited_by_outcome() {
     let mut ids = Vec::new();
     for (name, address, data_type) in tags {
         let mut tag = super::tag_input(name, group.id, address, data_type);
-        tag.writable = true;
+        tag.writable = Some(true);
         ids.push(app.manager.tags().create(tag).await.unwrap().id);
         names.push(format!("line.group.{name}"));
     }
@@ -4360,7 +4360,7 @@ async fn new_guest_saved_d_and_w_strings_are_written_audited_and_read_back_over_
     ] {
         let mut tag = super::tag_input(name, group.id, address, "string");
         tag.string_length = Some(words);
-        tag.writable = true;
+        tag.writable = Some(true);
         ids.push(app.manager.tags().create(tag).await.unwrap().id);
         names.push(format!("line.group.{name}"));
     }
@@ -5696,7 +5696,7 @@ async fn fx5_app(
     let mut ids = Vec::new();
     for (name, address, data_type, writable) in tags {
         let mut input = super::tag_input(name, group.id, address, data_type);
-        input.writable = *writable;
+        input.writable = Some(*writable);
         ids.push(app.manager.tags().create(input).await.unwrap().id);
     }
     app.commit_and_start().await;
@@ -5910,7 +5910,7 @@ async fn new_guest_fx5_3e_d_write_is_one_1401_and_r_is_never_written() {
     .await;
     // The Hub does not even let a file register tag be marked writable.
     let mut writable_r = super::tag_input("r11", group_id, "R11", "u16");
-    writable_r.writable = true;
+    writable_r.writable = Some(true);
     let refused = app.manager.tags().create(writable_r).await;
     assert!(
         matches!(&refused, Err(error) if format!("{error:?}").contains("writable")),

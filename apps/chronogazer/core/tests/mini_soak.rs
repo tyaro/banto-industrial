@@ -209,7 +209,7 @@ async fn register(pool: &SqlitePool, port: u16) -> Vec<RegisteredGroup> {
                     unit: None,
                     decimals: 0,
                     enabled: true,
-                    writable: false,
+                    writable: Some(false),
                     write_kind: None,
                     tag_kind: "plc".to_string(),
                     expression: None,

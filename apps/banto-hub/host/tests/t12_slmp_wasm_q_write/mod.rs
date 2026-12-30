@@ -344,7 +344,7 @@ async fn q25prh_normal_hub_settings_connect_and_broker_write_one_frame() {
             &format!("D{index}"),
             "u16",
         );
-        tag.writable = true;
+        tag.writable = Some(true);
         app.manager.tags().create(tag).await.unwrap();
     }
     app.commit_and_start().await;

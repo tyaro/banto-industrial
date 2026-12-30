@@ -123,7 +123,7 @@ fn tag_input(name: &str, group_id: i64, address: &str, data_type: &str) -> TagIn
         unit: None,
         decimals: 0,
         enabled: true,
-        writable: false,
+        writable: Some(false),
         write_kind: None,
         tag_kind: "plc".to_string(),
         expression: None,
@@ -1102,7 +1102,7 @@ async fn creating_a_tag_with_writable_true_appears_writable_in_catalog() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn creating_a_tag_with_a_pre_t2_payload_still_works_and_defaults_writable_to_false() {
+async fn creating_a_tag_with_a_pre_t2_payload_still_works_and_stores_no_read_only_mark() {
     let app = test_app("crud-legacy-payload").await;
     let sim = Simulator::start().await;
 
@@ -1143,7 +1143,7 @@ async fn creating_a_tag_with_a_pre_t2_payload_still_works_and_defaults_writable_
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{tag_json:?}");
-    assert_eq!(tag_json["writable"], false);
+    assert_eq!(tag_json["writable"], true);
     assert_eq!(tag_json["tagKind"], "plc");
 
     sim.stop();

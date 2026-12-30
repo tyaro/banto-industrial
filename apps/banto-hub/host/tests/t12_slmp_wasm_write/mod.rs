@@ -586,7 +586,7 @@ async fn hub_rest_range_batch_keeps_scope_audit_and_one_broker_frame() {
     for index in 3010..=3013 {
         let name = format!("word{index}");
         let mut tag = super::tag_input(&name, group.id, &format!("D{index}"), "u16");
-        tag.writable = true;
+        tag.writable = Some(true);
         tag_ids.push(app.manager.tags().create(tag).await.unwrap().id);
         tag_names.push(format!("slmp-range-fixture-line.slmp-range-group.{name}"));
     }
@@ -758,7 +758,7 @@ async fn broker_serializes_read_write_read_on_one_controlled_session() {
     .await
     .unwrap();
     let mut tag = super::tag_input("word", group.id, "D3010", "u16");
-    tag.writable = true;
+    tag.writable = Some(true);
     app.manager.tags().create(tag).await.unwrap();
     app.commit_and_start().await;
     let mut status = app.sessions.status_watch(saved.id).unwrap();
@@ -967,12 +967,12 @@ async fn hub_write_gates_and_audit_still_wrap_the_controlled_guest() {
     .await
     .unwrap();
     let mut tag = super::tag_input("word", group.id, "D3010", "u16");
-    tag.writable = true;
+    tag.writable = Some(true);
     let tag_id = app.manager.tags().create(tag).await.unwrap().id;
     let readonly = super::tag_input("readonly", group.id, "D3011", "u16");
     app.manager.tags().create(readonly).await.unwrap();
     let mut disabled = super::tag_input("disabled", group.id, "D3012", "u16");
-    disabled.writable = true;
+    disabled.writable = Some(true);
     disabled.enabled = false;
     app.manager.tags().create(disabled).await.unwrap();
     app.commit_and_start().await;
@@ -1110,7 +1110,7 @@ async fn hub_api_timeout_then_explicit_recovery_and_revoked_key_rejection() {
     .await
     .unwrap();
     let mut tag = super::tag_input("word", group.id, "D3010", "u16");
-    tag.writable = true;
+    tag.writable = Some(true);
     let tag_id = app.manager.tags().create(tag).await.unwrap().id;
     app.commit_and_start().await;
     let mut status = app.sessions.status_watch(saved.id).unwrap();

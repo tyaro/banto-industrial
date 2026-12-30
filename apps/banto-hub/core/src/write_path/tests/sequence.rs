@@ -440,7 +440,7 @@ pub(super) async fn env_with(inner: FakePlcDriver) -> Env {
         unit: None,
         decimals: 0,
         enabled: true,
-        writable: true,
+        writable: Some(true),
         write_kind: None,
         tag_kind: "plc".into(),
         expression: None,
@@ -466,7 +466,7 @@ pub(super) async fn env_with(inner: FakePlcDriver) -> Env {
         },
         // 条件のタグは書込み可でなくてよい。
         TagInput {
-            writable: false,
+            writable: Some(false),
             ..tag("guard", "state", "40080", "i16")
         },
         tag("g2", "far", "40001", "u16"),

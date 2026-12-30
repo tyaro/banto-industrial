@@ -401,6 +401,17 @@ impl Scene {
         assert_eq!(status, StatusCode::OK, "{name} {address}: {body:?}");
     }
 
+    /// `writable: false`（読み取り専用の印）でタグを登録し、タグの ID を返す。
+    async fn add_read_only(&self, name: &str, address: &str, data_type: &str) -> i64 {
+        let body = json!({
+            "name": name, "collectionGroupId": self.group_id,
+            "address": address, "dataType": data_type, "enabled": true, "writable": false,
+        });
+        let (status, body) = rest_post(&self.app, "/api/tags", body).await;
+        assert_eq!(status, StatusCode::OK, "{name} {address}: {body:?}");
+        body["id"].as_i64().expect("tag id")
+    }
+
     /// `writable: true` でタグを登録し、タグの ID を返す（#1501 段 ③-b）。
     async fn add_writable(
         &self,
@@ -749,14 +760,12 @@ async fn writing_a_missing_label_fails_with_a_label_message_and_writes_nothing()
     scene.finish();
 }
 
-/// `writable` で登録していないラベルのタグは、ハブが書込みを断る（PLC へは何も送らない）。
+/// 読み取り専用の印を付けたラベルのタグは、ハブが書込みを断る（PLC へは何も送らない）。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_label_tag_saved_without_writable_is_refused_by_the_hub() {
+async fn a_label_tag_marked_read_only_is_refused_by_the_hub() {
     let scene = Scene::new("labels-write-readonly", "R").await;
     seed_r08(&scene.sim);
-    let (status, body) = scene.add("ro", "@BANTO_ARR[0].vInt", "i16", None).await;
-    assert_eq!(status, StatusCode::OK, "{body:?}");
-    let id = body["id"].as_i64().expect("tag id");
+    let id = scene.add_read_only("ro", "@BANTO_ARR[0].vInt", "i16").await;
     scene.start().await;
     scene.enable_writes().await;
 
@@ -800,7 +809,7 @@ async fn a_128_word_zr_row_goes_in_one_1401_through_the_batch_and_a_non_writable
             .await;
         writes.push(json!({ "tag": format!("line1.fast.{name}"), "v": 1000 + i }));
     }
-    scene.add_ok("zro", "ZR12016", "u16").await;
+    scene.add_read_only("zro", "ZR12016", "u16").await;
     scene.start().await;
     scene.enable_writes().await;
     // write スコープにワイルドカードは使えないので、タグを 1 本ずつ列挙する。

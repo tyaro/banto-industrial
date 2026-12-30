@@ -125,7 +125,7 @@ async fn an_editor_switches_the_permission_after_confirming() {
         .unwrap()
         .ids
         .2;
-    // temp01・temp02 は作成で `writable` を省いた（印が 0 の）タグ。
+    // temp01・temp02 は印が 0（`writable: false`）のタグ。
     assert_eq!(
         shown,
         json!({
@@ -767,10 +767,9 @@ async fn acceptance_14_a_change_that_makes_an_unwritable_heartbeat_is_refused_wh
     )
     .await;
     refused(status, &body, "line2.slow.press01");
-    // 読み取り専用の番地は、手前のタグの検査（`banto-tags`）が番地を理由に断る。
+    // 読み取り専用の番地。`writable: true` は保存値と同じなので、タグの検査は断らず、ここで断る。
     let (status, body) = put(&alive, payload("alive", fast, "30009", "heartbeat")).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
-    assert_eq!(body["field_errors"][0]["field"], "writable", "{body}");
+    refused(status, &body, "line1.fast.alive");
     assert_eq!(tag_rows(&env).await, before);
 }
 
@@ -848,5 +847,76 @@ async fn acceptance_14_a_queued_heartbeat_is_checked_again_when_applied() {
         assert_eq!(state, "failed");
         assert!(reason.contains(name), "{reason}");
     }
+    env.manager.shutdown().await;
+}
+
+/// `writable` を省いた作成は印なし（許可したグループの書ける番地は書ける）、省いた更新は今の
+/// 印を保つ（docs/simple-tag-setup-design.md §7 の 4a）。反映待ちを経ても同じ。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_omitted_writable_is_no_mark_on_create_and_keeps_the_mark_on_update() {
+    let env = test_env().await;
+    let (fast, _) = group(&env).await;
+    let without = |name: &str, address: &str| {
+        json!({"name": name, "collectionGroupId": fast, "address": address, "dataType": "u16",
+            "enabled": true})
+    };
+    let post = async |body: Value| {
+        let (status, reply) = admin_post(&env.router, "/api/tags", &env.admin_token, body).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        reply["id"].as_i64().unwrap()
+    };
+    post(without("plain", "40050")).await;
+    post(without("input", "30050")).await;
+    let mut marked = without("marked", "40051");
+    marked["writable"] = json!(false);
+    let marked_id = post(marked).await;
+    assert!(writable(&env, "line1.fast.plain"));
+    assert!(!writable(&env, "line1.fast.input"));
+    assert!(!writable(&env, "line1.fast.marked"));
+
+    let url = format!("/api/tags/{marked_id}");
+    let (status, reply) = admin_put(
+        &env.router,
+        &url,
+        &env.admin_token,
+        without("renamed", "40051"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert!(!writable(&env, "line1.fast.renamed"));
+
+    // 印のあるタグは生存信号にできない（省略は印を保つ）。
+    let mut heartbeat = without("renamed", "40051");
+    heartbeat["writeKind"] = json!("heartbeat");
+    let (status, reply) = admin_put(&env.router, &url, &env.admin_token, heartbeat).await;
+    refused(status, &reply, "line1.fast.renamed");
+    let message = reply["field_errors"][0]["message"].as_str().unwrap();
+    assert!(message.contains("以前の設定で読み取り専用"), "{message}");
+
+    // 反映待ちに積んで適用しても同じ。
+    start(&env).await;
+    let (status, queued) = admin_put(
+        &env.router,
+        &url,
+        &env.admin_token,
+        without("queued", "40051"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{queued}");
+    let pending = queued["pending"]["id"].as_i64().unwrap();
+    let (status, reply) = admin_post(
+        &env.router,
+        &format!("/api/pending-changes/{pending}/apply"),
+        &env.admin_token,
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let stored: (String, bool) = sqlx::query_as("SELECT name, writable FROM tags WHERE id = ?")
+        .bind(marked_id)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(stored, ("queued".to_string(), false));
     env.manager.shutdown().await;
 }

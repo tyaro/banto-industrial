@@ -851,7 +851,7 @@ fn tool_registry() -> ToolRegistry<McpState, ApiKeyContext> {
                         "unit": { "type": ["string", "null"], "description": "工学単位。未使用時は null。" },
                         "decimals": { "type": "integer", "description": "表示小数桁数。既定値 0。" },
                         "enabled": { "type": "boolean", "description": "既定値 false。" },
-                        "writable": { "type": "boolean", "description": "書き込み許可。既定値 false。" },
+                        "writable": { "type": ["boolean", "null"], "description": "タグに保存する書込みの印。通常は省略する(書込みの可否はグループの許可と番地の種類で決まる)。false はこのタグを読み取り専用にする。省略(null)は印なし。" },
                         "tagKind": {
                             "type": "string",
                             "description": "plc/computed/internal/db のいずれか。既定値 plc。db は postgres 接続配下専用で、address には結果列名を入れる(読み取り専用・数値/bool/timestamp のみ)。",
@@ -868,7 +868,7 @@ fn tool_registry() -> ToolRegistry<McpState, ApiKeyContext> {
         .tool(
             json!({
                 "name": "update_tag",
-                "description": "既存のタグを更新する(admin スコープ必須)。しきい値(H/HH/L/LL)は Hub では持たない(記録計・SCADA の側の設定)。更新は全項目指定が必須(PUT 置換。省略項目は既定値で上書きされるため許可しない) - get_tag で現在値を取得してから全項目を送り返すこと。expectedRevision を付けると楽観ロックになり、他者が先に更新していた場合は revision_conflict エラーで拒否される(get_tag で最新の revision を取り直して再試行)。ロックダウン済みで収集中のときだけ直接反映せず、未適用キュー(pending queue)に保存する(ローカル管理中は収集中でも即時・無停止で反映する)。",
+                "description": "既存のタグを更新する(admin スコープ必須)。しきい値(H/HH/L/LL)は Hub では持たない(記録計・SCADA の側の設定)。更新は全項目指定が必須(PUT 置換。省略項目は既定値で上書きされるため許可しない。writable だけは省略でき、今の値を保つ) - get_tag で現在値を取得してから項目を送り返すこと。expectedRevision を付けると楽観ロックになり、他者が先に更新していた場合は revision_conflict エラーで拒否される(get_tag で最新の revision を取り直して再試行)。ロックダウン済みで収集中のときだけ直接反映せず、未適用キュー(pending queue)に保存する(ローカル管理中は収集中でも即時・無停止で反映する)。",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -890,7 +890,7 @@ fn tool_registry() -> ToolRegistry<McpState, ApiKeyContext> {
                         "unit": { "type": ["string", "null"], "description": "工学単位。未使用時は null。" },
                         "decimals": { "type": "integer", "description": "表示小数桁数。" },
                         "enabled": { "type": "boolean", "description": "タグを有効にするか。" },
-                        "writable": { "type": "boolean", "description": "書き込み許可。" },
+                        "writable": { "type": ["boolean", "null"], "description": "タグに保存する書込みの印。省略(null)は今の値を保つ。false はこのタグを読み取り専用にする。" },
                         "tagKind": { "type": "string", "description": "plc/computed/internal/db のいずれか。" },
                         "expression": { "type": ["string", "null"], "description": "computed タグの計算式。未使用時は null。" },
                         "retain": { "type": "boolean", "description": "internal タグの再起動時復元。" },
@@ -914,7 +914,6 @@ fn tool_registry() -> ToolRegistry<McpState, ApiKeyContext> {
                         "unit",
                         "decimals",
                         "enabled",
-                        "writable",
                         "tagKind",
                         "expression",
                         "retain",
@@ -2281,10 +2280,10 @@ const UPDATE_GROUP_REQUIRED_FIELDS: [&str; 6] = [
 ];
 
 /// [`tool_update_tag`]の必須キー一覧 - `TagPayload`の wire フィールド
-/// （camelCase）全部 + `id`。`expectedRevision`は楽観ロック用の任意項目
-/// なので含めない（設計 §4 実装指示 T21-S1d 参照）。inputSchema の
+/// （camelCase）全部 + `id`。`expectedRevision`は楽観ロック用の任意項目、
+/// `writable`は省略で今の値を保つので含めない（設計 §4 実装指示 T21-S1d 参照）。inputSchema の
 /// `update_tag.required`と同期させること。
-const UPDATE_TAG_REQUIRED_FIELDS: [&str; 18] = [
+const UPDATE_TAG_REQUIRED_FIELDS: [&str; 17] = [
     "id",
     "name",
     "collectionGroupId",
@@ -2299,7 +2298,6 @@ const UPDATE_TAG_REQUIRED_FIELDS: [&str; 18] = [
     "unit",
     "decimals",
     "enabled",
-    "writable",
     "tagKind",
     "expression",
     "retain",

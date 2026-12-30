@@ -438,7 +438,7 @@ async fn prepare_root_db(layout: &DataLayout, plc_port: Option<u16>) {
                 unit: None,
                 decimals: 0,
                 enabled: true,
-                writable: false,
+                writable: Some(false),
                 write_kind: None,
                 tag_kind: "plc".to_string(),
                 expression: None,

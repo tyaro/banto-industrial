@@ -215,7 +215,7 @@ fn tag_input(name: &str, group_id: i64, address: &str, data_type: &str) -> TagIn
         unit: None,
         decimals: 0,
         enabled: true,
-        writable: false,
+        writable: Some(false),
         write_kind: None,
         tag_kind: "plc".to_string(),
         expression: None,
