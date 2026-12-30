@@ -21,7 +21,7 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import type { ConfigPackage } from './configPackage';
 import { buildConfigPackage, parseConfigPackage, serializeConfigPackage } from './configPackage';
-import type { CollectionGroup, PlcConnection, Tag } from './tagRegistryAdmin';
+import type { BlockedReadOnlyTag, CollectionGroup, PlcConnection, Tag } from './tagRegistryAdmin';
 import { FAKE_SECRET_DRIVER, TEST_DRIVERS } from './configPackageTestDrivers';
 
 // `vi.mock` ファクトリはファイル先頭に hoist されるため、参照するクラスは
@@ -40,8 +40,6 @@ const { MockQueuedWhileRunningError, isMockQueuedWhileRunningError } = vi.hoiste
 	return { MockQueuedWhileRunningError, isMockQueuedWhileRunningError };
 });
 
-vi.mock('./groupWritePermission', () => ({ getGroupWritePermission: vi.fn() }));
-
 vi.mock('./tagRegistryAdmin', () => ({
 	QueuedWhileRunningError: MockQueuedWhileRunningError,
 	isQueuedWhileRunningError: isMockQueuedWhileRunningError,
@@ -52,6 +50,7 @@ vi.mock('./tagRegistryAdmin', () => ({
 		value !== null &&
 		Object.keys(value).length === 1 &&
 		Object.hasOwn(value, '$secret'),
+	getConfigPackageRegistry: vi.fn(),
 	listDrivers: vi.fn(),
 	listPlcConnections: vi.fn(),
 	createPlcConnection: vi.fn(),
@@ -85,6 +84,7 @@ vi.mock('./sinkGroupsAdmin', () => ({
 }));
 
 import {
+	getConfigPackageRegistry,
 	listDrivers,
 	listPlcConnections,
 	createPlcConnection,
@@ -110,7 +110,6 @@ import {
 	connectionImportOrder,
 	loadConfigPackage
 } from './configPackageAdmin';
-import { getGroupWritePermission, type GroupWritePermission } from './groupWritePermission';
 
 const pkg: ConfigPackage = {
 	schemaVersion: 4,
@@ -230,24 +229,8 @@ function registryTag(id: number, name: string, collectionGroupId: number): Tag {
 	};
 }
 
-function writePermission(groupId: number, marked = 0): GroupWritePermission {
-	return {
-		groupId,
-		writable: true,
-		applied: true,
-		tagCount: marked,
-		switchedTags: [],
-		readOnlyTags: Array.from({ length: marked }, (_, i) => ({ id: i + 1, name: `t${i}` })),
-		heartbeatTags: [],
-		writeRoutes: [],
-		confirmation: 'c'
-	};
-}
-
 beforeEach(() => {
-	vi.mocked(getGroupWritePermission)
-		.mockReset()
-		.mockImplementation(async (id) => writePermission(id));
+	vi.mocked(getConfigPackageRegistry).mockReset();
 	vi.mocked(listDbResources).mockReset().mockResolvedValue([]);
 	vi.mocked(saveDbResource).mockReset();
 	vi.mocked(listDrivers).mockReset().mockResolvedValue(TEST_DRIVERS);
@@ -339,42 +322,70 @@ describe('applyConfigPackage: 収集稼働中の QueuedWhileRunningError を検�
 	});
 });
 
-describe('loadConfigPackage: 「以前の設定で読み取り専用」の印が残る間は書き出さない', () => {
-	const groups = Array.from({ length: 10 }, (_, i) => collectionGroup(i + 1, `g${i + 1}`, 1));
-
-	beforeEach(() => {
-		vi.mocked(listPlcConnections).mockResolvedValue([plcConnection(1, 'plc1')]);
-		vi.mocked(listCollectionGroups).mockResolvedValue(groups);
+describe('loadConfigPackage: 1 回で読んだ設定だけから書き出す', () => {
+	const registry = (blockedReadOnlyTags: BlockedReadOnlyTag[] = []) => ({
+		plcConnections: [plcConnection(1, 'plc1')],
+		collectionGroups: [collectionGroup(1, 'g1', 1), collectionGroup(2, 'g2', 1)],
+		tags: [registryTag(7, 'tag1', 2)],
+		blockedReadOnlyTags
+	});
+	const blocked = (
+		id: number,
+		groupId: number,
+		reason: BlockedReadOnlyTag['reason']
+	): BlockedReadOnlyTag => ({
+		id,
+		name: `t${id}`,
+		groupId,
+		connectionName: 'plc1',
+		groupName: `g${groupId}`,
+		reason
 	});
 
-	it('印が無ければ、全グループを確かめて書き出す（同時には 4 つまで）', async () => {
-		let running = 0;
-		let max = 0;
-		vi.mocked(getGroupWritePermission).mockImplementation(async (id) => {
-			max = Math.max(max, ++running);
-			await Promise.resolve();
-			running--;
-			return writePermission(id);
-		});
-		expect((await loadConfigPackage()).collectionGroups).toHaveLength(10);
-		expect(getGroupWritePermission).toHaveBeenCalledTimes(10);
-		expect(max).toBe(4);
+	it('専用の口を 1 回だけ呼び、一覧は呼ばない（タグの writable から印を推測しない）', async () => {
+		vi.mocked(getConfigPackageRegistry).mockResolvedValue(registry());
+		const exported = await loadConfigPackage();
+		expect(exported.plcConnections.map((c) => c.name)).toEqual(['plc1']);
+		expect(exported.collectionGroups.map((g) => g.name)).toEqual(['g1', 'g2']);
+		expect(exported.tags.map((t) => [t.collectionGroupName, t.name])).toEqual([['g2', 'tag1']]);
+		expect(getConfigPackageRegistry).toHaveBeenCalledTimes(1);
+		for (const list of [listPlcConnections, listCollectionGroups, listTags]) {
+			expect(list).not.toHaveBeenCalled();
+		}
 	});
 
-	it('印があれば、グループ名と件数を示して断る', async () => {
-		vi.mocked(getGroupWritePermission).mockImplementation(async (id) =>
-			writePermission(id, id === 2 ? 3 : id === 9 ? 1 : 0)
-		);
-		await expect(loadConfigPackage()).rejects.toThrow(
-			/グループ 'g2': 3 件、接続 'plc1' のグループ 'g9': 1 件）。先にグループの設定に合わせてから書き出してください/
-		);
-	});
+	const heading = '「以前の設定で読み取り専用」のタグがあるため、書き出せません。';
+	const clearable = (groups: string) => `先にグループの設定に合わせてください（${groups}）。`;
+	const unknown = (groups: string) =>
+		`書けるかを確かめられないタグは、ドライバを入れるか番地を直してから合わせるか、いらなければ削除してください（${groups}）。`;
 
-	it('確かめる口を読めなければ書き出さない', async () => {
-		vi.mocked(getGroupWritePermission).mockRejectedValue(new Error('boom'));
-		await expect(loadConfigPackage()).rejects.toThrow(
-			/グループ 'g1' の書込みの可否を確認できないため、書き出せません（boom）/
-		);
+	it.each([
+		[
+			'外せるタグだけ',
+			[blocked(1, 1, 'clearable'), blocked(2, 1, 'clearable'), blocked(3, 2, 'clearable')],
+			clearable("接続 'plc1' のグループ 'g1': 2 件、接続 'plc1' のグループ 'g2': 1 件")
+		],
+		[
+			'確かめられないタグだけ',
+			[blocked(1, 2, 'unknown')],
+			unknown("接続 'plc1' のグループ 'g2': 1 件")
+		],
+		[
+			'両方',
+			[blocked(1, 1, 'unknown'), blocked(2, 1, 'clearable')],
+			clearable("接続 'plc1' のグループ 'g1': 1 件") + unknown("接続 'plc1' のグループ 'g1': 1 件")
+		]
+	])(
+		'印が失われるタグがあれば、グループごとの件数を示して断る（%s）',
+		async (_label, tags, text) => {
+			vi.mocked(getConfigPackageRegistry).mockResolvedValue(registry(tags));
+			await expect(loadConfigPackage()).rejects.toThrow(new Error(heading + text));
+		}
+	);
+
+	it('読めなければ書き出さない', async () => {
+		vi.mocked(getConfigPackageRegistry).mockRejectedValue(new Error('boom'));
+		await expect(loadConfigPackage()).rejects.toThrow('boom');
 	});
 });
 

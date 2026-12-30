@@ -214,7 +214,6 @@ test.describe.serial('banto-hub メニューバーからの移動と未保存の
 				dataType: 'i16',
 				decimals: 0,
 				enabled: true,
-				writable: false,
 				tagKind: 'plc'
 			}
 		});

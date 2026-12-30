@@ -31,7 +31,12 @@ use std::collections::HashMap;
 /// グループの中のタグの（書ける種類か、`tags.writable`）から許可を決める。`None` は今の値のまま。
 fn decide(tags: impl IntoIterator<Item = (WriteCapability, bool)>) -> Option<bool> {
     tags.into_iter()
-        .filter(|(capability, _)| *capability != WriteCapability::ReadOnly)
+        .filter(|(capability, _)| {
+            !matches!(
+                capability,
+                WriteCapability::ReadOnly | WriteCapability::DriverReadOnly
+            )
+        })
         .map(|(_, stored)| stored)
         .reduce(|a, b| a || b)
 }

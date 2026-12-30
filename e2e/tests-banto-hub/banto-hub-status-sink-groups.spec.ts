@@ -115,8 +115,7 @@ test.describe.serial('banto-hub DB Sink: sink group の作成・編集・状態�
 				address: '40001',
 				dataType: 'i16',
 				decimals: 0,
-				enabled: true,
-				writable: false
+				enabled: true
 			}
 		});
 		expect(tagRes.ok()).toBe(true);

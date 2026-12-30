@@ -163,7 +163,6 @@ test.describe.serial('banto-hub タグ登録のドックの枠 (#1253)', () => {
 				dataType: 'i16',
 				decimals: 0,
 				enabled: true,
-				writable: false,
 				tagKind: 'plc'
 			}
 		});

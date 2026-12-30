@@ -100,7 +100,6 @@ test.describe.serial('banto-hub タグ一覧 Tree/検索 + 確認導線ディー
 				dataType: 'i16',
 				decimals: 0,
 				enabled: true,
-				writable: false,
 				tagKind: 'plc'
 			}
 		});

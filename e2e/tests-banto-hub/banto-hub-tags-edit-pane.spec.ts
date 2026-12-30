@@ -100,7 +100,6 @@ test.describe.serial('banto-hub タグ編集の非モーダル右ペイン (#375
 					dataType: 'i16',
 					decimals: 0,
 					enabled: true,
-					writable: false,
 					tagKind: 'plc'
 				}
 			});

@@ -249,6 +249,7 @@ pub use plc_connections::{
 // （PLC の時計合わせ。`tag_registry_router` に載る）。
 mod clock_sync;
 mod collection_groups;
+mod config_package;
 mod diagnostics;
 // R2b-6b: `GET /api/drivers`（ドライバの一覧。`tag_registry_router` に載る）。
 mod drivers;

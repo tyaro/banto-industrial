@@ -62,7 +62,6 @@ test.describe.serial('banto-hub オフセットコピーの衝突判定が別ク
 				dataType: 'i16',
 				decimals: 0,
 				enabled: true,
-				writable: false,
 				tagKind: 'plc'
 			}
 		});

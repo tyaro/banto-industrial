@@ -167,7 +167,6 @@ test.describe.serial('banto-hub タグ更新の楽観的ロック + 競合時の
 				dataType: 'i16',
 				decimals: 0,
 				enabled: true,
-				writable: false,
 				tagKind: 'plc'
 			}
 		});
@@ -209,7 +208,6 @@ test.describe.serial('banto-hub タグ更新の楽観的ロック + 競合時の
 				decimals: 0,
 				unit: EXTERNAL_UNIT,
 				enabled: true,
-				writable: false,
 				tagKind: 'plc',
 				expectedRevision: 1
 			}
@@ -318,7 +316,6 @@ test.describe.serial('banto-hub タグ更新の楽観的ロック + 競合時の
 				decimals: 0,
 				unit: EXTERNAL_UNIT_2,
 				enabled: true,
-				writable: false,
 				tagKind: 'plc',
 				expectedRevision: 3
 			}

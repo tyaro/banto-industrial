@@ -110,7 +110,6 @@ test.describe.serial('banto-hub 演算タグの式欄セグメント補完 (#342
 					unit: '℃',
 					decimals: 0,
 					enabled: true,
-					writable: false,
 					tagKind: 'plc'
 				}
 			});

@@ -75,7 +75,6 @@ test.describe.serial('banto-hub タグ Drawer busy 相互排他 (TAG-UX-C)', () 
 				dataType: 'i16',
 				decimals: 0,
 				enabled: true,
-				writable: false,
 				tagKind: 'plc'
 			}
 		});

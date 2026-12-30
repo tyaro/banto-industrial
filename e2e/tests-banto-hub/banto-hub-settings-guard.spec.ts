@@ -30,7 +30,7 @@ const IMPORT_BLOCKED_MESSAGE = '構成パッケージの取り込みは収集を
 
 function emptyConfigPackageJson(): string {
 	return JSON.stringify({
-		schemaVersion: 3,
+		schemaVersion: 4,
 		product: 'banto-hub',
 		exportedAt: new Date().toISOString(),
 		excludedSecrets: [],

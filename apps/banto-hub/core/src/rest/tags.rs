@@ -16,6 +16,7 @@ use super::collection_groups::{
     collection_groups_update, publication_get, publication_put, write_permission_get,
     write_permission_put,
 };
+use super::config_package::config_package_registry;
 use super::diagnostics::{range_diagnostic_get, range_diagnostic_post};
 use super::drivers::drivers_list;
 use super::plc_connections::{
@@ -1487,6 +1488,7 @@ pub(super) fn tag_registry_router(
         // R2b-6b（docs/hub/driver/banto-hub-driver-ui-design.md §4.1）: ドライバの一覧。読み取りなので
         // `require_session` だけ（`rest/drivers.rs` の doc）。
         .route("/api/drivers", get(drivers_list))
+        .route("/api/config-package/registry", get(config_package_registry))
         // #342 段階A: 保存前の式検証（エラー位置・参照タグ解決・循環判定・
         // 現在値によるプレビュー試算）。同じく `/api/tags` 直下の固定セグ
         // メントで `/api/tags/{id}` (i64) とは衝突しない。

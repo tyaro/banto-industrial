@@ -322,7 +322,8 @@ export function parseTagsCsv(
 			errors: [
 				{
 					lineNumber: 1,
-					message: '書込みの可否はグループで決めます。writable の列を消してください。'
+					message:
+						'書込みの可否はグループで決めます。writable の列を消してください。false だった行も、新しく取り込むとグループの許可に従って書けるようになります。'
 				}
 			]
 		};

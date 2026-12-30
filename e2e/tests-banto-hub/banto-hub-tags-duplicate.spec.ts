@@ -120,7 +120,6 @@ test.describe.serial('banto-hub タグ複製 (T18-3a)', () => {
 				decimals: 0,
 				unit: SOURCE_UNIT,
 				enabled: true,
-				writable: false,
 				tagKind: 'plc'
 			}
 		});

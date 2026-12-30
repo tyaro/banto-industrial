@@ -154,7 +154,6 @@ test.describe.serial('banto-hub Drawer/Modal 誤爆クローズ防止 (2026-09-1
 				dataType: 'i16',
 				decimals: 0,
 				enabled: true,
-				writable: false,
 				tagKind: 'plc'
 			}
 		});

@@ -162,7 +162,6 @@ test.describe.serial('banto-hub 狭幅でツリーペインを退避する (#378
 					dataType: 'i16',
 					decimals: 0,
 					enabled: true,
-					writable: false,
 					tagKind: 'plc'
 				}
 			});
@@ -1224,7 +1223,6 @@ test.describe.serial('banto-hub 狭幅でツリーペインを退避する (#378
 				dataType: 'i16',
 				decimals: 0,
 				enabled: true,
-				writable: false,
 				tagKind: 'plc'
 			}
 		});

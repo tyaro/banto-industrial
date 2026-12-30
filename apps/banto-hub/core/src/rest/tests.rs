@@ -7,6 +7,7 @@ mod clock_read;
 mod clock_sync;
 mod common;
 mod config_bundle;
+mod config_package;
 mod dataset_pages_live;
 mod datasets;
 mod db_commands;

@@ -59,9 +59,10 @@ test.describe.serial('banto-hub 管理画面からの手動書き込み (#1280 P
 		});
 		expect(groupRes.ok()).toBe(true);
 		const group = (await groupRes.json()) as { id: number };
-		for (const [name, address, writable] of [
-			[TAG_W, '40101', true],
-			[TAG_R, '40102', false]
+		// TAG_R は読み取り専用の番地（Modbus の 3xxxx）。
+		for (const [name, address] of [
+			[TAG_W, '40101'],
+			[TAG_R, '30102']
 		] as const) {
 			const tagRes = await page.request.post('/api/tags', {
 				headers,
@@ -72,7 +73,6 @@ test.describe.serial('banto-hub 管理画面からの手動書き込み (#1280 P
 					dataType: 'u16',
 					decimals: 0,
 					enabled: true,
-					writable,
 					tagKind: 'plc'
 				}
 			});
@@ -218,7 +218,6 @@ test.describe.serial('banto-hub 管理画面からの手動書き込み (#1280 P
 				dataType: 'u16',
 				decimals: 0,
 				enabled: true,
-				writable: true,
 				tagKind: 'plc',
 				revision: current.revision
 			}

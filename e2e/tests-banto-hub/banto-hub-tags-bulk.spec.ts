@@ -114,7 +114,6 @@ test.describe.serial('banto-hub タグ一括操作 (T18-3b)', () => {
 					dataType: 'i16',
 					decimals: 0,
 					enabled: true,
-					writable: false,
 					tagKind: 'plc'
 				}
 			});

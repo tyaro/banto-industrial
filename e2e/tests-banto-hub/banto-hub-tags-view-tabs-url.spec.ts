@@ -92,7 +92,6 @@ test.describe.serial('banto-hub タグ登録: 中央のタブと URL の状態 (
 				dataType: 'i16',
 				decimals: 0,
 				enabled: true,
-				writable: false,
 				tagKind: 'plc'
 			}
 		});

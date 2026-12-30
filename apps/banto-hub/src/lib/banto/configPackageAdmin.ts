@@ -2,6 +2,7 @@ import {
 	createCollectionGroup,
 	createPlcConnection,
 	createTag,
+	getConfigPackageRegistry,
 	listCollectionGroups,
 	listDrivers,
 	listPlcConnections,
@@ -11,6 +12,7 @@ import {
 	updateTag,
 	isQueuedWhileRunningError,
 	isSecretStateWire,
+	type BlockedReadOnlyTag,
 	type CollectionGroup,
 	type CollectionGroupUpdate,
 	type PlcConnection,
@@ -18,7 +20,6 @@ import {
 	type Tag,
 	type TagInput
 } from './tagRegistryAdmin';
-import { getGroupWritePermission } from './groupWritePermission';
 import { getGrpcSettings, saveGrpcSettings } from './grpcSettingsAdmin';
 import { getMqttSettings, saveMqttSettings, type MqttSettings } from './mqttSettingsAdmin';
 import {
@@ -257,60 +258,46 @@ function resolveMqttCredentials(
 	};
 }
 
-/** 同時に確かめるグループの数。 */
-const PERMISSION_CHECK_CONCURRENCY = 4;
-
 /**
  * パッケージはタグの「以前の設定で読み取り専用」の印を持たないので、印が残ったまま書き出すと
- * 取り込んだ先で書けるようになる。残っていれば書き出さない。確かめられないときも書き出さない。
+ * 取り込んだ先で書けるようになる。残っていれば書き出さない。
  */
-async function assertNoReadOnlyTags(
-	connections: readonly PlcConnection[],
-	groups: readonly CollectionGroup[]
-): Promise<void> {
-	const connectionNameById = new Map(connections.map((c) => [c.id, c.name]));
-	const describe = (group: CollectionGroup) =>
-		`接続 '${connectionNameById.get(group.plcConnectionId)}' のグループ '${group.name}'`;
-	const marked: string[] = [];
-	for (let i = 0; i < groups.length; i += PERMISSION_CHECK_CONCURRENCY) {
-		const results = await Promise.all(
-			groups.slice(i, i + PERMISSION_CHECK_CONCURRENCY).map(async (group) => {
-				try {
-					const { readOnlyTags } = await getGroupWritePermission(group.id);
-					return { group, count: readOnlyTags.length };
-				} catch (error) {
-					const message = error instanceof Error ? error.message : String(error);
-					throw new Error(
-						`${describe(group)} の書込みの可否を確認できないため、書き出せません（${message}）`,
-						{ cause: error }
-					);
-				}
-			})
-		);
-		for (const { group, count } of results) {
-			if (count > 0) marked.push(`${describe(group)}: ${count} 件`);
+function assertNoBlockedTags(blocked: readonly BlockedReadOnlyTag[]): void {
+	const describe = (reason: BlockedReadOnlyTag['reason']): string => {
+		const counts = new Map<number, { label: string; count: number }>();
+		for (const tag of blocked) {
+			if (tag.reason !== reason) continue;
+			const label = `接続 '${tag.connectionName}' のグループ '${tag.groupName}'`;
+			const count = (counts.get(tag.groupId)?.count ?? 0) + 1;
+			counts.set(tag.groupId, { label, count });
 		}
-	}
-	if (marked.length > 0) {
-		throw new Error(
-			`「以前の設定で読み取り専用」のタグがあるため、書き出せません（${marked.join('、')}）。先にグループの設定に合わせてから書き出してください`
-		);
-	}
+		return [...counts.values()].map(({ label, count }) => `${label}: ${count} 件`).join('、');
+	};
+	if (blocked.length === 0) return;
+	const clearable = describe('clearable');
+	const unknown = describe('unknown');
+	throw new Error(
+		[
+			'「以前の設定で読み取り専用」のタグがあるため、書き出せません。',
+			clearable && `先にグループの設定に合わせてください（${clearable}）。`,
+			unknown &&
+				`書けるかを確かめられないタグは、ドライバを入れるか番地を直してから合わせるか、いらなければ削除してください（${unknown}）。`
+		].join('')
+	);
 }
 
 export async function loadConfigPackage(): Promise<ConfigPackage> {
-	const [plcConnections, collectionGroups, tags, sinkGroups, mqtt, grpc, dbResources] =
-		await Promise.all([
-			listPlcConnections(),
-			listCollectionGroups(),
-			listTags(),
-			listSinkGroups(),
-			getMqttSettings(),
-			getGrpcSettings(),
-			listDbResources()
-		]);
-	// 設定を読んだ後に確かめる（読んだ時点の印を見落とす隙を短くする）。
-	await assertNoReadOnlyTags(plcConnections, collectionGroups);
+	// 接続・グループ・タグと印の確認は 1 回の応答だけを使う（別々に読むと、間に変わった
+	// 印を見落とす）。
+	const [registry, sinkGroups, mqtt, grpc, dbResources] = await Promise.all([
+		getConfigPackageRegistry(),
+		listSinkGroups(),
+		getMqttSettings(),
+		getGrpcSettings(),
+		listDbResources()
+	]);
+	assertNoBlockedTags(registry.blockedReadOnlyTags);
+	const { plcConnections, collectionGroups, tags } = registry;
 	return buildConfigPackage({
 		plcConnections,
 		collectionGroups,

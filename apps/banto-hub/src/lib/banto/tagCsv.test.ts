@@ -1254,7 +1254,8 @@ describe('parseTagsCsv', () => {
 	});
 
 	describe('writable の列', () => {
-		const message = '書込みの可否はグループで決めます。writable の列を消してください。';
+		const message =
+			'書込みの可否はグループで決めます。writable の列を消してください。false だった行も、新しく取り込むとグループの許可に従って書けるようになります。';
 		const header = [...TAG_CSV_COLUMNS];
 		const withWritable = [...header.slice(0, 14), 'writable', ...header.slice(14)];
 
