@@ -1012,24 +1012,18 @@ pub(crate) const SETTINGS_NOT_APPLIED: &str = "settings_not_applied";
 const SETTINGS_NOT_APPLIED_DETAIL: &str =
     "設定の反映を待っています。少し待ってから書き込み先を読み直して、確認からやり直してください";
 
-impl WriteSet {
-    /// 書き込み先の識別子(`crate::write_target::target_identifier`)。
-    fn identifier(&self) -> String {
-        crate::write_target::target_identifier(
-            self.conn.as_ref(),
-            &self.tag_row,
-            self.target.map(WriteTarget::as_str),
-            self.all_simulation,
-        )
-    }
+/// DB から読んだ設定の行を catalog の項目と照合するための借用。書込みの関門([`WriteSet`])と、
+/// 書込みの許可の口の `applied`(`crate::hub::group_write`)が同じ条件を使う。
+pub(crate) struct SettingRows<'a> {
+    pub(crate) owner: &'a banto_tags::PlcConnection,
+    /// 許可は見ない(可否は `writable`)。
+    pub(crate) group: &'a banto_tags::CollectionGroup,
+    pub(crate) tag_row: &'a banto_tags::Tag,
+    /// 実効の書込み可否。
+    pub(crate) writable: bool,
+}
 
-    /// broker に載せる接続の指紋(PLC タグだけ)。
-    pub(crate) fn connection_fingerprint(&self) -> Option<WriteTargetFingerprint> {
-        self.conn.as_ref().map(|conn| {
-            crate::write_target::connection_fingerprint(conn, self.target.map(WriteTarget::as_str))
-        })
-    }
-
+impl SettingRows<'_> {
     /// 実効の有効(接続・グループ・タグのどれかが無効なら false。catalog の `enabled` と
     /// 同じ作り方、`crate::hub` の `NamedTag::into_entry`)。
     fn enabled(&self) -> bool {
@@ -1070,10 +1064,50 @@ impl WriteSet {
             && entry.retain == self.tag_row.retain
             // 内部タグは工学値をそのまま保存し、push は送り手が工学値を送る。登録時の
             // scaling は適用せず、catalog にも載らない。
-            && (self.conn.is_none()
+            && (self.tag_row.tag_kind != PLC_TAG_KIND
                 || self.owner.protocol == banto_tags::PUSH_PROTOCOL
                 || entry.scaling == self.tag_row.scaling())
-            && map.matches_string_format(&self.tag_row)
+            && map.matches_string_format(self.tag_row)
+    }
+}
+
+impl WriteSet {
+    /// 書き込み先の識別子(`crate::write_target::target_identifier`)。
+    fn identifier(&self) -> String {
+        crate::write_target::target_identifier(
+            self.conn.as_ref(),
+            &self.tag_row,
+            self.target.map(WriteTarget::as_str),
+            self.all_simulation,
+        )
+    }
+
+    /// broker に載せる接続の指紋(PLC タグだけ)。
+    pub(crate) fn connection_fingerprint(&self) -> Option<WriteTargetFingerprint> {
+        self.conn.as_ref().map(|conn| {
+            crate::write_target::connection_fingerprint(conn, self.target.map(WriteTarget::as_str))
+        })
+    }
+
+    fn rows(&self) -> SettingRows<'_> {
+        SettingRows {
+            owner: &self.owner,
+            group: &self.group,
+            tag_row: &self.tag_row,
+            writable: self.writable,
+        }
+    }
+
+    fn enabled(&self) -> bool {
+        self.rows().enabled()
+    }
+
+    fn matches_catalog(&self, entry: &crate::hub::TagEntry) -> bool {
+        self.rows().matches_catalog(entry)
+    }
+
+    pub(crate) fn matches_applied(&self, entry: &crate::hub::TagEntry, map: &TagMap) -> bool {
+        self.rows().matches_applied(entry, map)
     }
 
     /// DB の一組で見た関門(タグそのもの → プロトコル)。書けなければ理由の語(§7.1、GET の
@@ -1933,7 +1967,7 @@ async fn execute_write_gated(
 
     // #1502 段 1b: 生存信号は不一致もその書込み先の失敗として数える。
     let heartbeat_not_applied =
-        heartbeat_writer.is_some() && !set.matches_heartbeat_catalog(&resolved.entry);
+        heartbeat_writer.is_some() && !set.rows().matches_heartbeat_catalog(&resolved.entry);
     let heartbeat_identity = heartbeat_writer.map(|_| {
         heartbeat_target_id(
             set.conn.as_ref(),

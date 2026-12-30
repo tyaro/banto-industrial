@@ -14,7 +14,8 @@ use super::{
     RequestedValue, WriteDeps, WriteMeta, WriteOutcome, WritePrincipal, WriteRejection,
 };
 use crate::audit::AuditActor;
-use crate::hub::group_write::SwitchError;
+use crate::controller::{CollectionController, RunMode};
+use crate::hub::group_write::{GroupWritePermission, SwitchError};
 use crate::test_support::FakePlcDriver;
 use banto_core::BantoError;
 
@@ -532,4 +533,217 @@ async fn setting_the_same_value_changes_nothing() {
     );
     outcome.result.unwrap();
     assert_eq!(env.manager.revision(), revision);
+}
+
+/// `tags` に「以前の設定で読み取り専用」の印を付けて反映する。
+async fn mark(env: &Env, tags: &[&str]) {
+    for tag in tags {
+        env.sql(&format!(
+            "UPDATE tags SET writable = 0 WHERE id = {}",
+            ids(env, tag).1
+        ))
+        .await;
+    }
+    env.commit().await;
+}
+
+/// 設計 §4.4: 印を外すと、応答の直後の書込みが届く。外していないタグは断る。外す前・印を
+/// 付ける前に読んだ構成を後から反映しても、可否は DB の今の値のまま。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cleared_tag_is_written_at_once_and_an_older_snapshot_changes_nothing() {
+    let env = env().await;
+    let load = async || {
+        banto_collect::RegistrySnapshot::load(&env.pool)
+            .await
+            .unwrap()
+    };
+    let refused = async |tag: &str| {
+        let result = api(&env, ExternalChannel::Rest, tag).await.result;
+        assert!(
+            matches!(result, Err(WriteRejection::NotWritable)),
+            "{tag}: {result:?}"
+        );
+    };
+    let unmarked = load().await;
+    mark(&env, &[HIGH, LOW]).await;
+    refused(HIGH).await;
+    // 印が付く前の構成でも、書けるようには戻らない。
+    env.manager.commit_catalog(&unmarked).await.unwrap();
+    refused(HIGH).await;
+    refused(LOW).await;
+
+    let marked = load().await;
+    let (group, high) = ids(&env, HIGH);
+    env.manager
+        .clear_read_only_for_test(group, high)
+        .await
+        .unwrap();
+    for commit in [false, true] {
+        if commit {
+            env.manager.commit_catalog(&marked).await.unwrap();
+        }
+        for channel in CHANNELS {
+            api(&env, channel, HIGH).await.result.unwrap();
+        }
+        let shown = admin_write_target(&deps(&env), high).await.unwrap();
+        assert!(shown.writable, "{:?}", shown.reason);
+        refused(LOW).await;
+    }
+    assert_eq!(written(&env), vec![wire("40011"); 6]);
+}
+
+/// 印を外す操作の確定の結果が分からなければ、グループを止める。この口では解けず、許可の口で
+/// 決め直すと、DB の印のとおりになる。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_clear_keeps_the_group_closed_until_the_permission_is_set_again() {
+    for stored in [true, false] {
+        let env = env().await;
+        mark(&env, &[HIGH]).await;
+        let (group, high) = ids(&env, HIGH);
+        if stored {
+            env.manager.fail_next_permission_for_test();
+        } else {
+            env.manager.roll_back_next_permission_for_test();
+        }
+        let result = env.manager.clear_read_only_for_test(group, high).await;
+        assert!(matches!(result, Err(SwitchError::NotApplied)), "{result:?}");
+        let result = env.manager.clear_read_only_for_test(group, high).await;
+        assert!(
+            matches!(result, Err(SwitchError::Banto(BantoError::Conflict { .. }))),
+            "{result:?}"
+        );
+        env.commit().await;
+        for tag in [HIGH, LOW] {
+            assert!(api(&env, ExternalChannel::Rest, tag).await.result.is_err());
+        }
+        assert_eq!(written(&env), Vec::<String>::new());
+
+        allow(&env, HIGH, true).await;
+        api(&env, ExternalChannel::Rest, LOW).await.result.unwrap();
+        let outcome = api(&env, ExternalChannel::Rest, HIGH).await;
+        assert_eq!(outcome.result.is_ok(), stored, "{:?}", outcome.result);
+    }
+}
+
+async fn permission_audits(env: &Env) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM audit_log WHERE resource = 'group_write_permission'")
+        .fetch_one(&env.pool)
+        .await
+        .unwrap()
+}
+
+/// 収集を始めた後、`statement` を DB に入れて、その反映を失敗させる。
+async fn fail_apply(env: &mut Env, statement: &str) {
+    let controller = CollectionController::new(env.manager.clone());
+    controller.start(RunMode::Configured).await.unwrap();
+    env.sql(statement).await;
+    env.manager.fail_next_apply_for_test();
+    controller
+        .commit_catalog_and_apply_live()
+        .await
+        .unwrap_err();
+    env.controller = Some(controller);
+}
+
+async fn reapply(env: &Env) {
+    let controller = env.controller.as_ref().unwrap();
+    controller.commit_catalog_and_apply_live().await.unwrap();
+}
+
+/// GET の `applied`。
+async fn applied(env: &Env, group: i64) -> bool {
+    let shown = env.manager.group_write_permission(group).await.unwrap();
+    applied_in(shown)
+}
+
+fn applied_in(shown: GroupWritePermission) -> bool {
+    serde_json::to_value(shown).unwrap()["applied"] == true
+}
+
+/// 番地の変更の反映に失敗したままタグの印を外すと、保存はして `applied` を偽で返す。書込みは
+/// 前の番地にも新しい番地にも届かず、反映し直すと新しい番地に届く。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clearing_a_mark_on_an_unapplied_address_is_not_reported_as_applied() {
+    let mut env = env().await;
+    mark(&env, &[HIGH]).await;
+    let (group, high) = ids(&env, HIGH);
+    fail_apply(
+        &mut env,
+        &format!("UPDATE tags SET address = '40020' WHERE id = {high}"),
+    )
+    .await;
+    assert_eq!(env.manager.tag_map().get(HIGH).unwrap().address, "40011");
+    // 書けないタグの食い違いは見ない。
+    assert!(applied(&env, group).await);
+
+    let shown = env
+        .manager
+        .clear_read_only_for_test(group, high)
+        .await
+        .unwrap();
+    assert!(!applied_in(shown));
+    assert!(!applied(&env, group).await);
+    for channel in CHANNELS {
+        let result = api(&env, channel, HIGH).await.result;
+        assert!(
+            matches!(result, Err(WriteRejection::WriteTargetChanged(_))),
+            "{result:?}"
+        );
+    }
+    assert_eq!(written(&env), Vec::<String>::new());
+
+    reapply(&env).await;
+    assert!(applied(&env, group).await);
+    api(&env, ExternalChannel::Rest, HIGH).await.result.unwrap();
+    assert_eq!(written(&env), [wire("40020")]);
+    env.manager.shutdown().await;
+}
+
+/// 未反映の新しい書けるタグがある間は、GET も PUT も `applied` を偽で返す。同じ値の PUT は
+/// 監査も版も増やさず、止める操作は受ける。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unapplied_new_tag_is_not_reported_as_applied() {
+    let mut env = env().await;
+    let group = ids(&env, HIGH).0;
+    fail_apply(
+        &mut env,
+        &format!(
+            "INSERT INTO tags (name, collection_group_id, address, data_type, writable) \
+             VALUES ('fresh', {group}, '40030', 'u16', 1)"
+        ),
+    )
+    .await;
+    assert!(env.manager.tag_map().get("line.g.fresh").is_none());
+    assert!(!applied(&env, group).await);
+
+    let revision = env.manager.revision();
+    let (shown, changed) = env
+        .manager
+        .set_group_write_for_test(group, true)
+        .await
+        .unwrap();
+    assert!(!applied_in(shown) && !changed);
+    assert_eq!(env.manager.revision(), revision);
+    assert_eq!(permission_audits(&env).await, 0);
+
+    // 書けるタグが無くなるので、止める操作の結果は反映済み。
+    allow(&env, HIGH, false).await;
+    assert!(api(&env, ExternalChannel::Rest, HIGH).await.result.is_err());
+    let (shown, changed) = env
+        .manager
+        .set_group_write_for_test(group, true)
+        .await
+        .unwrap();
+    assert!(!applied_in(shown) && changed);
+    assert!(!applied(&env, group).await);
+    assert_eq!(permission_audits(&env).await, 2);
+
+    reapply(&env).await;
+    assert!(applied(&env, group).await);
+    api(&env, ExternalChannel::Rest, "line.g.fresh")
+        .await
+        .result
+        .unwrap();
+    assert_eq!(written(&env), [wire("40030")]);
+    env.manager.shutdown().await;
 }

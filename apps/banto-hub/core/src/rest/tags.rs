@@ -11,9 +11,10 @@ use banto_tags::{offset_tag_address, parse_tag_address, AddressProbe, OffsetUnit
 
 use super::clock_sync::{clock_sync_get, clock_sync_post, clock_sync_put, plc_clock_get};
 use super::collection_groups::{
-    collection_groups_create, collection_groups_delete, collection_groups_describe,
-    collection_groups_get, collection_groups_list, collection_groups_update, publication_get,
-    publication_put, write_permission_get, write_permission_put,
+    clear_read_only_post, collection_groups_create, collection_groups_delete,
+    collection_groups_describe, collection_groups_get, collection_groups_list,
+    collection_groups_update, publication_get, publication_put, write_permission_get,
+    write_permission_put,
 };
 use super::diagnostics::{range_diagnostic_get, range_diagnostic_post};
 use super::drivers::drivers_list;
@@ -1450,6 +1451,10 @@ pub(super) fn tag_registry_router(
         .route(
             "/api/collection-groups/{id}/write-permission",
             get(write_permission_get).put(write_permission_put),
+        )
+        .route(
+            "/api/collection-groups/{id}/write-permission/clear-read-only",
+            post(clear_read_only_post),
         )
         .route("/api/tags", get(tags_list).post(tags_create))
         .route(
