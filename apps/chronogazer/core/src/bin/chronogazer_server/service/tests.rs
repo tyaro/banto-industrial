@@ -417,7 +417,7 @@ async fn prepare_root_db(layout: &DataLayout, plc_port: Option<u16>) {
                 plc_connection_id: conn.id,
                 period_ms: 100,
                 enabled: true,
-                default_writable: false,
+                writable: false,
                 query_sql: None,
             })
             .await

@@ -41,7 +41,7 @@ async fn seed(pool: &sqlx::SqlitePool, manager: &CollectorManager) -> (i64, i64)
             plc_connection_id: mem.id,
             period_ms: 1_000,
             enabled: true,
-            default_writable: true,
+            writable: true,
             query_sql: None,
         })
         .await

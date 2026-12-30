@@ -138,7 +138,7 @@ async fn group(pool: &SqlitePool, name: &str, conn_id: i64) -> i64 {
             plc_connection_id: conn_id,
             period_ms: 100,
             enabled: true,
-            default_writable: false,
+            writable: false,
             query_sql: None,
         })
         .await

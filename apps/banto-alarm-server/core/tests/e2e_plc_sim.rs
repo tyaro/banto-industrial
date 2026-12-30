@@ -616,7 +616,7 @@ async fn add_plc_and_tag(hub: &TestHub, port: u16) {
             plc_connection_id: connection.id,
             period_ms: 100,
             enabled: true,
-            default_writable: false,
+            writable: false,
             query_sql: None,
         })
         .await

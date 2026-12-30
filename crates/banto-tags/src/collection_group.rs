@@ -58,13 +58,13 @@ fn default_enabled() -> bool {
 }
 
 /// T19 S1-b（UX-34、docs/hub/banto-hub-t19-design.md §2・§3.3、2026-09-02
-/// オーナー決定）: `default_writable` の既定値。UX-34 の全体方針「既定
+/// オーナー決定）: `writable` の既定値。UX-34 の全体方針「既定
 /// ON」に合わせ、`CollectionGroupInput` に列を省略した既存クライアント
 /// （relay-wright/chronogazer にはこの列自体が無いので該当しないが、将来
 /// 追従が遅れた banto-hub クライアントを想定した後方互換）は「既定 ON」の
 /// グループとして作成される - `migrations/0012_collection_groups_add_
 /// default_writable.sql` の列既定値 `1` と揃えてある。
-fn default_writable_true() -> bool {
+fn group_writable_default() -> bool {
     true
 }
 
@@ -86,7 +86,9 @@ pub struct CollectionGroup {
     /// 拒否はこの値に関係なくそのまま効く）。relay-wright/chronogazer の
     /// 収集・書き込み動作はこの列を一切参照しない（`migrations/0012_
     /// collection_groups_add_default_writable.sql` 参照）。
-    pub default_writable: bool,
+    /// 列名は migration 0031 で `writable` に替えた。外の名前は `defaultWritable` のまま。
+    #[serde(rename = "defaultWritable")]
+    pub writable: bool,
     /// 外部 DB 連携 S2（docs/hub/banto-hub-external-db-design.md §4.1・§4.2、
     /// 2026-09-06 オーナー決定「案A」）: このグループが1周期ごとに実行する
     /// SELECT 文（「1 グループ = 1 SELECT = N タグ」）。
@@ -104,10 +106,11 @@ pub struct CollectionGroupInput {
     pub period_ms: i64,
     #[serde(default = "default_enabled")]
     pub enabled: bool,
-    /// T19 S1-b（UX-34）: 省略時は `default_writable_true`（既定 ON、
+    /// T19 S1-b（UX-34）: 省略時は `group_writable_default`（既定 ON、
     /// migration 0012 の列既定値と同じ）。
-    #[serde(default = "default_writable_true")]
-    pub default_writable: bool,
+    // 受け付ける JSON のキーは列の改名（0031）の前のまま。
+    #[serde(rename = "default_writable", default = "group_writable_default")]
+    pub writable: bool,
     /// S2: [`CollectionGroup::query_sql`] の入力側。省略時は `None`
     /// （PLC 接続配下のグループはこれが正しい - `postgres` 接続配下で
     /// 省略した場合は [`validate_query_sql`] が「必須です」エラーにする）。
@@ -341,13 +344,13 @@ fn column_map() -> ColumnMap {
         .column("plcConnectionId", "plc_connection_id")
         .column("periodMs", "period_ms")
         .column("enabled", "enabled")
-        .column("defaultWritable", "default_writable")
+        .column("defaultWritable", "writable")
         .column("querySql", "query_sql")
 }
 
 pub(crate) const RESOURCE: &str = "collection_groups";
 pub(crate) const COLUMNS: &str =
-    "id, name, plc_connection_id, period_ms, enabled, default_writable, query_sql";
+    "id, name, plc_connection_id, period_ms, enabled, writable, query_sql";
 const FK_MESSAGE: &str = "指定されたPLC接続が見つかりません";
 
 /// UNIQUE-violation message for `collection_groups.name`, which is unique
@@ -451,14 +454,14 @@ impl CollectionGroupService {
         // AssertSqlSafe: get() と同じ理由 - COLUMNS 定数のみを埋め込む固定
         // 文字列。値はすべてプレースホルダでバインドする。
         sqlx::query_as::<_, CollectionGroup>(sqlx::AssertSqlSafe(format!(
-            "INSERT INTO collection_groups (name, plc_connection_id, period_ms, enabled, default_writable, query_sql) \
+            "INSERT INTO collection_groups (name, plc_connection_id, period_ms, enabled, writable, query_sql) \
              VALUES (?, ?, ?, ?, ?, ?) RETURNING {COLUMNS}"
         )))
         .bind(input.name.trim())
         .bind(input.plc_connection_id)
         .bind(input.period_ms)
         .bind(input.enabled)
-        .bind(input.default_writable)
+        .bind(input.writable)
         .bind(stored_query_sql)
         .fetch_one(&self.pool)
         .await
@@ -491,14 +494,14 @@ impl CollectionGroupService {
         // AssertSqlSafe: get() と同じ理由 - COLUMNS 定数のみを埋め込む固定
         // 文字列。値はすべてプレースホルダでバインドする。
         sqlx::query_as::<_, CollectionGroup>(sqlx::AssertSqlSafe(format!(
-            "INSERT INTO collection_groups (name, plc_connection_id, period_ms, enabled, default_writable, query_sql) \
+            "INSERT INTO collection_groups (name, plc_connection_id, period_ms, enabled, writable, query_sql) \
              VALUES (?, ?, ?, ?, ?, ?) RETURNING {COLUMNS}"
         )))
         .bind(input.name.trim())
         .bind(input.plc_connection_id)
         .bind(input.period_ms)
         .bind(input.enabled)
-        .bind(input.default_writable)
+        .bind(input.writable)
         .bind(stored_query_sql)
         .fetch_one(&mut *connection)
         .await
@@ -607,14 +610,14 @@ impl CollectionGroupService {
         // AssertSqlSafe: get() と同じ理由 - COLUMNS 定数のみを埋め込む固定
         // 文字列。値はすべてプレースホルダでバインドする。
         let updated = sqlx::query_as::<_, CollectionGroup>(sqlx::AssertSqlSafe(format!(
-            "UPDATE collection_groups SET name = ?, plc_connection_id = ?, period_ms = ?, enabled = ?, default_writable = ?, query_sql = ? \
+            "UPDATE collection_groups SET name = ?, plc_connection_id = ?, period_ms = ?, enabled = ?, writable = ?, query_sql = ? \
              WHERE id = ? RETURNING {COLUMNS}"
         )))
         .bind(input.name.trim())
         .bind(input.plc_connection_id)
         .bind(input.period_ms)
         .bind(input.enabled)
-        .bind(input.default_writable)
+        .bind(input.writable)
         .bind(stored_query_sql)
         .bind(id)
         .fetch_one(&mut *connection)
@@ -805,7 +808,7 @@ mod tests {
             plc_connection_id,
             period_ms: 1_000,
             enabled: true,
-            default_writable: true,
+            writable: true,
             query_sql: None,
         }
     }
@@ -841,17 +844,17 @@ mod tests {
         assert_eq!(created.plc_connection_id, conn_id);
         assert_eq!(created.period_ms, 1_000);
         assert!(created.enabled);
-        assert!(created.default_writable);
+        assert!(created.writable);
 
         let fetched = svc.get(created.id).await.expect("get should succeed");
         assert_eq!(fetched, created);
     }
 
-    /// T19 S1-b（UX-34）: `default_writable` を省略した入力（後方互換 -
+    /// T19 S1-b（UX-34）: `writable` を省略した入力（後方互換 -
     /// 現行 banto-hub クライアントは常に明示的に送るが、JSON 側の
     /// `#[serde(default)]` を裏付けるテスト）は既定 `true` になる。
     #[tokio::test]
-    async fn create_defaults_default_writable_to_true_when_json_omits_it() {
+    async fn create_defaults_writable_to_true_when_json_omits_it() {
         let (_plc_svc, svc, conn_id) = setup().await;
         // `CollectionGroupInput` itself deserializes snake_case (no
         // `#[serde(rename_all = "camelCase")]` - only `CollectionGroup`, the
@@ -865,28 +868,28 @@ mod tests {
             "plc_connection_id": conn_id,
             "period_ms": 1_000,
         }))
-        .expect("deserialize should succeed without default_writable");
+        .expect("deserialize should succeed without writable");
         let created = svc.create(input).await.expect("create should succeed");
-        assert!(created.default_writable);
+        assert!(created.writable);
     }
 
     /// T19 S1-b（UX-34「収集グループ単位で既定値を変更できる」）:
-    /// `default_writable: false` で作成・更新した値が往復する。
+    /// `writable: false` で作成・更新した値が往復する。
     #[tokio::test]
-    async fn create_and_update_round_trip_default_writable_false() {
+    async fn create_and_update_round_trip_writable_false() {
         let (_plc_svc, svc, conn_id) = setup().await;
         let mut input = sample_input("OptOut", conn_id);
-        input.default_writable = false;
+        input.writable = false;
         let created = svc.create(input).await.expect("create should succeed");
-        assert!(!created.default_writable);
+        assert!(!created.writable);
 
         let mut update_input = sample_input("OptOut", conn_id);
-        update_input.default_writable = true;
+        update_input.writable = true;
         let updated = svc
             .update(created.id, update_input)
             .await
             .expect("update should succeed");
-        assert!(updated.default_writable);
+        assert!(updated.writable);
     }
 
     #[tokio::test]
@@ -1825,6 +1828,49 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(max_id, 8);
+    }
+
+    /// 0031 は列の名前だけを替える: 0030 まで当てた DB の値（不可・可の両方）が `writable`
+    /// にそのまま残り、CHECK と DEFAULT も新しい名前で効く。
+    #[tokio::test]
+    async fn migration_0031_renames_default_writable_and_keeps_values() {
+        let pool = banto_storage::connect_sqlite_memory()
+            .await
+            .expect("connect_sqlite_memory");
+        crate::migrate_to(&pool, 30).await.expect("up to 0030");
+        for sql in [
+            "INSERT INTO plc_connections (id, name, protocol) VALUES (1, 'Line1', 'modbus-tcp')",
+            "INSERT INTO collection_groups (id, name, plc_connection_id, period_ms, \
+             default_writable) VALUES (4, 'Off', 1, 1000, 0)",
+            "INSERT INTO collection_groups (id, name, plc_connection_id, period_ms, \
+             default_writable) VALUES (5, 'On', 1, 1000, 1)",
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .execute(&pool)
+                .await
+                .unwrap_or_else(|e| panic!("seed failed ({sql}): {e}"));
+        }
+
+        migrate(&pool).await.expect("0031 should apply");
+
+        let svc = CollectionGroupService::new(pool.clone());
+        assert!(!svc.get(4).await.unwrap().writable);
+        assert!(svc.get(5).await.unwrap().writable);
+        let defaulted: bool = sqlx::query_scalar(
+            "INSERT INTO collection_groups (name, plc_connection_id, period_ms) \
+             VALUES ('New', 1, 1000) RETURNING writable",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(defaulted);
+        assert!(
+            sqlx::query("UPDATE collection_groups SET writable = 2 WHERE id = 4")
+                .execute(&pool)
+                .await
+                .is_err(),
+            "CHECK follows the new name"
+        );
     }
 
     /// 0022 on a database with no groups at all: nothing to park or copy,

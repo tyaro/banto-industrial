@@ -31,7 +31,7 @@ async fn seed_tags(pool: &SqlitePool, n: usize) -> (TagService, Vec<i64>) {
             plc_connection_id: conn.id,
             period_ms: 1000,
             enabled: true,
-            default_writable: true,
+            writable: true,
             query_sql: None,
         })
         .await

@@ -1991,7 +1991,7 @@ mod tests {
                 plc_connection_id: conn,
                 period_ms: 100,
                 enabled: true,
-                default_writable: false,
+                writable: false,
                 query_sql: None,
             };
             let tag_input = |name: &str, group: i64, address: &str, data_type: &str| TagInput {

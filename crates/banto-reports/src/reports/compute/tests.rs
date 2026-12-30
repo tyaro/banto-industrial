@@ -162,7 +162,7 @@ impl Env {
                 plc_connection_id: conn,
                 period_ms,
                 enabled: true,
-                default_writable: true,
+                writable: true,
                 query_sql: None,
             })
             .await

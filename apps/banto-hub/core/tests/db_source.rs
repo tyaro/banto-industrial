@@ -180,7 +180,7 @@ fn query_group_input(name: &str, conn_id: i64, sql: &str) -> CollectionGroupInpu
         plc_connection_id: conn_id,
         period_ms: PERIOD_MS,
         enabled: true,
-        default_writable: true,
+        writable: true,
         query_sql: Some(sql.to_string()),
     }
 }

@@ -639,7 +639,7 @@ async fn create_group(
             plc_connection_id: connection_id,
             period_ms,
             enabled: true,
-            default_writable: false,
+            writable: false,
             query_sql: sql.map(str::to_string),
         })
         .await

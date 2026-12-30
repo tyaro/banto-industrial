@@ -1181,7 +1181,7 @@ async fn pending_apply_collection_group_update_conflicts_when_row_changed_out_of
                 plc_connection_id: conn_id,
                 period_ms: 100,
                 enabled: true,
-                default_writable: true,
+                writable: true,
                 query_sql: None,
             },
         )

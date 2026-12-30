@@ -161,7 +161,7 @@ async fn run(mode: Mode) {
             plc_connection_id: conn.id,
             period_ms: 60000,
             enabled: true,
-            default_writable: true,
+            writable: true,
             query_sql: None,
         })
         .await
@@ -528,7 +528,7 @@ async fn fc22_hint_run() {
             plc_connection_id: conn.id,
             period_ms: 60000,
             enabled: true,
-            default_writable: true,
+            writable: true,
             query_sql: None,
         })
         .await

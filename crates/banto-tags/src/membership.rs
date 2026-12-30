@@ -214,7 +214,7 @@ mod tests {
             plc_connection_id,
             period_ms: 1_000,
             enabled: true,
-            default_writable: true,
+            writable: true,
             query_sql: None,
         }
     }
@@ -545,11 +545,15 @@ mod tests {
             .await
             .unwrap()
             .id;
-        let g = CollectionGroupService::new(pool.clone())
-            .create(group_input("G1", conn_id))
-            .await
-            .unwrap()
-            .id;
+        // 0028 の時点の列名（0031 より前）なので、グループもサービスを通さず直接入れる。
+        let g: i64 = sqlx::query_scalar(
+            "INSERT INTO collection_groups (name, plc_connection_id, period_ms) \
+             VALUES ('G1', ?, 1000) RETURNING id",
+        )
+        .bind(conn_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         // 0028 の時点には `tags.write_kind`（0030）が無く、今の `TagService` は書けないので
         // 生の SQL で入れる。
         let mut ids = Vec::new();

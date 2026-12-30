@@ -452,7 +452,7 @@ impl RegistrySnapshot {
         .await
         .map_err(|err| CollectError::Registry(banto_core::BantoError::Storage(err.to_string())))?;
         let groups = sqlx::query_as::<_, CollectionGroup>(
-            "SELECT id, name, plc_connection_id, period_ms, enabled, default_writable, \
+            "SELECT id, name, plc_connection_id, period_ms, enabled, writable, \
              query_sql \
              FROM collection_groups ORDER BY id",
         )
@@ -1420,7 +1420,7 @@ pub(crate) mod tests {
             plc_connection_id: conn_id,
             period_ms,
             enabled: true,
-            default_writable: true,
+            writable: true,
             query_sql: None,
         }
     }
@@ -1541,7 +1541,7 @@ pub(crate) mod tests {
                 plc_connection_id: 10,
                 period_ms: 1_000,
                 enabled: true,
-                default_writable: true,
+                writable: true,
                 query_sql: None,
             },
             CollectionGroup {
@@ -1550,7 +1550,7 @@ pub(crate) mod tests {
                 plc_connection_id: 20,
                 period_ms: 1_000,
                 enabled: false,
-                default_writable: true,
+                writable: true,
                 query_sql: None,
             },
         ];
@@ -2879,7 +2879,7 @@ pub(crate) mod tests {
             plc_connection_id: conn,
             period_ms,
             enabled: true,
-            default_writable: false,
+            writable: false,
             query_sql: None,
         }
     }

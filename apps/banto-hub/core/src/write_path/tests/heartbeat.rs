@@ -307,7 +307,7 @@ async fn env() -> Env {
             plc_connection_id: conn.id,
             period_ms: 1_000,
             enabled: true,
-            default_writable: true,
+            writable: true,
             query_sql: None,
         })
         .await
@@ -1297,7 +1297,7 @@ async fn publication_hides_writes_by_channel_and_aborts_visible_batch_siblings()
             plc_connection_id: env.conn_id,
             period_ms: 1_000,
             enabled: true,
-            default_writable: true,
+            writable: true,
             query_sql: None,
         })
         .await

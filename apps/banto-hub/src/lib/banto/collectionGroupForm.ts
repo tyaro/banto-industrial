@@ -123,7 +123,7 @@ export function blankGroupForm(defaultPeriodMs: number): CollectionGroupFormStat
 		enabled: true,
 		// T19 S1-b（UX-34 全体方針「既定 ON」）: 新規グループ自体の既定値
 		// も ON から始める（サーバー側の列既定値、`banto_tags::
-		// collection_group::default_writable_true` と揃える）。
+		// collection_group::group_writable_default` と揃える）。
 		defaultWritable: true,
 		// S3: 新規作成は接続を選ぶまで postgres かどうか決まらないため
 		// 空文字列から始める（`selectedIsDbSource`側で表示を出し分ける -

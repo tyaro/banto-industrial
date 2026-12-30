@@ -1398,7 +1398,7 @@ async fn commit_catalog_and_notify_removes_a_session_once_the_last_group_is_disa
                 plc_connection_id: group.plc_connection_id,
                 period_ms: group.period_ms,
                 enabled: false,
-                default_writable: group.default_writable,
+                writable: group.writable,
                 // 外部 DB 連携 S2: 既存行の SQL 文をそのまま持ち回る
                 // （この経路はグループを無効化するだけで、SQL 文を
                 // 書き換える意図は無い）。

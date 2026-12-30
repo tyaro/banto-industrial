@@ -517,7 +517,7 @@ mod tests {
             plc_connection_id: conn_id,
             period_ms: 1_000,
             enabled,
-            default_writable: true,
+            writable: true,
             query_sql: sql.map(str::to_string),
         }
     }
@@ -862,7 +862,7 @@ mod tests {
                 plc_connection_id: conn.id,
                 period_ms: 1_000,
                 enabled: true,
-                default_writable: false,
+                writable: false,
                 query_sql: Some("SELECT a FROM v1".to_string()),
             })
             .await

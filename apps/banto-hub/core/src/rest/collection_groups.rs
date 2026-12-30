@@ -67,7 +67,7 @@ use super::{
 /// create/update that never mentions it) keeps the same default as the
 /// column itself (`migrations/0012_collection_groups_add_default_writable
 /// .sql`'s `DEFAULT 1`, and `banto_tags::collection_group::
-/// default_writable_true`) - UX-34's overall "既定 ON" policy, mirrored the
+/// group_writable_default`) - UX-34's overall "既定 ON" policy, mirrored the
 /// same way `default_plc_word_order` mirrors migration `0010`'s column
 /// default.
 fn default_group_writable() -> bool {
@@ -84,10 +84,10 @@ pub struct CollectionGroupPayload {
     pub enabled: bool,
     /// T19 S1-b（UX-34）: このグループへ新規タグを登録するときの
     /// `writable` チェックボックスの既定値。省略時は `default_group_writable`
-    /// （既定 ON、`banto_tags::collection_group::default_writable_true`と
+    /// （既定 ON、`banto_tags::collection_group::group_writable_default`と
     /// 同じ既定値）。
-    #[serde(default = "default_group_writable")]
-    pub default_writable: bool,
+    #[serde(rename = "defaultWritable", default = "default_group_writable")]
+    pub writable: bool,
     /// 外部 DB 連携 S2（docs/hub/banto-hub-external-db-design.md §4.1・§4.2）:
     /// `protocol = "postgres"` の接続配下のグループが1周期ごとに実行する
     /// SELECT 文。`#[serde(default)]`（= `None`）なので、この列を知らない
@@ -106,8 +106,8 @@ impl From<CollectionGroupPayload> for CollectionGroupInput {
             period_ms: payload.period_ms,
             enabled: payload.enabled,
             // T19 S1-b: wired through - see `CollectionGroupPayload::
-            // default_writable`'s doc comment.
-            default_writable: payload.default_writable,
+            // writable`'s doc comment.
+            writable: payload.writable,
             // 外部 DB 連携 S2: 同上 - `postgres` 接続配下のグループでは必須、
             // それ以外では指定不可（`banto_tags` 側の `validate_query_sql`
             // が両方向を強制する）。

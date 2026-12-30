@@ -177,7 +177,7 @@ async fn save_groups(
             plc_connection_id: parent,
             period_ms: g.period_ms,
             enabled: g.enabled,
-            default_writable: true,
+            writable: true,
             query_sql: None,
         };
         let (id, publication) = if let Some(prev) = previous {
@@ -190,7 +190,7 @@ async fn save_groups(
             .await
             .map_err(storage_error)?;
             if prev.period_ms != g.period_ms || prev.enabled != g.enabled {
-                input.default_writable = row.default_writable;
+                input.writable = row.writable;
                 input.query_sql = row.query_sql;
                 service.update_tx(conn, row.id, input).await?;
             }
@@ -312,7 +312,7 @@ mod tests {
         .await
         .unwrap();
         sqlx::query(
-            "INSERT INTO collection_groups(id,name,plc_connection_id,period_ms,default_writable)
+            "INSERT INTO collection_groups(id,name,plc_connection_id,period_ms,writable)
             VALUES(1,'g',1,1000,0)",
         )
         .execute(&mut *tx)
@@ -347,7 +347,7 @@ mod tests {
         .unwrap();
         assert_eq!(c, (false, settings.to_owned()));
         let defaults: bool =
-            sqlx::query_scalar("SELECT default_writable FROM collection_groups WHERE id=1")
+            sqlx::query_scalar("SELECT writable FROM collection_groups WHERE id=1")
                 .fetch_one(&mut *tx)
                 .await
                 .unwrap();
