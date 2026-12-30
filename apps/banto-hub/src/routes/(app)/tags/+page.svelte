@@ -269,7 +269,11 @@
 	import { buildDuplicateFormValues } from '#lib/banto/tagDuplicate.js';
 	import { nextTagNameOnAddressChange } from '#lib/banto/tagNamePrefill.js';
 	import { tagFormToInput, type TagFormState as FormState } from '#lib/banto/tagFormInput.js';
-	import { isNeverWritable, provisionalWritable } from '#lib/banto/tagWritePermission.js';
+	import {
+		copyBecomesWritable,
+		isNeverWritable,
+		provisionalWritable
+	} from '#lib/banto/tagWritePermission.js';
 	import {
 		effectiveWriteKind,
 		HEARTBEAT_HELP,
@@ -595,6 +599,32 @@
 		const group = groups.find((g) => g.id === row.collectionGroupId);
 		const protocol = connectionForGroupId(String(row.collectionGroupId))?.protocol;
 		return provisionalWritable(group, row, { tagKind: row.tagKind, protocol });
+	}
+
+	/** `source` の写し（複製・オフセットコピー）で、書けるタグが新しくできるか。 */
+	function becomesWritableByCopy(
+		source: Tag,
+		copy: { collectionGroupId: string; tagKind: TagKind; writableArea: boolean | undefined }
+	): boolean {
+		const sourceGroupId = String(source.collectionGroupId);
+		return copyBecomesWritable(
+			{
+				group: groups.find((g) => String(g.id) === sourceGroupId),
+				tag: source,
+				traits: {
+					tagKind: source.tagKind,
+					protocol: connectionForGroupId(sourceGroupId)?.protocol
+				}
+			},
+			{
+				group: groups.find((g) => String(g.id) === copy.collectionGroupId),
+				traits: {
+					tagKind: copy.tagKind,
+					protocol: connectionForGroupId(copy.collectionGroupId)?.protocol,
+					writableArea: copy.writableArea
+				}
+			}
+		);
 	}
 
 	/**
@@ -1027,6 +1057,16 @@
 			FIELD_LABELS
 		);
 	});
+
+	const duplicateBecomesWritable = $derived(
+		drawerMode === 'create' &&
+			duplicateSource !== null &&
+			becomesWritableByCopy(duplicateSource, {
+				collectionGroupId: createForm.collectionGroupId,
+				tagKind: createForm.tagKind,
+				writableArea: createWritableArea
+			})
+	);
 
 	/**
 	 * TAG-P0-2（docs/hub/banto-hub-desktop-plan.md §9.3、2026-08-10 実装メモ）:
@@ -5768,6 +5808,22 @@
 			: null
 	);
 
+	/** 書けないタグのコピーのうち、書けるようになる件数。 */
+	const bulkOffsetBecomesWritableCount = $derived.by(() => {
+		const sources = Object.fromEntries(selectedTags.map((t) => [t.id, t]));
+		return (bulkOffsetCopyResult?.rows ?? []).filter((row) => {
+			const source: Tag | undefined = sources[row.sourceId];
+			return (
+				source !== undefined &&
+				becomesWritableByCopy(source, {
+					collectionGroupId: String(row.collectionGroupId),
+					tagKind: source.tagKind,
+					writableArea: row.writableArea
+				})
+			);
+		}).length;
+	});
+
 	const bulkOffsetCopyTagsJson = $derived(
 		bulkOffsetCopyTagInputs ? JSON.stringify(bulkOffsetCopyTagInputs) : null
 	);
@@ -8026,6 +8082,17 @@
 												</div>
 												{@render previewLimitNote(bulkOffsetCopyResult.rows.length)}
 
+												{#if bulkOffsetBecomesWritableCount > 0}
+													<p
+														class="warn"
+														role="note"
+														data-testid="tag-bulk-offset-copy-becomes-writable"
+													>
+														書き込み不可のタグ {bulkOffsetBecomesWritableCount}
+														件のコピーは、書き込めるようになります。
+													</p>
+												{/if}
+
 												{#if bulkOffsetCopyResult.errors.length > 0}
 													<div class="struct-collisions" data-testid="tag-bulk-offset-copy-errors">
 														<p class="err">
@@ -8532,6 +8599,11 @@
 			<div class="conflict-panel">
 				<h4 class="conflict-title">複製元との差分</h4>
 				<p class="note">複製元: {externalNameForTag(duplicateSource)}</p>
+				{#if duplicateBecomesWritable}
+					<p class="warn" role="note" data-testid="tag-duplicate-becomes-writable">
+						複製元は書き込み不可ですが、新しいタグは書き込めるようになります。
+					</p>
+				{/if}
 				{#if duplicateDiff && duplicateDiff.length === 0}
 					<p class="note">複製元と同じ内容です（名前・アドレスも含め差分はまだありません）。</p>
 				{:else if duplicateDiff}

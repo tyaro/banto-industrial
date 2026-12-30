@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { isNeverWritable, provisionalWritable } from './tagWritePermission';
+import { copyBecomesWritable, isNeverWritable, provisionalWritable } from './tagWritePermission';
 
 const PLC = { tagKind: 'plc', protocol: 'slmp' } as const;
 
@@ -32,5 +32,25 @@ describe('provisionalWritable', () => {
 	it('これから作るタグには印が無い。グループが未選択なら偽', () => {
 		expect(provisionalWritable({ writable: true }, undefined, PLC)).toBe(true);
 		expect(provisionalWritable(undefined, undefined, PLC)).toBe(false);
+	});
+});
+
+describe('copyBecomesWritable', () => {
+	const on = { writable: true };
+	const off = { writable: false };
+	const copy = { group: on, traits: PLC };
+
+	it('書けない元（印、または許可の無いグループ）から書けるタグができるときだけ真', () => {
+		expect(copyBecomesWritable({ group: on, tag: off, traits: PLC }, copy)).toBe(true);
+		expect(copyBecomesWritable({ group: off, tag: on, traits: PLC }, copy)).toBe(true);
+		expect(copyBecomesWritable({ group: on, tag: on, traits: PLC }, copy)).toBe(false);
+	});
+
+	it('新しいタグが書けないなら偽', () => {
+		const source = { group: on, tag: off, traits: PLC };
+		expect(copyBecomesWritable(source, { group: off, traits: PLC })).toBe(false);
+		expect(
+			copyBecomesWritable(source, { group: on, traits: { ...PLC, writableArea: false } })
+		).toBe(false);
 	});
 });

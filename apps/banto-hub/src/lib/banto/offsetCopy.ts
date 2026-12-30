@@ -144,6 +144,8 @@ export interface OffsetCopyRow {
 	sourceAddress: string;
 	name: string;
 	address: string;
+	/** コピー先の番地が書き込める領域か（画面の注意にだけ使い、登録の本文には入れない）。 */
+	writableArea?: boolean;
 	collectionGroupId: number;
 	dataType: TagDataType;
 	stringLength?: number | null;
@@ -244,6 +246,7 @@ export function assembleOffsetCopy(
 			sourceAddress: source.address,
 			name,
 			address: newAddress,
+			writableArea: result.writableArea ?? undefined,
 			collectionGroupId: source.collectionGroupId,
 			dataType: source.dataType,
 			stringLength: source.dataType === 'string' ? source.stringLength : undefined,

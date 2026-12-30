@@ -272,3 +272,98 @@ test('Hub /tags: 生存信号のタグは、開いて保存しても種類が変
 	await expect(pane.getByText('書き込めなくなるため、保存できません')).toBeVisible();
 	await expect(writeKind).toHaveValue('heartbeat');
 });
+
+test('Hub /tags: 書けないタグの複製・オフセットコピーは、書けるようになることを追加の前に示す', async ({
+	page,
+	baseURL
+}) => {
+	const traffic = recordTraffic(page, new URL(baseURL!).origin);
+	// 模擬の fetch を包んで、タグを作る本文を控える（模擬はネットワークを通らない）。
+	await page.addInitScript(() => {
+		const w = window as unknown as { __tagPosts: string[] };
+		w.__tagPosts = [];
+		const native = window.fetch;
+		let current: typeof fetch = native;
+		Object.defineProperty(window, 'fetch', {
+			configurable: true,
+			get: () => current,
+			set: (next: typeof fetch) => {
+				current = (input, init) => {
+					const url =
+						typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+					if (init?.method === 'POST' && /\/api\/tags(\/batch)?$/.test(url))
+						w.__tagPosts.push(String(init.body));
+					return next(input, init);
+				};
+			}
+		});
+	});
+	await page.goto(TAGS_URL);
+	await groupNode(page, 'pump').click();
+	await expect(page.getByRole('gridcell', { name: 'pump_flow', exact: true })).toBeVisible();
+	// 印のあるタグは画面から作れないので、模擬の口へ直接送る。
+	const status = await page.evaluate(async () => {
+		const tags: { name: string; collectionGroupId: number }[] = await (
+			await window.fetch('/api/tags')
+		).json();
+		const response = await window.fetch('/api/tags', {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				name: 'demo_marked',
+				collectionGroupId: tags.find((t) => t.name === 'pump_flow')!.collectionGroupId,
+				address: '40300',
+				dataType: 'u16',
+				decimals: 0,
+				enabled: true,
+				writable: false
+			})
+		});
+		(window as unknown as { __tagPosts: string[] }).__tagPosts.length = 0;
+		return response.status;
+	});
+	expect(status).toBe(201);
+	const search = page.getByPlaceholder('外部名・名前・アドレスで検索');
+	await search.fill('demo_marked');
+	const marked = page.getByRole('gridcell', { name: 'demo_marked', exact: true });
+
+	// オフセットコピーのプレビュー。
+	await page.getByTestId('tag-selection-mode-toggle').click();
+	await marked.click();
+	await page.getByTestId('tag-bulk-offset-copy-open').click();
+	await page.getByTestId('tag-bulk-offset-copy-words').fill('10');
+	await expect(page.getByTestId('tag-bulk-offset-copy-becomes-writable')).toContainText(
+		'書き込み不可のタグ 1 件'
+	);
+	await page.getByTestId('tag-selection-mode-toggle').click();
+
+	// 単体の複製。読み取り専用の番地を入れると消える。
+	await marked.click();
+	await page.getByTestId('tag-duplicate-button').click();
+	const create = page.getByRole('complementary', { name: '新規作成' });
+	const note = create.getByTestId('tag-duplicate-becomes-writable');
+	await expect(note).toBeVisible();
+	await create.getByLabel('アドレス').fill('30300');
+	await expect(note).toHaveCount(0);
+	await create.getByLabel('アドレス').fill('40310');
+	await expect(note).toBeVisible();
+	await create.getByRole('button', { name: '保存して閉じる' }).click();
+	await expect(create).toBeHidden();
+
+	const result = await page.evaluate(async () => ({
+		posts: (window as unknown as { __tagPosts: string[] }).__tagPosts,
+		tags: (await (await window.fetch('/api/tags')).json()) as {
+			name: string;
+			address: string;
+			writable: boolean;
+		}[]
+	}));
+	expect(result.posts).toHaveLength(1);
+	expect(result.posts[0]).not.toContain('writable');
+	expect(result.tags.find((t) => t.name === 'demo_marked')).toMatchObject({
+		address: '40300',
+		writable: false
+	});
+	expect(traffic.forbidden()).toEqual([]);
+	expect(traffic.unsupported).toEqual([]);
+});

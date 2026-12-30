@@ -29,3 +29,21 @@ export function provisionalWritable(
 ): boolean {
 	return group?.writable === true && tag?.writable !== false && !isNeverWritable(traits);
 }
+
+/**
+ * 複製・オフセットコピーで、書けないタグから書けるタグができるか（§4.4。追加の前に示す）。
+ * 新しいタグには印が付かない。
+ */
+export function copyBecomesWritable(
+	source: {
+		group: Pick<CollectionGroup, 'writable'> | undefined;
+		tag: Pick<Tag, 'writable'>;
+		traits: TagWriteTraits;
+	},
+	copy: { group: Pick<CollectionGroup, 'writable'> | undefined; traits: TagWriteTraits }
+): boolean {
+	return (
+		!provisionalWritable(source.group, source.tag, source.traits) &&
+		provisionalWritable(copy.group, undefined, copy.traits)
+	);
+}
