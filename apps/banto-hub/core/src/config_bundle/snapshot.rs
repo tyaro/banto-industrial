@@ -17,6 +17,8 @@ pub(crate) struct Snapshot {
     pub(crate) non_plc: HashSet<String>,
     /// 実効で書けるタグの（接続・グループ・名前）。`saved` の `writable` は設定の値そのもの。
     pub(crate) effective_writable: HashSet<(String, String, String)>,
+    /// 書込みを許可していないグループの（接続・グループ）の名前。
+    pub(crate) denied_groups: HashSet<(String, String)>,
     pub(crate) pending: bool,
     pub(crate) revision: String,
 }
@@ -117,8 +119,9 @@ pub(crate) async fn load(
     {
         stops.entry(id).or_default().insert(route);
     }
+    let mut denied_groups = HashSet::new();
     for r in sqlx::query(
-        "SELECT g.id,c.name AS conn,g.name,g.period_ms,g.enabled,
+        "SELECT g.id,c.name AS conn,g.name,g.period_ms,g.enabled,g.writable,
                             json_array(g.id,g.plc_connection_id,g.writable,g.query_sql) AS extra
                          FROM collection_groups g JOIN plc_connections c ON c.id=g.plc_connection_id
                          ORDER BY c.name,g.name,g.id",
@@ -136,6 +139,9 @@ pub(crate) async fn load(
                 .get(&id)
                 .map_or(Settings::FILTERS_APPLIED, Settings::from_stops),
         };
+        if !r.try_get::<bool, _>("writable")? {
+            denied_groups.insert((g.connection.clone(), g.name.clone()));
+        }
         definition(
             &mut hash,
             &mut ownership,
@@ -268,6 +274,7 @@ pub(crate) async fn load(
         saved,
         non_plc,
         effective_writable,
+        denied_groups,
         pending: !pending.is_empty(),
         revision: hex::encode(hash.finalize()),
     })

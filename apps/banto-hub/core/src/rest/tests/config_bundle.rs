@@ -1,6 +1,6 @@
 use super::common::{
     admin_delete, admin_post, admin_put, issue_api_key, session_call, session_login,
-    session_request, test_env, TestEnv, CLIENT_HEADER,
+    session_request, test_env, test_env_with_drivers, TestEnv, CLIENT_HEADER,
 };
 use crate::{
     db::Db,
@@ -446,6 +446,86 @@ async fn protected_block_rejects_the_whole_update_and_tag_metadata_survives_vali
         .unwrap();
     assert_eq!(comment, "keep");
     assert_eq!(successes(&env).await, 2);
+}
+
+async fn configuration_rows(env: &TestEnv) -> (i64, i64, Vec<(String, String)>) {
+    let (connections, pending): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM plc_connections),
+                (SELECT COUNT(*) FROM hub_config_bundle_pending)",
+    )
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    let tags = sqlx::query_as("SELECT name, write_kind FROM tags ORDER BY id")
+        .fetch_all(&env.pool)
+        .await
+        .unwrap();
+    (connections, pending, tags)
+}
+
+/// 受入 14: 許可していないグループへ生存信号を置く宣言は、dry-run で位置を示して断る。
+/// 本適用しても何も保存しない。
+#[tokio::test]
+async fn acceptance_14_a_bundle_cannot_put_a_heartbeat_into_a_group_that_is_off() {
+    let env = test_env().await;
+    let mut body = full_bundle();
+    body.as_object_mut().unwrap().remove("wordBlocks");
+    body["tags"][0]["writeKind"] = json!("normal");
+    let (first, _) = preview(&env, body.clone()).await;
+    apply(&env, &body, &first, StatusCode::OK).await;
+    sqlx::query("UPDATE collection_groups SET writable = 0")
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let (etag, _) = preview(&env, body.clone()).await;
+    let before = configuration_rows(&env).await;
+
+    let mut changed = body.clone();
+    changed["tags"][0]["writeKind"] = json!("heartbeat");
+    let mut added = body.clone();
+    let mut tag = changed["tags"][0].clone();
+    tag["name"] = json!("alive2");
+    tag["address"] = json!("D102");
+    added["tags"].as_array_mut().unwrap().push(tag);
+    for (declared, index) in [(&changed, 0), (&added, 1)] {
+        let (status, reply) =
+            admin_put(&env.router, PATH, &env.admin_token, declared.clone()).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+        assert_eq!(
+            reply["field_errors"][0]["field"],
+            format!("tags[{index}].writeKind")
+        );
+        // 確認できない宣言の本適用は、今までどおり 412。
+        apply(&env, declared, &etag, StatusCode::PRECONDITION_FAILED).await;
+        assert_eq!(configuration_rows(&env).await, before);
+    }
+
+    // すでに生存信号の同じタグは、そのまま宣言できる。
+    sqlx::query("UPDATE tags SET write_kind = 'heartbeat'")
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    preview(&env, changed).await;
+}
+
+/// 受入 14: 保存の後でしか分からない理由（書込みに対応しないドライバ）も、本適用はタグ名を示し、
+/// 何も保存しない。
+#[tokio::test]
+async fn acceptance_14_applying_a_bundle_names_the_unwritable_heartbeat() {
+    let env = test_env_with_drivers(crate::test_support::drivers_with_read_only_slmp()).await;
+    let mut body = full_bundle();
+    body.as_object_mut().unwrap().remove("wordBlocks");
+    let (etag, _) = preview(&env, body.clone()).await;
+    let before = configuration_rows(&env).await;
+    let reply = apply(&env, &body, &etag, StatusCode::UNPROCESSABLE_ENTITY).await;
+    assert_eq!(
+        reply["field_errors"][0]["field"], "configuration",
+        "{reply}"
+    );
+    let message = reply["field_errors"][0]["message"].as_str().unwrap();
+    assert!(message.contains("line1.fast.alive"), "{message}");
+    assert_eq!(configuration_rows(&env).await, before);
+    assert!(!env.manager.bundle_pending());
 }
 
 #[tokio::test]

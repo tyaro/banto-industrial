@@ -214,6 +214,25 @@ pub(crate) fn drivers_with_word_delay(
     drivers_with(delay, None, None)
 }
 
+/// SLMP のドライバに書込みの能力が無い（番地は書ける領域でも書けない）。
+pub(crate) fn drivers_with_read_only_slmp() -> crate::broker_glue::HubDrivers {
+    let mut registry = banto_driver_api::DriverRegistry::new();
+    for protocol in ["modbus-tcp", "slmp"] {
+        let mut driver = FakePlcDriver::new(protocol);
+        if protocol == "slmp" {
+            driver = driver.read_only();
+        }
+        registry
+            .register(banto_driver_api::DriverEntry::session(std::sync::Arc::new(
+                driver,
+            )))
+            .expect("fake PLC driver ids are distinct");
+    }
+    crate::host_provided::register_host_provided(&mut registry)
+        .expect("host-provided ids are distinct");
+    crate::broker_glue::HubDrivers::new(std::sync::Arc::new(registry))
+}
+
 /// #1668: `protocol` のドライバだけが、1 回の要求で書く口に対応する。
 pub(crate) fn drivers_with_write_together(protocol: &str) -> crate::broker_glue::HubDrivers {
     drivers_with(None, None, Some(protocol))

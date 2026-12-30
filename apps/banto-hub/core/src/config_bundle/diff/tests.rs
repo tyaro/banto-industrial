@@ -33,6 +33,7 @@ fn snapshot() -> Snapshot {
         ),
         non_plc: HashSet::new(),
         effective_writable: [("line".into(), "status".into(), "a".into())].into(),
+        denied_groups: Default::default(),
         pending: false,
         revision: "41".into(),
     }

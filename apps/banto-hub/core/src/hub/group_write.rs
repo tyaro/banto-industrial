@@ -19,6 +19,7 @@
 //!   可否は戻らない（`Inner::apply_held_groups`）。**解けるのは、同じ口でもう一度許可を
 //!   決めて成功したとき**（DB と同じ値への PUT でもよい。監査に残る）と、Hub を起動し直した
 //!   とき（DB の値で始まる）。止める前に読んだ確認の値では解けない。GET の `applied` が偽なら、この状態か反映の途中。
+//!   停止の識別に使う乱数を取れなかったときは、取り直せるまで PUT を断る（[`HoldId`]）。
 
 use super::publication::{Route, Settings};
 use super::CollectorManager;
@@ -86,14 +87,10 @@ impl From<BantoError> for SwitchError {
 
 /// 1 回の停止の識別。catalog の版は Hub の起動ごとに 0 から始まるので、乱数も合わせて、前の
 /// 起動の停止とも重ならないようにする（前の停止で読んだ確認の値で、今の停止を解かせない）。
-pub(super) type HoldId = (u64, [u8; 16]);
-
-fn hold_id(revision: u64) -> HoldId {
-    let mut nonce = [0; 16];
-    // 失敗しても止めることを優先する（同じ起動の中では版だけで重ならない）。
-    let _ = getrandom::fill(&mut nonce);
-    (revision, nonce)
-}
+///
+/// 乱数が `None`（取れなかった）の停止は、解除できない。版だけの確認の値は、前の起動の停止と
+/// 重なりうる。停止は保ち、GET・PUT のたびに取り直す（`CollectorManager::held_at`）。
+pub(super) type HoldId = (u64, Option<[u8; 16]>);
 
 /// 1 つのタグの、今の許可での可否と、切り替えた後の可否。
 struct Row {
@@ -337,7 +334,9 @@ impl CollectorManager {
             inner.revision += 1;
             let revision = inner.revision;
             if hold {
-                inner.held_groups.insert(group, hold_id(revision));
+                inner
+                    .held_groups
+                    .insert(group, (revision, self.hold_nonce()));
             } else {
                 inner.held_groups.remove(&group);
             }
@@ -346,9 +345,30 @@ impl CollectorManager {
         self.revision_tx.send_replace(revision);
     }
 
+    /// 止めたままなら、その停止の識別。乱数がまだ無ければここで取り直す。取り直しと読取りは
+    /// 同じ lock の中なので、取り直しの後に前の値を返すことはない。
     fn held_at(&self, group: i64) -> Option<HoldId> {
-        let inner = self.inner.lock().expect("hub state lock poisoned");
-        inner.held_groups.get(&group).copied()
+        let mut inner = self.inner.lock().expect("hub state lock poisoned");
+        let held = inner.held_groups.get_mut(&group)?;
+        if held.1.is_none() {
+            held.1 = self.hold_nonce();
+        }
+        Some(*held)
+    }
+
+    fn hold_nonce(&self) -> Option<[u8; 16]> {
+        #[cfg(test)]
+        if self.fail_hold_nonce.load(Ordering::SeqCst) {
+            return None;
+        }
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce).ok().map(|()| nonce)
+    }
+
+    /// 停止の識別に使う乱数の取得を失敗させる（試験だけ）。
+    #[cfg(test)]
+    pub(crate) fn fail_hold_nonce_for_test(&self, fail: bool) {
+        self.fail_hold_nonce.store(fail, Ordering::SeqCst);
     }
 
     /// 稼働中の catalog で書けるタグの数。
@@ -395,6 +415,13 @@ impl CollectorManager {
         if state.confirmation() != expected {
             return Err(BantoError::Conflict {
                 message: "書込みの許可か、対象のタグ・公開の設定が変わりました。最新の内容を確認してからやり直してください。".into(),
+                current: None,
+            }
+            .into());
+        }
+        if matches!(state.held, Some((_, None))) {
+            return Err(BantoError::Conflict {
+                message: "停止の確認に使う値を作れないため、まだ解除できません。最新の内容を確認してからやり直してください。続くときは Hub を起動し直してください。".into(),
                 current: None,
             }
             .into());

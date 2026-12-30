@@ -394,6 +394,11 @@ async fn apply(
     ownership::claim(&mut tx, &before, &desired, registry)
         .await
         .map_err(save_error)?;
+    // 書けない生存信号は、`save_error` で丸めずにタグ名を示す（何も保存しない）。
+    let saved = banto_collect::RegistrySnapshot::load_connection(&mut tx)
+        .await
+        .map_err(|_| unavailable())?;
+    super::reject_new_unwritable_heartbeats(&old, &saved)?;
     let catalog = super::preflight_transaction(&mut tx, &old)
         .await
         .map_err(|e| save_error(e.0))?;

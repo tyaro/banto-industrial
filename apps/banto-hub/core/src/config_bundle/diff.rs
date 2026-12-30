@@ -232,6 +232,21 @@ pub(crate) fn compare(snapshot: &Snapshot, desired: &Bundle) -> Result<Diff, Fie
                 "参照先の収集グループがありません",
             ));
         }
+        // 生存信号を、書込みを許可していないグループへ新しく置くことはできない（設計 §4.5）。
+        // 新しいグループは許可で作るので、今あるグループだけを見る。
+        if t.write_kind == banto_tags::WRITE_KIND_HEARTBEAT
+            && snapshot
+                .denied_groups
+                .contains(&(t.connection.clone(), t.group.clone()))
+            && tags
+                .get(&t.key())
+                .is_none_or(|old| old.write_kind != banto_tags::WRITE_KIND_HEARTBEAT)
+        {
+            return Err(error(
+                format!("tags[{i}].writeKind"),
+                "このグループは書込みを許可していないため、生存信号を置けません。書込みを許可しているグループに置いてください",
+            ));
+        }
         let name = external_name(&t.connection, &t.group, &t.name);
         if snapshot.non_plc.contains(&name)
             || tags

@@ -19,6 +19,7 @@
 //!   `crate::hub::group_write`、前の版の DB の値を決める移行は [`migration`]。
 //! - ドライバのレジストリは起動の後に変わらないので、同じ行からは同じ答えになる。
 
+use banto_collect::RegistrySnapshot;
 use banto_driver_api::DriverRegistry;
 use banto_tags::{CollectionGroup, PlcConnection, Tag};
 use sqlx::SqliteConnection;
@@ -71,6 +72,47 @@ pub(crate) fn effective_writable(
     group.writable
         && tag.stored_writable
         && write_capability(registry, conn, tag) == WriteCapability::Writable
+}
+
+/// 変更の後に実効で書けない生存信号のタグのうち、この変更で**新しく生まれる**ものの外部名
+/// （`接続.グループ.タグ`。設計 §4.5）。変更の前から書けなかった同じ ID の生存信号は数えない
+/// （ドライバが無い接続などがある DB で、無関係な編集やそれを直す編集を止めないため）。
+/// タグ・グループ・接続の `enabled` は見ない（専用の口と同じ）。番地を解釈するのは生存信号の
+/// タグだけ。
+pub(crate) fn new_unwritable_heartbeats(
+    registry: &DriverRegistry,
+    before: &RegistrySnapshot,
+    after: &RegistrySnapshot,
+) -> Vec<String> {
+    let before = unwritable_heartbeats(registry, before);
+    let mut names: Vec<_> = unwritable_heartbeats(registry, after)
+        .into_iter()
+        .filter(|(id, _)| !before.contains_key(id))
+        .collect();
+    names.sort_unstable();
+    names.into_iter().map(|(_, name)| name).collect()
+}
+
+/// 実効で書けない生存信号のタグの（ID → 外部名）。
+fn unwritable_heartbeats(
+    registry: &DriverRegistry,
+    snapshot: &RegistrySnapshot,
+) -> HashMap<i64, String> {
+    let connections: HashMap<i64, &PlcConnection> =
+        snapshot.connections.iter().map(|c| (c.id, c)).collect();
+    let groups: HashMap<i64, &CollectionGroup> =
+        snapshot.groups.iter().map(|g| (g.id, g)).collect();
+    snapshot
+        .tags
+        .iter()
+        .filter(|tag| tag.write_kind == banto_tags::WRITE_KIND_HEARTBEAT)
+        .filter_map(|tag| {
+            let group = groups.get(&tag.collection_group_id)?;
+            let conn = connections.get(&group.plc_connection_id)?;
+            (!effective_writable(registry, conn, group, tag))
+                .then(|| (tag.id, format!("{}.{}.{}", conn.name, group.name, tag.name)))
+        })
+        .collect()
 }
 
 /// `conn` の取引の中で読んだ行から、実効で書けるタグの ID を求める。`group` があれば
