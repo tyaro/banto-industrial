@@ -32,6 +32,7 @@ fn snapshot() -> Snapshot {
             json!({"connections":[connection()],"groups":[group()],"tags":[tag("a"),tag("b")],"wordBlocks":[block()]}),
         ),
         non_plc: HashSet::new(),
+        effective_writable: [("line".into(), "status".into(), "a".into())].into(),
         pending: false,
         revision: "41".into(),
     }

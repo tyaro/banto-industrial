@@ -209,6 +209,7 @@ struct TestApp {
     pool: SqlitePool,
     manager: Arc<CollectorManager>,
     write_control: Arc<WriteControl>,
+    write_audit: WriteAuditService,
     /// T15-4/T12 と同じ non-spawning peek を直接操作する(`stop_and_join`で
     /// セッション無し状態を作る)ためのハンドル - `tests/t15_write_peek.rs`
     /// と同じ理由。
@@ -338,7 +339,7 @@ async fn test_app(label: &str) -> TestApp {
         local_admin,
         events_tx,
         write_control.clone(),
-        write_audit,
+        write_audit.clone(),
         mqtt,
         grpc_server,
         banto_hub_core::profile_paths::DEFAULT_PROFILE_ID.to_string(),
@@ -351,6 +352,7 @@ async fn test_app(label: &str) -> TestApp {
         pool,
         manager,
         write_control,
+        write_audit,
         sessions,
         controller,
         _env: env,
@@ -1284,7 +1286,7 @@ async fn read_now_is_422_for_an_address_the_modbus_driver_refuses() {
 
 /// SLMP の接続に Modbus 綴り(`400001`)。シミュレータに読み書きの要求が 1 つも届かない。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn read_now_and_write_are_422_and_send_the_broker_nothing_for_a_refused_address() {
+async fn a_refused_address_is_422_to_read_and_not_writable_and_reaches_no_broker() {
     let app = test_app("bad-address-no-broker").await;
     let sim = Simulator::start().await;
     let (tag_id, name) = make_hand_edited_string_tag(
@@ -1326,7 +1328,8 @@ async fn read_now_and_write_are_422_and_send_the_broker_nothing_for_a_refused_ad
         json!({ "v": "abc" }),
     )
     .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body:?}");
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body:?}");
+    assert_eq!(body["error"], "not_writable");
 
     assert_eq!(
         sim.read_command_count(),
@@ -1339,14 +1342,16 @@ async fn read_now_and_write_are_422_and_send_the_broker_nothing_for_a_refused_ad
         "no write reached the PLC"
     );
 
-    // Where the address is parsed in the write path today: inside gate 8's PLC branch,
-    // i.e. AFTER the log-before-write row is inserted (`execute_write`: `insert_pending`
-    // → `write_plc_string_tag` → `build_plc_string_write_request`). The refusal is
-    // confirmed on that row (`failed` + detail); no `ok` row exists. R2b-2c did not move
-    // the parse - this pins the order as it is.
+    // An address the driver cannot read is not a writable kind (`write_permission`,
+    // docs/simple-tag-setup-design.md §4.2), so the write stops at gate 2, before the
+    // log-before-write row and before the write path parses the address (it used to be
+    // a 422 with a `failed` row there). Only the refusal is audited (by the periodic
+    // writer - flush it before reading).
+    app.write_audit.write_pending().await.unwrap();
     let rows = audit_rows(&app, tag_id).await;
     assert_eq!(rows.len(), 1, "{rows:?}");
-    assert_eq!(rows[0].1, "failed", "{rows:?}");
+    assert_eq!(rows[0].1, "rejected", "{rows:?}");
+    assert_eq!(rows[0].2.as_deref(), Some("not_writable"), "{rows:?}");
     sim.stop();
 }
 

@@ -301,6 +301,7 @@ pub(crate) mod word_blocks;
 pub mod write_audit;
 pub mod write_control;
 pub mod write_path;
+pub(crate) mod write_permission;
 /// #1280（docs/hub/hub-manual-write-design.md §4.3）: 管理画面からの手動書き込みの
 /// 書き込み先の識別子と、確認のモーダルに見せる書き込み先。
 pub mod write_target;

@@ -960,9 +960,14 @@ async fn gate_modbus_connection_now_passes_the_protocol_gate_and_fails_only_at_t
     assert_eq!(body["error"], "write_failed");
 }
 
-/// #131 (2026-09-01) gate coverage: `write_path::execute_write`'s protocol
-/// gate (gate 5) still rejects a connection whose protocol has no
-/// `banto_broker` driver - proven here with `"virtual"`
+/// A tag whose address no driver can read as writable is refused at gate 2
+/// (`not_writable`), before the protocol gate, even when the stored
+/// `tags.writable` is set: the catalog carries the effective answer
+/// (`write_permission`, docs/simple-tag-setup-design.md §4.2). Before that
+/// (#131, 2026-09-01) this row passed gate 2 and was refused by the protocol
+/// gate with a 501 `write_unsupported_protocol`; that gate stays as a second
+/// line of defence. Exercised with a connection whose protocol has no
+/// `banto_broker` driver, `"virtual"`
 /// (`banto_tags::ALLOWED_PROTOCOLS` allows it at the registry layer, but
 /// `HubSessions::is_broker_managed` does not, so it is a genuine
 /// still-unsupported protocol string, unlike `"modbus-tcp"` above). A `plc`
@@ -976,7 +981,7 @@ async fn gate_modbus_connection_now_passes_the_protocol_gate_and_fails_only_at_t
 /// `crates/banto-tags/src/plc_connection.rs`'s
 /// `the_sql_check_accepts_nothing_beyond_allowed_protocols`-style tests).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn gate_unsupported_broker_protocol_is_501_write_unsupported_protocol() {
+async fn gate_unsupported_broker_protocol_is_403_not_writable() {
     let app = test_app("gate-unsupported-protocol").await;
     let (_tag_id, external_name) = make_tag(
         &app,
@@ -1016,8 +1021,8 @@ async fn gate_unsupported_broker_protocol_is_501_write_unsupported_protocol() {
         json!({ "v": 1 }),
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{body:?}");
-    assert_eq!(body["error"], "write_unsupported_protocol");
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body:?}");
+    assert_eq!(body["error"], "not_writable");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

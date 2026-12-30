@@ -292,6 +292,17 @@ pub(crate) fn resolve_plc_address(
     entry: &crate::hub::TagEntry,
     tag_row: &banto_tags::Tag,
 ) -> Result<TagSpec, String> {
+    parse_plc_address(registry, &conn.protocol, &entry.address, tag_row)
+}
+
+/// [`resolve_plc_address`] の本体。実効の書込み可否(`crate::write_permission`)も、実際の
+/// 書込みと同じ解釈になるようにこれで番地の種類を調べる。
+pub(crate) fn parse_plc_address(
+    registry: &banto_driver_api::DriverRegistry,
+    protocol: &str,
+    address: &str,
+    tag_row: &banto_tags::Tag,
+) -> Result<TagSpec, String> {
     let Some(kind) = banto_tags::tag_kind(
         &tag_row.data_type,
         tag_row.string_length,
@@ -299,12 +310,12 @@ pub(crate) fn resolve_plc_address(
     ) else {
         return Err(format!("未対応のデータ型です: {}", tag_row.data_type));
     };
-    let Some(driver) = registry.get(&conn.protocol) else {
-        return Err(format!("ドライバ {} がありません", conn.protocol));
+    let Some(driver) = registry.get(protocol) else {
+        return Err(format!("ドライバ {protocol} がありません"));
     };
     let driver_address = driver
         .base()
-        .parse_address(entry.address.trim(), &kind)
+        .parse_address(address.trim(), &kind)
         .map_err(|err| err.message().to_string())?;
     Ok(TagSpec::new(driver_address, kind))
 }

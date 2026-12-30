@@ -306,7 +306,14 @@ pub struct Tag {
     /// checked here - see this struct's module-level validation doc comment
     /// on [`validate_tag_input`] for why that question belongs to the write
     /// stack (T2-4), not the registry.
-    pub writable: bool,
+    // This is the **stored** flag (`tags.writable`; the JSON and column names stay
+    // `writable`), not the answer to "can this tag be written": an old row on a
+    // read-only address may still carry it. banto-hub derives the effective answer
+    // in one place (`write_permission`, docs/simple-tag-setup-design.md §4.3).
+    // (Not a doc comment: the OpenAPI description is unchanged.)
+    #[serde(rename = "writable")]
+    #[sqlx(rename = "writable")]
+    pub stored_writable: bool,
     /// One of [`ALLOWED_WRITE_KINDS`] (#1502 段 1a): `"heartbeat"` only on a
     /// `writable` tag. Default `"normal"` (`migrations/0030_tags_write_kind.sql`).
     #[serde(default = "default_write_kind")]
@@ -1525,7 +1532,7 @@ async fn placement_for_update_tx(
                     || before.string_encoding == input.string_encoding)
                 // With an unparseable address the driver cannot tell whether
                 // this is a writable area. Do not newly enable writing here.
-                && (!input.writable || before.writable)
+                && (!input.writable || before.stored_writable)
             {
                 let row: Option<(i64, String, String)> = sqlx::query_as(PLACEMENT_CONNECTION_SQL)
                     .bind(input.collection_group_id)
@@ -2050,7 +2057,7 @@ impl Tag {
             unit: self.unit.clone(),
             decimals: self.decimals,
             enabled: self.enabled,
-            writable: self.writable,
+            writable: self.stored_writable,
             write_kind: Some(self.write_kind.clone()),
             tag_kind: self.tag_kind.clone(),
             expression: self.expression.clone(),
@@ -5559,7 +5566,7 @@ mod tests {
         input.writable = true;
         input.retain = true;
         let created = svc.create(input).await.expect("create should succeed");
-        assert!(created.writable);
+        assert!(created.stored_writable);
         assert_eq!(created.tag_kind, "plc");
         assert_eq!(created.expression, None);
         assert!(created.retain);
@@ -5597,7 +5604,7 @@ mod tests {
         });
         let input: TagInput = serde_json::from_value(payload).expect("legacy payload deserializes");
         let created = svc.create(input).await.expect("create should succeed");
-        assert!(!created.writable);
+        assert!(!created.stored_writable);
         assert_eq!(created.tag_kind, "plc");
         assert_eq!(created.expression, None);
         assert!(!created.retain);
@@ -5697,7 +5704,7 @@ mod tests {
         assert_eq!(created.address, "");
         assert_eq!(created.expression, None);
         assert!(created.retain);
-        assert!(created.writable);
+        assert!(created.stored_writable);
     }
 
     /// A `computed`/`internal` tag whose group sits under an ordinary (non-
@@ -5880,12 +5887,12 @@ mod tests {
         coil.address = "00001".to_string();
         coil.data_type = "bit".to_string();
         coil.writable = true;
-        assert!(svc.create(coil).await.unwrap().writable);
+        assert!(svc.create(coil).await.unwrap().stored_writable);
 
         let mut holding = sample_input("HR1", group_id);
         holding.address = "40001".to_string();
         holding.writable = true;
-        assert!(svc.create(holding).await.unwrap().writable);
+        assert!(svc.create(holding).await.unwrap().stored_writable);
     }
 
     /// A non-writable tag on a read-only area is unaffected - the check only
@@ -5899,7 +5906,7 @@ mod tests {
         input.address = "10001".to_string();
         input.data_type = "bit".to_string();
         input.writable = false;
-        assert!(!svc.create(input).await.unwrap().writable);
+        assert!(!svc.create(input).await.unwrap().stored_writable);
     }
 
     /// Direct unit coverage of the address-shape helper: only a 5/6-digit
@@ -6591,7 +6598,7 @@ mod tests {
             .expect("a db tag under a postgres group should be accepted");
         assert_eq!(created.tag_kind, DB_TAG_KIND);
         assert_eq!(created.address, "rate_per_min");
-        assert!(!created.writable);
+        assert!(!created.stored_writable);
     }
 
     /// §6-10「v1 は読み取り専用」: `writable: true` は**エラーにせず**
@@ -6607,14 +6614,14 @@ mod tests {
             .create(input)
             .await
             .expect("writable must be normalized, not rejected");
-        assert!(!created.writable);
+        assert!(!created.stored_writable);
 
         // ...and the same on the update path (a tag flipped writable later
         // must not become writable either).
         let mut update = db_tag_input("Rate", group_id, "rate");
         update.writable = true;
         let updated = svc.update(created.id, update).await.expect("update");
-        assert!(!updated.writable);
+        assert!(!updated.stored_writable);
     }
 
     #[tokio::test]
@@ -7371,7 +7378,7 @@ mod tests {
                 unit: Some("degC".to_string()),
                 decimals: 2,
                 enabled: false,
-                writable: true,
+                stored_writable: true,
                 write_kind: "normal".to_string(),
                 tag_kind: "plc".to_string(),
                 expression: None,

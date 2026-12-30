@@ -15,6 +15,8 @@ pub(crate) struct Snapshot {
     pub(super) ownership: Ownership,
     pub(crate) saved: Bundle,
     pub(crate) non_plc: HashSet<String>,
+    /// 実効で書けるタグの（接続・グループ・名前）。`saved` の `writable` は設定の値そのもの。
+    pub(crate) effective_writable: HashSet<(String, String, String)>,
     pub(crate) pending: bool,
     pub(crate) revision: String,
 }
@@ -130,6 +132,9 @@ pub(crate) async fn load(
         saved.groups.push(g);
     }
 
+    let writable_ids =
+        crate::write_permission::effective_writable_tags(&mut *conn, registry, None).await?;
+    let mut effective_writable = HashSet::new();
     let mut expressions = Vec::new();
     for r in sqlx::query("SELECT t.id,c.name AS conn,g.name AS grp,t.name,t.address,t.data_type,t.enabled,t.expression,
                          t.writable,t.write_kind,t.tag_kind,
@@ -152,7 +157,11 @@ pub(crate) async fn load(
             }
             non_plc.insert(external_name(&t.connection,&t.group,&t.name));
         }
-        definition(&mut hash,&mut ownership,&t,r.try_get("id")?,r.try_get::<&str,_>("extra")?)?;
+        let id = r.try_get::<i64,_>("id")?;
+        if writable_ids.contains(&id) {
+            effective_writable.insert((t.connection.clone(),t.group.clone(),t.name.clone()));
+        }
+        definition(&mut hash,&mut ownership,&t,id,r.try_get::<&str,_>("extra")?)?;
         saved.tags.push(t);
     }
 
@@ -244,6 +253,7 @@ pub(crate) async fn load(
         ownership,
         saved,
         non_plc,
+        effective_writable,
         pending: !pending.is_empty(),
         revision: hex::encode(hash.finalize()),
     })

@@ -204,13 +204,18 @@ pub(crate) fn compare(snapshot: &Snapshot, desired: &Bundle) -> Result<Diff, Fie
             continue;
         }
         external.insert(external_name(&t.connection, &t.group, &t.name));
+        let writable = snapshot.effective_writable.contains(&(
+            t.connection.clone(),
+            t.group.clone(),
+            t.name.clone(),
+        ));
         for parent in [
             (t.connection.as_str(), ""),
             (t.connection.as_str(), t.group.as_str()),
         ] {
             let effect = effects.entry(parent).or_default();
             effect.undeclared += 1;
-            effect.writable += usize::from(t.writable);
+            effect.writable += usize::from(writable);
         }
         if t.enabled && t.data_type != banto_tags::STRING_DATA_TYPE {
             *counts.entry((&t.connection, &t.group)).or_insert(0usize) += 1;

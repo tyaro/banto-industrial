@@ -1,0 +1,82 @@
+//! 種類ごとの表。経路どうしの一致は `crate::write_path` の試験（`admin_ui_target`）で見る。
+
+use super::*;
+use crate::test_support::{plc_conn, test_drivers};
+use WriteCapability::{ReadOnly, Unknown, Writable};
+
+fn group() -> CollectionGroup {
+    CollectionGroup {
+        id: 1,
+        name: "g".into(),
+        plc_connection_id: 1,
+        period_ms: 1_000,
+        enabled: true,
+        default_writable: false,
+        query_sql: None,
+    }
+}
+
+fn tag(tag_kind: &str, address: &str, data_type: &str, stored_writable: bool) -> Tag {
+    Tag {
+        id: 1,
+        name: "t".into(),
+        comment: String::new(),
+        collection_group_id: 1,
+        address: address.into(),
+        data_type: data_type.into(),
+        string_length: None,
+        string_encoding: "utf8".into(),
+        raw_lo: None,
+        raw_hi: None,
+        eng_lo: None,
+        eng_hi: None,
+        unit: None,
+        decimals: 0,
+        enabled: true,
+        stored_writable,
+        write_kind: banto_tags::WRITE_KIND_NORMAL.into(),
+        tag_kind: tag_kind.into(),
+        expression: None,
+        retain: false,
+        revision: 1,
+    }
+}
+
+#[test]
+fn a_tag_is_writable_only_with_the_stored_flag_and_a_writable_kind() {
+    let registry = test_drivers().registry;
+    for (protocol, kind, address, data_type, capability) in [
+        ("slmp", "plc", "D100", "i16", Writable),
+        ("slmp", "plc", " D100 ", "i16", Writable),
+        ("modbus-tcp", "plc", "40001", "i16", Writable),
+        ("modbus-tcp", "plc", "00001", "bit", Writable),
+        ("modbus-tcp", "plc", "10001", "bit", ReadOnly),
+        ("modbus-tcp", "plc", "30001", "i16", ReadOnly),
+        ("virtual", "internal", "", "f32", Writable),
+        ("virtual", "computed", "", "f32", ReadOnly),
+        ("postgres", "db", "col", "f32", ReadOnly),
+        ("push", "plc", "line.temp", "f32", ReadOnly),
+        // ドライバが無い・番地を解釈できない・番地を持たない接続の下の PLC タグ。
+        ("no-driver", "plc", "D100", "i16", Unknown),
+        ("modbus-tcp", "plc", "bogus", "i16", Unknown),
+        ("modbus-tcp", "plc", "", "i16", Unknown),
+        ("modbus-tcp", "plc", "40001", "no-type", Unknown),
+        ("virtual", "plc", "40001", "i16", Unknown),
+    ] {
+        let conn = plc_conn(1, protocol, 1);
+        for stored in [true, false] {
+            let tag = tag(kind, address, data_type, stored);
+            let case = format!("{protocol} {kind} {address:?} {data_type} stored={stored}");
+            assert_eq!(
+                write_capability(&registry, &conn, &tag),
+                capability,
+                "{case}"
+            );
+            assert_eq!(
+                effective_writable(&registry, &conn, &group(), &tag),
+                stored && capability == Writable,
+                "{case}"
+            );
+        }
+    }
+}

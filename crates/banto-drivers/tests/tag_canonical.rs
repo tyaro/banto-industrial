@@ -326,7 +326,7 @@ async fn writable_area_and_64_bit_follow_the_drivers() {
     writable_label.writable = true;
     let saved = f.tags.create(writable_label).await.unwrap();
     assert_eq!(
-        (saved.address.as_str(), saved.writable),
+        (saved.address.as_str(), saved.stored_writable),
         ("@Tank1.Level", true)
     );
     assert_eq!(

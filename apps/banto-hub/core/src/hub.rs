@@ -540,6 +540,7 @@ pub struct TagEntry {
     pub enabled: bool,
     /// Write opt-in (design §4 "メタデータ: ...書き込み可否(§6)を catalog 系
     /// API で公開", §6 item 1).
+    // 実効の可否(`crate::write_permission`)。DB の印そのものではない。
     pub writable: bool,
     /// One of `banto_tags::ALLOWED_TAG_KINDS` (`"plc"`/`"computed"`/
     /// `"internal"`, design §4.2). T2-3 deferred exposing this in the catalog
@@ -717,7 +718,10 @@ impl TagMap {
 /// whose group or connection row cannot be found (should not happen - both
 /// are `NOT NULL REFERENCES ... ON DELETE RESTRICT` - but defensive against
 /// a future relaxation) is skipped rather than panicking.
-pub async fn build_catalog(pool: &SqlitePool) -> Result<TagMap, banto_core::BantoError> {
+pub async fn build_catalog(
+    pool: &SqlitePool,
+    registry: &banto_driver_api::DriverRegistry,
+) -> Result<TagMap, banto_core::BantoError> {
     // R2b-1d: read through `RegistrySnapshot::load` (read-only) rather than a
     // `PlcConnectionService` of its own - banto-hub's non-test code builds connection
     // services only with the registry (design §4.2). The catalog never reads secrets.
@@ -725,12 +729,12 @@ pub async fn build_catalog(pool: &SqlitePool) -> Result<TagMap, banto_core::Bant
         .await
         .map_err(|err| banto_core::BantoError::Storage(err.to_string()))?;
     snapshot.secrets.clear();
-    build_catalog_from(&snapshot)
+    build_catalog_from(&snapshot, registry)
 }
 
 /// The external name of one tag: `{connection}.{group}.{tag}` (design §4.1).
 /// The **only** place that joins the three names - the catalog and the
-/// collision check (#635) both go through [`catalog_entries`], which calls
+/// collision check (#635) both go through [`named_tags`], which calls
 /// this, so the two can never disagree on how a name is assembled.
 pub fn external_name(connection: &str, group: &str, tag: &str) -> String {
     format!("{connection}.{group}.{tag}")
@@ -785,17 +789,25 @@ impl ExternalNameCollision {
     }
 }
 
-/// Every catalog entry of `snapshot`, sorted in catalog order - the one
-/// assembly shared by [`build_catalog_from`] and
-/// [`external_name_collisions`].
-fn catalog_entries(snapshot: &RegistrySnapshot) -> Vec<TagEntry> {
+/// A tag with its owners and its external name.
+struct NamedTag<'a> {
+    external_name: String,
+    conn: &'a banto_tags::PlcConnection,
+    group: &'a banto_tags::CollectionGroup,
+    tag: &'a banto_tags::Tag,
+}
+
+/// Every tag of `snapshot`, sorted in catalog order - the one assembly shared
+/// by [`build_catalog_from`] and [`external_name_collisions`]. The collision
+/// check stops here: it needs no driver, so no address is parsed for it.
+fn named_tags(snapshot: &RegistrySnapshot) -> Vec<NamedTag<'_>> {
     let connections = &snapshot.connections;
     let groups = &snapshot.groups;
     let tags = &snapshot.tags;
     let conn_by_id: HashMap<i64, _> = connections.iter().map(|c| (c.id, c)).collect();
     let group_by_id: HashMap<i64, _> = groups.iter().map(|g| (g.id, g)).collect();
 
-    let mut entries: Vec<TagEntry> = Vec::with_capacity(tags.len());
+    let mut named = Vec::with_capacity(tags.len());
     for tag in tags {
         let Some(group) = group_by_id.get(&tag.collection_group_id) else {
             continue;
@@ -803,6 +815,28 @@ fn catalog_entries(snapshot: &RegistrySnapshot) -> Vec<TagEntry> {
         let Some(conn) = conn_by_id.get(&group.plc_connection_id) else {
             continue;
         };
+        named.push(NamedTag {
+            external_name: external_name(&conn.name, &group.name, &tag.name),
+            conn,
+            group,
+            tag,
+        });
+    }
+
+    named.sort_by(|a, b| {
+        (&a.conn.name, &a.group.name, &a.tag.name).cmp(&(&b.conn.name, &b.group.name, &b.tag.name))
+    });
+    named
+}
+
+impl NamedTag<'_> {
+    fn into_entry(self, registry: &banto_driver_api::DriverRegistry) -> TagEntry {
+        let NamedTag {
+            external_name,
+            conn,
+            group,
+            tag,
+        } = self;
         // 収集がスケーリングを掛ける・値が機器の生の値になるのは、PLC の接続（ブローカー
         // 管理のドライバ）の PLC タグだけ。push は送り手が工学値を送り、virtual・
         // postgres は式・SQL の結果（`banto_collect::config` の `ResolvedConnection::Plc`）。
@@ -815,8 +849,8 @@ fn catalog_entries(snapshot: &RegistrySnapshot) -> Vec<TagEntry> {
                 banto_tags::POSTGRES_PROTOCOL,
             ]
             .contains(&conn.protocol.as_str());
-        entries.push(TagEntry {
-            external_name: external_name(&conn.name, &group.name, &tag.name),
+        TagEntry {
+            external_name,
             tag_key: tag_key(tag.id),
             ids: (conn.id, group.id, tag.id),
             connection: conn.name.clone(),
@@ -828,7 +862,7 @@ fn catalog_entries(snapshot: &RegistrySnapshot) -> Vec<TagEntry> {
             decimals: tag.decimals,
             period_ms: group.period_ms,
             enabled: conn.enabled && group.enabled && tag.enabled,
-            writable: tag.writable,
+            writable: crate::write_permission::effective_writable(registry, conn, group, tag),
             tag_kind: tag.tag_kind.clone(),
             expression: tag.expression.clone(),
             retain: tag.retain,
@@ -839,18 +873,13 @@ fn catalog_entries(snapshot: &RegistrySnapshot) -> Vec<TagEntry> {
             scaling: on_plc_connection.then(|| tag.scaling()).flatten(),
             raw_device_value: on_plc_connection && tag.scaling().is_none(),
             heartbeat: tag.write_kind == banto_tags::WRITE_KIND_HEARTBEAT,
-        });
+        }
     }
-
-    entries.sort_by(|a, b| {
-        (&a.connection, &a.group, &a.name).cmp(&(&b.connection, &b.group, &b.name))
-    });
-    entries
 }
 
-/// Group sorted entries by external name and keep the shared ones.
-fn collisions_in(entries: &[TagEntry]) -> Vec<ExternalNameCollision> {
-    let mut by_name: HashMap<&str, Vec<&TagEntry>> = HashMap::new();
+/// Group sorted tags by external name and keep the shared ones.
+fn collisions_in(entries: &[NamedTag<'_>]) -> Vec<ExternalNameCollision> {
+    let mut by_name: HashMap<&str, Vec<&NamedTag<'_>>> = HashMap::new();
     let mut order: Vec<&str> = Vec::new();
     for entry in entries {
         let members = by_name.entry(entry.external_name.as_str()).or_default();
@@ -868,10 +897,10 @@ fn collisions_in(entries: &[TagEntry]) -> Vec<ExternalNameCollision> {
                 tags: members
                     .iter()
                     .map(|entry| CollidingTag {
-                        ids: entry.ids,
-                        connection: entry.connection.clone(),
-                        group: entry.group.clone(),
-                        name: entry.name.clone(),
+                        ids: (entry.conn.id, entry.group.id, entry.tag.id),
+                        connection: entry.conn.name.clone(),
+                        group: entry.group.name.clone(),
+                        name: entry.tag.name.clone(),
                     })
                     .collect(),
             })
@@ -882,7 +911,7 @@ fn collisions_in(entries: &[TagEntry]) -> Vec<ExternalNameCollision> {
 /// External names shared by more than one tag in `snapshot` (#635). Pure;
 /// assembles names exactly as [`build_catalog_from`] does.
 pub fn external_name_collisions(snapshot: &RegistrySnapshot) -> Vec<ExternalNameCollision> {
-    collisions_in(&catalog_entries(snapshot))
+    collisions_in(&named_tags(snapshot))
 }
 
 /// A collision that a registry write would **create** (#635): `introduced`
@@ -931,9 +960,9 @@ pub fn new_external_name_collisions(
     before: &RegistrySnapshot,
     after: &RegistrySnapshot,
 ) -> Vec<NewExternalNameCollision> {
-    let before_names: HashMap<i64, String> = catalog_entries(before)
+    let before_names: HashMap<i64, String> = named_tags(before)
         .into_iter()
-        .map(|entry| (entry.ids.2, entry.external_name))
+        .map(|named| (named.tag.id, named.external_name))
         .collect();
     external_name_collisions(after)
         .into_iter()
@@ -965,13 +994,17 @@ fn warn_external_name_collisions(old: &TagMap, new: &TagMap) {
 /// Build the external-name catalog from one registry snapshot. This is kept
 /// separate from the pool-reading compatibility wrapper so a catalog commit
 /// and a collector preflight can use exactly the same logical registry read.
-pub fn build_catalog_from(snapshot: &RegistrySnapshot) -> Result<TagMap, banto_core::BantoError> {
-    let entries = catalog_entries(snapshot);
-    let collisions = collisions_in(&entries);
+pub fn build_catalog_from(
+    snapshot: &RegistrySnapshot,
+    registry: &banto_driver_api::DriverRegistry,
+) -> Result<TagMap, banto_core::BantoError> {
+    let named = named_tags(snapshot);
+    let collisions = collisions_in(&named);
 
-    let mut by_external = HashMap::with_capacity(entries.len());
-    let mut ordered = Vec::with_capacity(entries.len());
-    for entry in entries {
+    let mut by_external = HashMap::with_capacity(named.len());
+    let mut ordered = Vec::with_capacity(named.len());
+    for entry in named {
+        let entry = entry.into_entry(registry);
         // #635: a shared external name is listed once (at its first
         // position); the lookup keeps the last entry, as before.
         let name = entry.external_name.clone();
@@ -2495,7 +2528,7 @@ impl CollectorManager {
         snapshot: &RegistrySnapshot,
         stops: publication::Stops,
     ) -> Result<PreparedCatalog, String> {
-        let map = build_catalog_from(snapshot)
+        let map = build_catalog_from(snapshot, self.registry())
             .map_err(|e| format!("catalog の検証に失敗しました: {e}"))?;
         let computed =
             computed::build_plan(&map).map_err(|e| format!("演算タグの検証に失敗しました: {e}"))?;
@@ -2648,7 +2681,7 @@ impl CollectorManager {
             ));
             format!("レジストリのスナップショット取得に失敗しました: {err}")
         })?;
-        let new_map = build_catalog_from(&snapshot).map_err(|err| {
+        let new_map = build_catalog_from(&snapshot, self.registry()).map_err(|err| {
             let message = format!("catalog の検証に失敗しました: {err}");
             self.set_last_error(message.clone());
             message
@@ -3968,7 +4001,7 @@ mod tests {
             unit: None,
             decimals: 0,
             enabled: true,
-            writable: false,
+            stored_writable: false,
             write_kind: "normal".to_string(),
             tag_kind: "plc".to_string(),
             expression: None,
@@ -3991,7 +4024,8 @@ mod tests {
             secrets: Vec::new(),
         };
 
-        let map = build_catalog_from(&snapshot).expect("build_catalog_from");
+        let map = build_catalog_from(&snapshot, &crate::test_support::test_drivers().registry)
+            .expect("build_catalog_from");
         assert_eq!(map.iter().count(), 2, "both same-named tags must appear");
 
         let entry1 = map.get("line1.fast.D100").expect("line1.fast.D100");
@@ -4054,7 +4088,7 @@ mod tests {
                     unit: None,
                     decimals: 0,
                     enabled: true,
-                    writable: false,
+                    stored_writable: false,
                     write_kind: "normal".to_string(),
                     tag_kind: "plc".to_string(),
                     expression: None,
@@ -4076,7 +4110,8 @@ mod tests {
             &[(10, 1, "fast"), (20, 2, "fast")],
             &[(100, 10, "D100"), (200, 20, "D100")],
         );
-        let map = build_catalog_from(&snapshot).expect("build_catalog_from");
+        let map = build_catalog_from(&snapshot, &crate::test_support::test_drivers().registry)
+            .expect("build_catalog_from");
         assert_eq!(map.len(), 2);
         assert_eq!(map.get("line1.fast.D100").expect("line1").ids, (1, 10, 100));
         assert_eq!(map.get("line2.fast.D100").expect("line2").ids, (2, 20, 200));
@@ -4096,7 +4131,8 @@ mod tests {
             &[(100, 10, "d"), (200, 20, "d"), (300, 20, "e")],
         );
 
-        let map = build_catalog_from(&snapshot).expect("build_catalog_from");
+        let map = build_catalog_from(&snapshot, &crate::test_support::test_drivers().registry)
+            .expect("build_catalog_from");
         assert_eq!(map.len(), 2, "a.b.c.d と a.b.c.e");
         let listed: Vec<_> = map
             .iter()
@@ -4144,7 +4180,8 @@ mod tests {
             &[(10, 1, "c"), (20, 2, "b.x")],
             &[(100, 10, "d"), (200, 20, "d")],
         );
-        let map = build_catalog_from(&snapshot).expect("build_catalog_from");
+        let map = build_catalog_from(&snapshot, &crate::test_support::test_drivers().registry)
+            .expect("build_catalog_from");
         assert!(map.collisions().is_empty());
         assert_eq!(map.len(), 2);
     }

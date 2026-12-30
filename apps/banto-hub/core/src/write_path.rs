@@ -35,6 +35,8 @@
 //!
 //! 1. catalog 解決(未定義 → [`WriteRejection::NotFound`])
 //! 2. `writable == false` → [`WriteRejection::NotWritable`]
+//!    (catalog の `writable` は実効の可否、`crate::write_permission`。ドライバが無い・
+//!    番地を解釈できない PLC タグもここで断るので、関門 4 は二重の防御になる)
 //! 3. 実効 enabled == false → [`WriteRejection::TagDisabled`]
 //!
 //!    1〜3 の拒否と、各入口のスコープ外(`missing_write_scope`)の拒否は、
@@ -997,6 +999,9 @@ pub(crate) struct WriteSet {
     target: Option<WriteTarget>,
     /// 収集の形が全部シミュレーションか。
     all_simulation: bool,
+    /// 上の 3 つの行から求めた実効の書込み可否(catalog の `writable` と同じ関数、
+    /// `crate::write_permission`)。
+    writable: bool,
 }
 
 /// #1280(PR #1381 のレビュー P2): catalog と DB の一組が揃っていないときの理由の語
@@ -1026,7 +1031,7 @@ impl WriteSet {
     }
 
     /// 実効の有効(接続・グループ・タグのどれかが無効なら false。catalog の `enabled` と
-    /// 同じ作り方、`crate::hub` の `catalog_entries`)。
+    /// 同じ作り方、`crate::hub` の `NamedTag::into_entry`)。
     fn enabled(&self) -> bool {
         self.owner.enabled && self.group.enabled && self.tag_row.enabled
     }
@@ -1039,7 +1044,7 @@ impl WriteSet {
     /// 反映を待っている間(またはその逆)なので、確認も送信も止める。
     fn matches_catalog(&self, entry: &crate::hub::TagEntry) -> bool {
         entry.ids == (self.owner.id, self.group.id, self.tag_row.id)
-            && entry.writable == self.tag_row.writable
+            && entry.writable == self.writable
             && entry.enabled == self.enabled()
             && entry.address == self.tag_row.address
             && entry.data_type == self.tag_row.data_type
@@ -1079,7 +1084,7 @@ impl WriteSet {
             Some("computed_tag")
         } else if self.tag_row.tag_kind == banto_tags::DB_TAG_KIND {
             Some("db_tag")
-        } else if !self.tag_row.writable {
+        } else if !self.writable {
             Some(WriteRejection::NotWritable.rest_error_code())
         } else if !self.enabled() {
             Some(WriteRejection::TagDisabled.rest_error_code())
@@ -1114,6 +1119,8 @@ pub(crate) async fn read_write_set(
             WriteTarget::Plc
         }
     });
+    let writable =
+        crate::write_permission::effective_writable(manager.registry(), &owner, &group, &tag_row);
     Ok(WriteSet {
         conn,
         owner,
@@ -1121,6 +1128,7 @@ pub(crate) async fn read_write_set(
         tag_row,
         target,
         all_simulation,
+        writable,
     })
 }
 
@@ -1297,7 +1305,7 @@ async fn resolve_write_target(
         return Err(WriteRejection::NotFound);
     };
 
-    // gate 2: writable opt-in
+    // gate 2: 実効の書込み可否(catalog を作るときに `crate::write_permission` で求めたもの)
     if !entry.writable {
         return Err(WriteRejection::NotWritable);
     }
