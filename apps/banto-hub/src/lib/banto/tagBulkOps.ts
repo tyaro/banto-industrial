@@ -28,7 +28,7 @@
  */
 import type { BatchTagUpdateRow, Tag, TagInput } from './tagRegistryAdmin';
 
-/** {@link Tag} の全フィールドを {@link TagInput} へそのまま写す（`id`/`revision` を除く）。 */
+/** {@link Tag} の全フィールドを {@link TagInput} へ写す（`id`/`revision` と、送らない `writable` を除く）。 */
 function tagToInput(tag: Tag): TagInput {
 	return {
 		name: tag.name,
@@ -44,7 +44,6 @@ function tagToInput(tag: Tag): TagInput {
 		unit: tag.unit,
 		decimals: tag.decimals,
 		enabled: tag.enabled,
-		writable: tag.writable,
 		tagKind: tag.tagKind,
 		expression: tag.expression,
 		retain: tag.retain

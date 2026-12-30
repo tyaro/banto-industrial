@@ -41,7 +41,7 @@ import type { TagKind } from './tagRegistryAdmin';
 export const DISPLAY_SCALING_FIELDS = ['decimals', 'rawLo', 'rawHi', 'engLo', 'engHi'] as const;
 
 /** 「書き込み安全設定」詳細セクションに属するフィールド名。 */
-export const WRITE_SAFETY_FIELDS = ['writable', 'writeKind'] as const;
+export const WRITE_SAFETY_FIELDS = ['writeKind'] as const;
 
 /**
  * T19 S1-b（UX-36）: 「表示・スケーリング」の「値設定済み」インジケータ
@@ -128,11 +128,8 @@ export function environmentLabel(simulation: boolean | undefined): string {
 }
 
 /**
- * 保存前確認領域の「書き込み許可」行。`computed` タグは式が値を決めるため、
- * `db` タグは v1 が読み取り専用（§6-10）のため、どちらも常に書き込み不可
- * （`toInput` が送信直前にも強制する規則と同じ、`+page.svelte` の `toInput`
- * コメント参照）— フォームのチェックボックス値に関わらずここでも「不許可」
- * で表示を揃える。
+ * 保存前確認領域の「書き込み許可」行。`writable` は `tagWritePermission.ts` の
+ * `provisionalWritable`。計算・db は、書けない理由を添える。
  */
 export function writePermissionLabel(tagKind: TagKind, writable: boolean): string {
 	if (tagKind === 'computed') return '不許可（演算タグは書き込み不可）';

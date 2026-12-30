@@ -18,15 +18,15 @@
  * 渡すのは呼び出し側の責務（`tagCsvDiff.ts::classifyCsvUpdate` と同じ役割
  * 分担）。
  *
- * **編集対象は4フィールドのみ**（`enabled`/`writable`/`unit`/`decimals`） -
+ * **編集対象は3フィールドのみ**（`enabled`/`unit`/`decimals`） -
  * アドレス・型・収集グループ・種別・名前・式は編集不可列のため、BantoGrid
  * 自体がそれらのセルを never editable にする（`editable` を付与しない）。
  */
 import { diffFormRecords, type ConflictFieldDiff } from './tagConflictDiff';
 import type { BatchTagUpdateRow, Tag, TagInput } from './tagRegistryAdmin';
 
-/** グリッド上で編集可能にする4フィールド（実装指示「安全・軽量フィールドのみ」）。 */
-export type EditableTagField = 'enabled' | 'writable' | 'unit' | 'decimals';
+/** グリッド上で編集可能にする3フィールド（実装指示「安全・軽量フィールドのみ」）。 */
+export type EditableTagField = 'enabled' | 'unit' | 'decimals';
 
 /**
  * BantoGrid の `CellEdit<Tag>`（`row`/`oldValue` は不要なので落とした最小形）
@@ -41,7 +41,7 @@ export interface TagCellEditInput {
 }
 
 /** {@link mergeTagCellEdits}/{@link applyTagCellOverrides} が扱う、Tag 側の型に正規化済みの上書き値。 */
-export type TagCellFieldValues = Partial<Pick<Tag, 'enabled' | 'writable' | 'unit' | 'decimals'>>;
+export type TagCellFieldValues = Partial<Pick<Tag, 'enabled' | 'unit' | 'decimals'>>;
 
 /** 保存確認パネルの1行（対象タグ1件・変更フィールドの束）。 */
 export interface TagCellEditRowDiff {
@@ -60,7 +60,6 @@ export interface TagCellEditBatch {
 
 const EDITABLE_FIELD_LABELS: Record<EditableTagField, string> = {
 	enabled: '有効',
-	writable: '書き込み可',
 	unit: '単位',
 	decimals: '小数桁数'
 };
@@ -81,7 +80,7 @@ const EDITABLE_FIELD_LABELS: Record<EditableTagField, string> = {
  *   で再変換する（`NaN` は 0 にフォールバック - 実際には
  *   `+page.svelte` の列 `validate` が非整数/範囲外を弾くため、ここに
  *   `NaN` が来るのは想定外パスのみ）。
- * - `enabled`/`writable`: checkbox editor は既に `boolean` を返すが、
+ * - `enabled`: checkbox editor は既に `boolean` を返すが、
  *   念のため `Boolean()` で揃える。
  */
 export function normalizeTagCellValue(field: EditableTagField, value: unknown): unknown {
@@ -125,7 +124,7 @@ export function applyTagCellOverrides(tag: Tag, overrides: TagCellFieldValues | 
 	return { ...tag, ...overrides };
 }
 
-/** {@link Tag} の全フィールドを {@link TagInput} へそのまま写す（`tagBulkOps.ts::tagToInput` と同じ変換）。 */
+/** {@link Tag} の全フィールドを {@link TagInput} へ写す（`tagBulkOps.ts::tagToInput` と同じ変換）。 */
 function tagToInput(tag: Tag): TagInput {
 	return {
 		name: tag.name,
@@ -141,7 +140,6 @@ function tagToInput(tag: Tag): TagInput {
 		unit: tag.unit,
 		decimals: tag.decimals,
 		enabled: tag.enabled,
-		writable: tag.writable,
 		tagKind: tag.tagKind,
 		expression: tag.expression,
 		retain: tag.retain
@@ -152,9 +150,6 @@ function applyDiffToInput(input: TagInput, field: EditableTagField, value: unkno
 	switch (field) {
 		case 'enabled':
 			input.enabled = value as boolean;
-			break;
-		case 'writable':
-			input.writable = value as boolean;
 			break;
 		case 'unit':
 			input.unit = value as string | null;
@@ -198,7 +193,6 @@ export function buildTagCellEditBatch(
 
 		const before: Record<string, unknown> = {
 			enabled: tag.enabled,
-			writable: tag.writable,
 			unit: tag.unit,
 			decimals: tag.decimals
 		};

@@ -74,7 +74,6 @@ function baseForm(overrides: Partial<ContinuousFormState> = {}): ContinuousFormS
 		engLo: '',
 		engHi: '',
 		enabled: true,
-		writable: false,
 		...overrides
 	};
 }

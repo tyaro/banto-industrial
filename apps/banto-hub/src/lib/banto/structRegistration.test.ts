@@ -378,17 +378,16 @@ describe('structRowsToTagInputs', () => {
 		];
 		const inputs = structRowsToTagInputs(rows, {
 			collectionGroupId: 3,
-			enabled: true,
-			writable: false
+			enabled: true
 		});
+		expect(inputs[0]).not.toHaveProperty('writable');
 		expect(inputs[0]).toMatchObject({
 			name: 'a',
 			collectionGroupId: 3,
 			address: 'D100',
 			dataType: 'i16',
 			decimals: 0,
-			enabled: true,
-			writable: false
+			enabled: true
 		});
 		expect(inputs[1]).toMatchObject({ stringLength: 4, stringEncoding: 'shift_jis' });
 	});

@@ -224,14 +224,151 @@ test('Hub /tags: 右ペインの「値を書き込む」欄が模擬の write-ta
 	await page.goto(TAGS_URL);
 	await groupNode(page, 'pump').click();
 	await page.getByRole('gridcell', { name: 'pump_flow', exact: true }).click();
-	const pane = page.getByRole('complementary', { name: 'pump_flow を編集' });
-	await expect(pane).toBeVisible();
-	// 初期のタグは書き込み不可。理由が出て、書き込みのボタンは無い。
+	const flow = page.getByRole('complementary', { name: 'pump_flow を編集' });
+	await expect(flow.getByRole('button', { name: '書き込む…' })).toBeVisible();
+
+	// 読み取り専用の番地（Modbus の 3xxxx）のタグは、理由が出て、書き込みのボタンは無い。
+	await page.getByRole('button', { name: 'タグを追加' }).click();
+	const create = page.getByRole('complementary', { name: '新規作成' });
+	await create.getByLabel('アドレス').fill('40100');
+	await create.getByText('書き込み安全設定').click();
+	const writeKind = create.locator('#tag-write-kind');
+	await writeKind.selectOption('heartbeat');
+	await create.getByLabel('アドレス').fill('30100');
+	await expect(writeKind).toBeDisabled();
+	await expect(writeKind).toHaveValue('normal');
+	await expect(create.locator('.confirm-panel dd').last()).toHaveText('不許可');
+	await create.getByLabel('名前').fill('demo_ro');
+	await create.getByRole('button', { name: '保存して閉じる' }).click();
+	await page.getByPlaceholder('外部名・名前・アドレスで検索').fill('demo_ro');
+	await page.getByRole('gridcell', { name: 'demo_ro', exact: true }).click();
+	const pane = page.getByRole('complementary', { name: 'demo_ro を編集' });
 	await expect(pane.getByTestId('tag-write-unavailable')).toHaveAttribute(
 		'data-reason',
 		'not_writable'
 	);
 	await expect(pane.getByRole('button', { name: '書き込む…' })).toHaveCount(0);
+	expect(traffic.forbidden()).toEqual([]);
+	expect(traffic.unsupported).toEqual([]);
+});
+
+test('Hub /tags: 生存信号のタグは、開いて保存しても種類が変わらず、書けない番地への変更は理由が出る', async ({
+	page
+}) => {
+	await page.goto(TAGS_URL);
+	await groupNode(page, 'pump').click();
+	await page.getByRole('gridcell', { name: 'pump_flow', exact: true }).click();
+	const pane = page.getByRole('complementary', { name: 'pump_flow を編集' });
+	await pane.getByText('書き込み安全設定').click();
+	const writeKind = pane.locator('#tag-write-kind');
+	await writeKind.selectOption('heartbeat');
+	await expect(pane.locator('.confirm-panel dd').last()).toHaveText('許可');
+	await pane.getByRole('button', { name: '保存', exact: true }).click();
+	await expect(page.getByText('更新しました')).toBeVisible();
+	await expect(writeKind).toHaveValue('heartbeat');
+
+	await pane.getByLabel('アドレス').fill('30001');
+	await pane.getByRole('button', { name: '保存', exact: true }).click();
+	await expect(pane.getByText('書き込めなくなるため、保存できません')).toBeVisible();
+	await expect(writeKind).toHaveValue('heartbeat');
+});
+
+test('Hub /tags: 書けないタグの複製・オフセットコピーは、書けるようになることを追加の前に示す', async ({
+	page,
+	baseURL
+}) => {
+	const traffic = recordTraffic(page, new URL(baseURL!).origin);
+	// 模擬の fetch を包んで、タグを作る本文を控える（模擬はネットワークを通らない）。
+	await page.addInitScript(() => {
+		const w = window as unknown as { __tagPosts: string[] };
+		w.__tagPosts = [];
+		const native = window.fetch;
+		let current: typeof fetch = native;
+		Object.defineProperty(window, 'fetch', {
+			configurable: true,
+			get: () => current,
+			set: (next: typeof fetch) => {
+				current = (input, init) => {
+					const url =
+						typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+					if (init?.method === 'POST' && /\/api\/tags(\/batch)?$/.test(url))
+						w.__tagPosts.push(String(init.body));
+					return next(input, init);
+				};
+			}
+		});
+	});
+	await page.goto(TAGS_URL);
+	await groupNode(page, 'pump').click();
+	await expect(page.getByRole('gridcell', { name: 'pump_flow', exact: true })).toBeVisible();
+	// 印のあるタグは画面から作れないので、模擬の口へ直接送る。
+	const status = await page.evaluate(async () => {
+		const tags: { name: string; collectionGroupId: number }[] = await (
+			await window.fetch('/api/tags')
+		).json();
+		const response = await window.fetch('/api/tags', {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({
+				name: 'demo_marked',
+				collectionGroupId: tags.find((t) => t.name === 'pump_flow')!.collectionGroupId,
+				address: '40300',
+				dataType: 'u16',
+				decimals: 0,
+				enabled: true,
+				writable: false
+			})
+		});
+		(window as unknown as { __tagPosts: string[] }).__tagPosts.length = 0;
+		return response.status;
+	});
+	expect(status).toBe(201);
+	const search = page.getByPlaceholder('外部名・名前・アドレスで検索');
+	await search.fill('demo_marked');
+	const marked = page.getByRole('gridcell', { name: 'demo_marked', exact: true });
+
+	// オフセットコピーのプレビュー。
+	await page.getByTestId('tag-selection-mode-toggle').click();
+	await marked.click();
+	await page.getByTestId('tag-bulk-offset-copy-open').click();
+	await page.getByTestId('tag-bulk-offset-copy-words').fill('10');
+	await expect(page.getByTestId('tag-bulk-offset-copy-becomes-writable')).toContainText(
+		'書き込み不可のタグ 1 件'
+	);
+	await page.getByTestId('tag-selection-mode-toggle').click();
+
+	// 単体の複製。読み取り専用の番地を入れると消える。
+	await marked.click();
+	await page.getByTestId('tag-duplicate-button').click();
+	const create = page.getByRole('complementary', { name: '新規作成' });
+	const note = create.getByTestId('tag-duplicate-becomes-writable');
+	await expect(note).toBeVisible();
+	await create.getByLabel('アドレス').fill('30300');
+	await expect(note).toHaveCount(0);
+	await create.getByLabel('アドレス').fill('40310');
+	await expect(note).toBeVisible();
+	await create.getByRole('button', { name: '保存して閉じる' }).click();
+	await expect(create).toBeHidden();
+
+	const result = await page.evaluate(async () => ({
+		posts: (window as unknown as { __tagPosts: string[] }).__tagPosts,
+		tags: (await (await window.fetch('/api/tags')).json()) as {
+			name: string;
+			address: string;
+			writable: boolean;
+		}[]
+	}));
+	// 番地の入力の後に走る検査だけの送信（dryRun）は、間に合えば混ざる。
+	for (const post of result.posts) expect(post).not.toContain('writable');
+	expect(result.posts.filter((post) => JSON.parse(post).dryRun !== true)).toHaveLength(1);
+	expect(result.tags.find((t) => t.name === 'demo_marked_copy')).toMatchObject({
+		address: '40310',
+		writable: true
+	});
+	expect(result.tags.find((t) => t.name === 'demo_marked')).toMatchObject({
+		address: '40300',
+		writable: false
+	});
 	expect(traffic.forbidden()).toEqual([]);
 	expect(traffic.unsupported).toEqual([]);
 });

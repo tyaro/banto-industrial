@@ -396,7 +396,6 @@ export function detectStructAddressCollisions(
 export interface StructCommonSettings {
 	collectionGroupId: number;
 	enabled: boolean;
-	writable: boolean;
 }
 
 /**
@@ -418,7 +417,6 @@ export function structRowsToTagInputs(
 		stringLength: row.dataType === 'string' ? row.stringLength : undefined,
 		stringEncoding: row.dataType === 'string' ? (row.stringEncoding ?? undefined) : undefined,
 		decimals: 0,
-		enabled: common.enabled,
-		writable: common.writable
+		enabled: common.enabled
 	}));
 }

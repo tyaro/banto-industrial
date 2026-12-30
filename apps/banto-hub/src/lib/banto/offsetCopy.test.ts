@@ -330,19 +330,19 @@ describe('offsetCopyRowsToTagInputs', () => {
 		rawHi: 100,
 		engLo: 0,
 		engHi: 10,
-		enabled: true,
-		writable: true
+		enabled: true
 	};
 
 	it('TagInput 相当へ変換し、単位・スケーリングを保持する', () => {
-		expect(offsetCopyRowsToTagInputs([base])[0]).toMatchObject({
+		const [input] = offsetCopyRowsToTagInputs([base]);
+		expect(input).not.toHaveProperty('writable');
+		expect(input).toMatchObject({
 			name: 'a2',
 			address: 'D105',
 			unit: 'C',
 			decimals: 1,
 			rawHi: 100,
-			engHi: 10,
-			writable: true
+			engHi: 10
 		});
 	});
 

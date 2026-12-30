@@ -144,6 +144,8 @@ export interface OffsetCopyRow {
 	sourceAddress: string;
 	name: string;
 	address: string;
+	/** コピー先の番地が書き込める領域か（画面の注意にだけ使い、登録の本文には入れない）。 */
+	writableArea?: boolean;
 	collectionGroupId: number;
 	dataType: TagDataType;
 	stringLength?: number | null;
@@ -155,7 +157,6 @@ export interface OffsetCopyRow {
 	engLo?: number | null;
 	engHi?: number | null;
 	enabled: boolean;
-	writable: boolean;
 }
 
 /** {@link assembleOffsetCopy} が返す1件分のエラー。`sourceId` で対応する
@@ -183,7 +184,7 @@ export interface OffsetCopyResult {
  *   コピー先と同じ収集グループ（`source.collectionGroupId`）内の既存タグ名
  *   ＋この一括で既に採った名前（`existingNames`。グループ単位でスコープする）。
  * - コピー先グループは source と同じ `collectionGroupId`。型・
- *   `stringLength`・`writable` に加え、単位・スケーリング（raw/eng）も source から
+ *   `stringLength` に加え、単位・スケーリング（raw/eng）も source から
  *   引き継ぐ（複製は名前とアドレスのみ変更、他は引き継ぐ）。
  * - **衝突検出**: 生成した行を収集グループ単位でまとめ、②aの
  *   {@link detectStructAddressCollisions} をそのまま再利用してアドレスの占有の重なり・
@@ -245,6 +246,7 @@ export function assembleOffsetCopy(
 			sourceAddress: source.address,
 			name,
 			address: newAddress,
+			writableArea: result.writableArea ?? undefined,
 			collectionGroupId: source.collectionGroupId,
 			dataType: source.dataType,
 			stringLength: source.dataType === 'string' ? source.stringLength : undefined,
@@ -255,8 +257,7 @@ export function assembleOffsetCopy(
 			rawHi: source.rawHi,
 			engLo: source.engLo,
 			engHi: source.engHi,
-			enabled: source.enabled,
-			writable: source.writable
+			enabled: source.enabled
 		});
 	});
 
@@ -398,7 +399,6 @@ export function offsetCopyRowsToTagInputs(rows: OffsetCopyRow[]): TagInput[] {
 		rawHi: row.rawHi,
 		engLo: row.engLo,
 		engHi: row.engHi,
-		enabled: row.enabled,
-		writable: row.writable
+		enabled: row.enabled
 	}));
 }

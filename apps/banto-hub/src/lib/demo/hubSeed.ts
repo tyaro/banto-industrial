@@ -103,7 +103,7 @@ export function seedTags(): Tag[] {
 		unit,
 		decimals,
 		enabled: true,
-		writable: false,
+		writable: true,
 		writeKind: 'normal',
 		tagKind: 'plc',
 		expression: null,
