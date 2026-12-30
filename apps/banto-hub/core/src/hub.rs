@@ -1140,6 +1140,8 @@ pub struct CollectorManager {
     /// テスト専用: 次の書込みの許可の切り替えを、DB の確定の後で失敗させる（`group_write`）。
     #[cfg(test)]
     fail_next_permission: std::sync::atomic::AtomicU8,
+    #[cfg(test)]
+    fail_hold_nonce: std::sync::atomic::AtomicBool,
     /// テスト専用（[`Self::fail_next_apply`] と同じ流儀）: 次の
     /// [`Self::apply_run`] をこのミリ秒だけ遅らせる。0 なら遅らせない。
     #[cfg(test)]
@@ -1375,6 +1377,8 @@ impl CollectorManager {
             fail_next_apply: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             fail_next_permission: std::sync::atomic::AtomicU8::new(0),
+            #[cfg(test)]
+            fail_hold_nonce: Default::default(),
             #[cfg(test)]
             delay_next_apply: std::sync::atomic::AtomicU64::new(0),
             pool,

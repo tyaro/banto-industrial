@@ -455,6 +455,49 @@ async fn acceptance_13_a_confirmation_from_an_earlier_run_does_not_release_a_hel
     api(env, ExternalChannel::Rest, HIGH).await.result.unwrap();
 }
 
+/// 停止の識別の乱数を取れないと、止まったまま解除できない。取り直せた後は、その後に読んだ値
+/// でだけ解ける。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acceptance_13_a_held_group_without_a_nonce_is_released_only_after_one_is_made() {
+    let env = env().await;
+    let group = ids(&env, HIGH).0;
+    let actor = AuditActor::account("testadmin", 1, None, "admin");
+    let show = async || {
+        let shown = env.manager.group_write_permission(group).await.unwrap();
+        serde_json::to_value(shown).unwrap()["confirmation"].clone()
+    };
+    let put = async |confirmation: &serde_json::Value, writable: bool| {
+        let request = serde_json::from_value(serde_json::json!({ "writable": writable })).unwrap();
+        env.manager
+            .replace_group_write_permission(group, request, confirmation.as_str().unwrap(), &actor)
+            .await
+    };
+    let refused = async |confirmation: &serde_json::Value| {
+        for writable in [true, false] {
+            let result = put(confirmation, writable).await;
+            assert!(
+                matches!(result, Err(SwitchError::Banto(BantoError::Conflict { .. }))),
+                "{result:?}"
+            );
+        }
+        assert!(api(&env, ExternalChannel::Rest, HIGH).await.result.is_err());
+    };
+    env.manager.fail_hold_nonce_for_test(true);
+    env.manager.roll_back_next_permission_for_test();
+    let result = env.manager.set_group_write_for_test(group, false).await;
+    assert!(matches!(result, Err(SwitchError::NotApplied)), "{result:?}");
+    let without = show().await;
+    refused(&without).await;
+
+    env.manager.fail_hold_nonce_for_test(false);
+    refused(&without).await;
+    assert_eq!(written(&env), Vec::<String>::new());
+    let fresh = show().await;
+    assert_ne!(fresh, without);
+    assert!(put(&fresh, true).await.unwrap().1);
+    api(&env, ExternalChannel::Rest, HIGH).await.result.unwrap();
+}
+
 /// 切り替えの前に読んだ構成を後から反映しても（失敗した適用の巻き戻しも同じ形）、許可は
 /// 戻らない。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -7695,3 +7695,48 @@ async fn group_write_permission_is_accepted_only_when_creating_a_group() {
     let row = service.get(id).await.unwrap();
     assert_eq!((row.writable, row.period_ms), (false, 500));
 }
+
+/// 受入 14: MCP の `create_tag`/`update_tag` も、許可していないグループへ生存信号を置けない。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acceptance_14_mcp_cannot_put_a_heartbeat_into_a_group_that_is_off() {
+    let app = test_app("s1d-heartbeat-group-off").await;
+    let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
+    let conn_id = create_test_connection(&app, "line1", 15024).await;
+    let group = CollectionGroupService::new(app.pool.clone())
+        .create(CollectionGroupInput {
+            writable: false,
+            ..group_input("off", conn_id, 100)
+        })
+        .await
+        .unwrap();
+    let tag = TagService::new(app.pool.clone())
+        .create(tag_input("alive", group.id, "D100", "u16", true, true))
+        .await
+        .unwrap();
+    let rows = "SELECT name, write_kind, revision FROM tags ORDER BY id";
+    let before: Vec<(String, String, i64)> =
+        sqlx::query_as(rows).fetch_all(&app.pool).await.unwrap();
+
+    let create = json!({
+        "name": "hb", "collectionGroupId": group.id, "address": "D101", "dataType": "u16",
+        "writable": true, "writeKind": "heartbeat",
+    });
+    let mut update = full_tag_update_args(tag.id, group.id, "alive", "D100", None);
+    update["writable"] = json!(true);
+    update["writeKind"] = json!("heartbeat");
+    for (tool, args, name) in [
+        ("create_tag", create, "line1.off.hb"),
+        ("update_tag", update, "line1.off.alive"),
+    ] {
+        let (status, body) = mcp_post(&app.router, Some(&admin_key), tools_call(tool, args)).await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        assert_eq!(body["result"]["isError"], true, "{body:?}");
+        let text = body["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains(name), "{text}");
+        let after: Vec<(String, String, i64)> =
+            sqlx::query_as(rows).fetch_all(&app.pool).await.unwrap();
+        assert_eq!(after, before);
+    }
+}

@@ -1320,6 +1320,24 @@ fn reject_new_external_name_collisions(
     }))
 }
 
+/// 書けない生存信号のタグが新しく生まれる変更は断る（docs/simple-tag-setup-design.md §4.5）。
+/// 止まると PLC が Hub の異常と判断するのに、保存できては気づけないため。判定は
+/// `crate::write_permission::new_unwritable_heartbeats`。[`preflight_transaction`] を通る
+/// すべての書き込みに効く。一括適用は、この文を丸めずに返すために先にも呼ぶ。
+fn reject_new_unwritable_heartbeats(
+    before: &RegistryBefore,
+    after: &RegistrySnapshot,
+) -> Result<(), ApiError> {
+    let names = crate::write_permission::new_unwritable_heartbeats(&before.1, &before.0, after);
+    if names.is_empty() {
+        return Ok(());
+    }
+    Err(preflight_api_error(format!(
+        "生存信号のタグ（{}）に書き込めなくなるため、保存できません。書込みを許可しているグループの、書き込める番地に置いてください（書込みに対応していないドライバの接続には置けません）。",
+        names.join("、")
+    )))
+}
+
 // T21 S1-b（docs/hub/banto-hub-t21-design.md §5）: `pub(crate)` so
 // `crate::mcp`'s config tools (`create_connection`/`delete_connection`) can
 // run the exact same in-transaction preflight REST does. #635 added
@@ -1336,6 +1354,8 @@ pub(crate) async fn preflight_transaction(
         .map_err(|err| preflight_api_error(format!("レジストリの読み取りに失敗しました: {err}")))?;
     reject_new_external_name_collisions(before, &snapshot)?;
     preflight_snapshot(&snapshot, &before.1)?;
+    // 番地が解釈できないなどの理由は上の検査が先に示す。
+    reject_new_unwritable_heartbeats(before, &snapshot)?;
     // #1507 レビュー: 接続の向け先が変わったら、時計の設定が残る接続の時計合わせを
     // 保留にする。すべての接続の書き込みがここを通るので 1 か所で、書き込みと同じ
     // トランザクションで立てる（`crate::clock_sync` の「接続先が変わったときの保留」）。

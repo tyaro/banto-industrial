@@ -656,3 +656,191 @@ async fn a_group_delete_queued_by_the_previous_version_still_applies() {
         .unwrap();
     assert_eq!(left, 0);
 }
+
+/// `line1.fast`（許可）と `line2.slow` の ID。`slow` は呼び手がオフにする。
+async fn two_groups(env: &TestEnv) -> (i64, i64, String) {
+    let (fast, _) = group(env).await;
+    let slow = env
+        .manager
+        .tag_map()
+        .get("line2.slow.press01")
+        .unwrap()
+        .ids
+        .1;
+    (
+        fast,
+        slow,
+        format!("/api/collection-groups/{slow}/write-permission"),
+    )
+}
+
+/// タグの全部の行。断った変更が何も保存していないことを比べる。
+async fn tag_rows(env: &TestEnv) -> Vec<(i64, String, i64, String, String, i64)> {
+    sqlx::query_as(
+        "SELECT id, name, collection_group_id, address, write_kind, revision
+         FROM tags ORDER BY id",
+    )
+    .fetch_all(&env.pool)
+    .await
+    .unwrap()
+}
+
+fn payload(name: &str, group: i64, address: &str, write_kind: &str) -> Value {
+    json!({"name": name, "collectionGroupId": group, "address": address, "dataType": "u16",
+        "writable": true, "writeKind": write_kind})
+}
+
+async fn tag_id(env: &TestEnv, name: &str) -> i64 {
+    sqlx::query_scalar("SELECT id FROM tags WHERE name = ?")
+        .bind(name)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap()
+}
+
+fn refused(status: StatusCode, body: &Value, name: &str) {
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["field_errors"][0]["field"], "configuration", "{body}");
+    let message = body["field_errors"][0]["message"].as_str().unwrap();
+    assert!(
+        message.contains(&format!("生存信号のタグ（{name}）")),
+        "{message}"
+    );
+}
+
+/// 受入 14: 書けない生存信号が生まれる追加・移動・一括の操作・種類や番地の変更は、全件を断る。
+#[tokio::test]
+async fn acceptance_14_a_change_that_makes_an_unwritable_heartbeat_is_refused_whole() {
+    let env = test_env().await;
+    let (fast, slow, slow_path) = two_groups(&env).await;
+    assert_eq!(switch(&env, &slow_path, false).await.0, StatusCode::OK);
+    let (status, body) = admin_post(
+        &env.router,
+        "/api/tags",
+        &env.admin_token,
+        payload("alive", fast, "40009", "heartbeat"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let alive = format!("/api/tags/{}", body["id"]);
+    let alive_id = body["id"].as_i64().unwrap();
+    let press = tag_id(&env, "press01").await;
+    let temp = tag_id(&env, "temp01").await;
+    let before = tag_rows(&env).await;
+    let post =
+        async |path: &str, body: Value| admin_post(&env.router, path, &env.admin_token, body).await;
+    let put =
+        async |path: &str, body: Value| admin_put(&env.router, path, &env.admin_token, body).await;
+
+    let new = payload("hb", slow, "40010", "heartbeat");
+    let (status, body) = post("/api/tags", new.clone()).await;
+    refused(status, &body, "line2.slow.hb");
+    let (status, body) = put(&alive, payload("alive", slow, "40009", "heartbeat")).await;
+    refused(status, &body, "line2.slow.alive");
+    // 無効にしても同じ。
+    let mut disabled = payload("alive", slow, "40009", "heartbeat");
+    disabled["enabled"] = json!(false);
+    let (status, body) = put(&alive, disabled).await;
+    refused(status, &body, "line2.slow.alive");
+    for dry_run in [true, false] {
+        let (status, body) = post(
+            "/api/tags/batch",
+            json!({"dryRun": dry_run,
+                "tags": [payload("ok", fast, "40011", "normal"), new.clone()]}),
+        )
+        .await;
+        refused(status, &body, "line2.slow.hb");
+        let mut renamed = payload("renamed", fast, "40001", "normal");
+        renamed["id"] = json!(temp);
+        let mut moved = payload("alive", slow, "40009", "heartbeat");
+        moved["id"] = json!(alive_id);
+        let (status, body) = post(
+            "/api/tags/batch-update",
+            json!({"dryRun": dry_run, "tags": [renamed, moved]}),
+        )
+        .await;
+        refused(status, &body, "line2.slow.alive");
+    }
+    let (status, body) = put(
+        &format!("/api/tags/{press}"),
+        payload("press01", slow, "40001", "heartbeat"),
+    )
+    .await;
+    refused(status, &body, "line2.slow.press01");
+    // 読み取り専用の番地は、手前のタグの検査（`banto-tags`）が番地を理由に断る。
+    let (status, body) = put(&alive, payload("alive", fast, "30009", "heartbeat")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["field_errors"][0]["field"], "writable", "{body}");
+    assert_eq!(tag_rows(&env).await, before);
+}
+
+/// 受入 14: 前から書けない生存信号がある DB でも、無関係な編集とそれを直す編集は通る。
+#[tokio::test]
+async fn acceptance_14_an_already_unwritable_heartbeat_does_not_block_other_edits() {
+    let env = test_env().await;
+    let (fast, slow, slow_path) = two_groups(&env).await;
+    assert_eq!(switch(&env, &slow_path, false).await.0, StatusCode::OK);
+    sqlx::raw_sql("UPDATE tags SET write_kind = 'heartbeat', writable = 1 WHERE name = 'press01'")
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let press = format!("/api/tags/{}", tag_id(&env, "press01").await);
+    let temp = format!("/api/tags/{}", tag_id(&env, "temp01").await);
+    for (path, body) in [
+        (&temp, payload("renamed", fast, "40001", "normal")),
+        (&press, payload("press02", slow, "40001", "heartbeat")),
+        (&press, payload("press02", fast, "40021", "heartbeat")),
+    ] {
+        let (status, reply) = admin_put(&env.router, path, &env.admin_token, body).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+    }
+    // 直した後は、戻せない。
+    let before = tag_rows(&env).await;
+    let (status, body) = admin_put(
+        &env.router,
+        &press,
+        &env.admin_token,
+        payload("press02", slow, "40001", "heartbeat"),
+    )
+    .await;
+    refused(status, &body, "line2.slow.press02");
+    assert_eq!(tag_rows(&env).await, before);
+}
+
+/// 受入 14: 反映待ちは、適用する時の構成で確かめる。積んだ後にグループをオフにすると断られ、
+/// 理由にタグ名が出て一覧に残る。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acceptance_14_a_queued_heartbeat_is_checked_again_when_applied() {
+    let env = test_env().await;
+    let (_, slow, slow_path) = two_groups(&env).await;
+    start(&env).await;
+    let (status, body) = admin_post(
+        &env.router,
+        "/api/tags",
+        &env.admin_token,
+        payload("hb", slow, "40010", "heartbeat"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let pending = body["pending"]["id"].as_i64().unwrap();
+    assert_eq!(switch(&env, &slow_path, false).await.0, StatusCode::OK);
+    let before = tag_rows(&env).await;
+    let (status, body) = admin_post(
+        &env.router,
+        &format!("/api/pending-changes/{pending}/apply"),
+        &env.admin_token,
+        json!({}),
+    )
+    .await;
+    refused(status, &body, "line2.slow.hb");
+    assert_eq!(tag_rows(&env).await, before);
+    let (state, reason): (String, String) =
+        sqlx::query_as("SELECT state, failure_reason FROM pending_changes WHERE id = ?")
+            .bind(pending)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(state, "failed");
+    assert!(reason.contains("line2.slow.hb"), "{reason}");
+    env.manager.shutdown().await;
+}
