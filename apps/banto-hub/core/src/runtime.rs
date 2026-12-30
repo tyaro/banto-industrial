@@ -4096,7 +4096,7 @@ mod tests {
                 plc_connection_id: connection_id,
                 period_ms: 100,
                 enabled: true,
-                default_writable: true,
+                writable: true,
                 query_sql: None,
             })
             .await
@@ -4603,7 +4603,7 @@ mod tests {
                 plc_connection_id: conn.id,
                 period_ms: 100,
                 enabled: true,
-                default_writable: false,
+                writable: false,
                 query_sql: None,
             })
             .await
@@ -4884,7 +4884,7 @@ mod tests {
                 plc_connection_id: connection_id,
                 period_ms: 100,
                 enabled: true,
-                default_writable: false,
+                writable: false,
                 query_sql: None,
             })
             .await

@@ -13,7 +13,7 @@ fn group() -> CollectionGroup {
         plc_connection_id: 1,
         period_ms: 1_000,
         enabled: true,
-        default_writable: false,
+        writable: false,
         query_sql: None,
     }
 }

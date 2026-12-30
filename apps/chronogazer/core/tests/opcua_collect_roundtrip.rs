@@ -233,7 +233,7 @@ async fn register_with(
             plc_connection_id: conn.id,
             period_ms: 100,
             enabled: true,
-            default_writable: false,
+            writable: false,
             query_sql: None,
         })
         .await
@@ -778,7 +778,7 @@ async fn opcua_subscribe_serves_two_groups_on_one_connection() {
             plc_connection_id: ids.conn,
             period_ms: 100,
             enabled: true,
-            default_writable: false,
+            writable: false,
             query_sql: None,
         })
         .await

@@ -588,7 +588,7 @@ async fn push_tags(app: &TestApp, connection_id: i64, keys: &[(String, &str)]) {
                 plc_connection_id: connection_id,
                 period_ms: 500,
                 enabled: true,
-                default_writable: false,
+                writable: false,
                 query_sql: None,
             })
             .await

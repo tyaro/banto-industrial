@@ -529,7 +529,7 @@ async fn seed_source_with(
             plc_connection_id: connection_id,
             period_ms: SOURCE_PERIOD_MS,
             enabled: true,
-            default_writable: true,
+            writable: true,
             query_sql: Some(query_sql.to_string()),
         })
         .await

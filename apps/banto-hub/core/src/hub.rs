@@ -3112,7 +3112,7 @@ mod tests {
                 plc_connection_id: conn.id,
                 period_ms: 100,
                 enabled: true,
-                default_writable: true,
+                writable: true,
                 query_sql: None,
             })
             .await
@@ -3973,7 +3973,7 @@ mod tests {
             plc_connection_id: conn1.id,
             period_ms: 1_000,
             enabled: true,
-            default_writable: true,
+            writable: true,
             query_sql: None,
         };
         let group2 = banto_tags::CollectionGroup {
@@ -3982,7 +3982,7 @@ mod tests {
             plc_connection_id: conn2.id,
             period_ms: 1_000,
             enabled: true,
-            default_writable: true,
+            writable: true,
             query_sql: None,
         };
         let tag_in_group1 = Tag {
@@ -4066,7 +4066,7 @@ mod tests {
                     plc_connection_id: conn,
                     period_ms: 1_000,
                     enabled: true,
-                    default_writable: true,
+                    writable: true,
                     query_sql: None,
                 })
                 .collect(),
@@ -4337,7 +4337,7 @@ mod tests {
                 plc_connection_id: conn.id,
                 period_ms: 100,
                 enabled: true,
-                default_writable: true,
+                writable: true,
                 query_sql: None,
             })
             .await
@@ -4421,7 +4421,7 @@ mod tests {
                     plc_connection_id: conn.id,
                     period_ms: 100,
                     enabled: true,
-                    default_writable: true,
+                    writable: true,
                     query_sql: None,
                 })
                 .await
@@ -4572,7 +4572,7 @@ mod tests {
                 plc_connection_id: conn.id,
                 period_ms: 1_000,
                 enabled: true,
-                default_writable: true,
+                writable: true,
                 query_sql: None,
             })
             .await
@@ -4682,7 +4682,7 @@ mod tests {
                 plc_connection_id: conn.id,
                 period_ms: 100,
                 enabled: true,
-                default_writable: true,
+                writable: true,
                 query_sql: None,
             })
             .await

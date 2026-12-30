@@ -1137,7 +1137,7 @@ pub fn plc_connection_audit_detail(conn: &PlcConnection) -> serde_json::Value {
 }
 
 /// Wire-shaped (camelCase) create/update payload for `collection_groups`.
-/// `default_writable`/`query_sql`（S2 DB Source、banto-hub 固有）は
+/// `writable`/`query_sql`（S2 DB Source、banto-hub 固有）は
 /// [`From`] impl 側で列の既定値に固定する - chronogazer には対応する UI が
 /// 無い。
 #[derive(Debug, Clone, Deserialize)]
@@ -1161,7 +1161,7 @@ impl From<CollectionGroupPayload> for CollectionGroupInput {
             // banto-hub 固有（新規タグ登録フォームの writable チェック
             // ボックス初期値）。chronogazer に対応 UI は無い - 列の既定値
             // （`true`）のまま。
-            default_writable: true,
+            writable: true,
             // S2 DB Source（banto-hub 固有）。chronogazer は postgres 接続
             // を作成できないので常に `None`。
             query_sql: None,

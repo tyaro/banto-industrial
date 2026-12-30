@@ -117,18 +117,32 @@ pub(crate) async fn load(
     {
         stops.entry(id).or_default().insert(route);
     }
-    for r in sqlx::query("SELECT g.id,c.name AS conn,g.name,g.period_ms,g.enabled,
-                            json_array(g.id,g.plc_connection_id,g.default_writable,g.query_sql) AS extra
+    for r in sqlx::query(
+        "SELECT g.id,c.name AS conn,g.name,g.period_ms,g.enabled,
+                            json_array(g.id,g.plc_connection_id,g.writable,g.query_sql) AS extra
                          FROM collection_groups g JOIN plc_connections c ON c.id=g.plc_connection_id
-                         ORDER BY c.name,g.name,g.id")
-        .fetch_all(&mut *conn).await? {
-        let id = r.try_get::<i64,_>("id")?;
+                         ORDER BY c.name,g.name,g.id",
+    )
+    .fetch_all(&mut *conn)
+    .await?
+    {
+        let id = r.try_get::<i64, _>("id")?;
         let g = Group {
-            connection: r.try_get("conn")?, name: r.try_get("name")?,
-            period_ms: r.try_get("period_ms")?, enabled: r.try_get("enabled")?,
-            publication: stops.get(&id).map_or(Settings::FILTERS_APPLIED,Settings::from_stops),
+            connection: r.try_get("conn")?,
+            name: r.try_get("name")?,
+            period_ms: r.try_get("period_ms")?,
+            enabled: r.try_get("enabled")?,
+            publication: stops
+                .get(&id)
+                .map_or(Settings::FILTERS_APPLIED, Settings::from_stops),
         };
-        definition(&mut hash,&mut ownership,&g,id,r.try_get::<&str,_>("extra")?)?;
+        definition(
+            &mut hash,
+            &mut ownership,
+            &g,
+            id,
+            r.try_get::<&str, _>("extra")?,
+        )?;
         saved.groups.push(g);
     }
 

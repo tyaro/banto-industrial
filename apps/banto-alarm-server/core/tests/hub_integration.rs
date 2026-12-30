@@ -129,7 +129,7 @@ async fn register_internal_bit(hub: &TestHub) {
             plc_connection_id: mem.id,
             period_ms: 1_000,
             enabled: true,
-            default_writable: false,
+            writable: false,
             query_sql: None,
         })
         .await

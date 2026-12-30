@@ -106,7 +106,7 @@ async fn register(pool: &SqlitePool, port: u16) -> i64 {
             plc_connection_id: conn.id,
             period_ms: 100,
             enabled: true,
-            default_writable: false,
+            writable: false,
             query_sql: None,
         })
         .await

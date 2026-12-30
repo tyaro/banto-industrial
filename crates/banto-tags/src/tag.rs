@@ -791,7 +791,7 @@ fn validate_tag_input(input: &TagInput, rules: AddressRules) -> Result<Validated
             // `"postgres"` (unit_id/word_order/simulation を正規化) の差と
             // 同じ判断: `computed` の writable は「式が値を決める」という
             // 意味論と正面から矛盾する設定ミスだが、`db` の writable は
-            // 汎用 UI / MCP クライアントがグループの `default_writable`
+            // 汎用 UI / MCP クライアントがグループの `writable`
             // （既定 ON）をそのまま送ってくるだけの副産物であり、DB 種別を
             // 知らないクライアントに postgres 専用の分岐を強いてまで
             // エラーにする価値が無い。正規化した値は
@@ -3937,7 +3937,7 @@ mod tests {
                 plc_connection_id: conn.id,
                 period_ms: 1_000,
                 enabled: true,
-                default_writable: true,
+                writable: true,
                 query_sql: None,
             })
             .await
@@ -3985,7 +3985,7 @@ mod tests {
                     .id,
                 period_ms: 1_000,
                 enabled: true,
-                default_writable: true,
+                writable: true,
                 query_sql: None,
             })
             .await
@@ -4272,21 +4272,19 @@ mod tests {
             })
             .await
             .unwrap();
-        let group = CollectionGroupService::new(pool.clone())
-            .create(CollectionGroupInput {
-                name: "G1".to_string(),
-                plc_connection_id: conn.id,
-                period_ms: 1_000,
-                enabled: true,
-                default_writable: true,
-                query_sql: None,
-            })
-            .await
-            .unwrap();
+        // 0026 の時点の列名（0031 より前）なので、サービスを通さず直接入れる。
+        let group_id: i64 = sqlx::query_scalar(
+            "INSERT INTO collection_groups (name, plc_connection_id, period_ms) \
+             VALUES ('G1', ?, 1000) RETURNING id",
+        )
+        .bind(conn.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
         sqlx::query(
             "INSERT INTO tags (name, collection_group_id, address, data_type) VALUES ('old', ?, '40001', 'i16')",
         )
-        .bind(group.id)
+        .bind(group_id)
         .execute(&pool)
         .await
         .unwrap();
@@ -4760,7 +4758,7 @@ mod tests {
                     .id,
                 period_ms: 1_000,
                 enabled: true,
-                default_writable: true,
+                writable: true,
                 query_sql: None,
             })
             .await
@@ -4855,7 +4853,7 @@ mod tests {
                 plc_connection_id: conn.id,
                 period_ms: 1_000,
                 enabled: true,
-                default_writable: true,
+                writable: true,
                 query_sql: None,
             })
             .await
@@ -5655,7 +5653,7 @@ mod tests {
                 plc_connection_id: conn.id,
                 period_ms: 1_000,
                 enabled: true,
-                default_writable: true,
+                writable: true,
                 query_sql: None,
             })
             .await
@@ -7607,7 +7605,7 @@ mod tests {
                 plc_connection_id: conn2.id,
                 period_ms: 1_000,
                 enabled: true,
-                default_writable: true,
+                writable: true,
                 query_sql: None,
             })
             .await
@@ -7804,7 +7802,7 @@ mod tests {
                     .id,
                 period_ms: 1_000,
                 enabled: true,
-                default_writable: true,
+                writable: true,
                 query_sql: None,
             })
             .await
@@ -7847,7 +7845,7 @@ mod tests {
                     .id,
                 period_ms: 1_000,
                 enabled: true,
-                default_writable: true,
+                writable: true,
                 query_sql: None,
             })
             .await
@@ -7954,7 +7952,7 @@ mod tests {
                     .id,
                 period_ms: 1_000,
                 enabled: true,
-                default_writable: true,
+                writable: true,
                 query_sql: None,
             })
             .await
@@ -8145,7 +8143,7 @@ mod tests {
                     .id,
                 period_ms: 1_000,
                 enabled: true,
-                default_writable: true,
+                writable: true,
                 query_sql: None,
             })
             .await
@@ -8192,7 +8190,7 @@ mod tests {
                     .id,
                 period_ms: 1_000,
                 enabled: true,
-                default_writable: true,
+                writable: true,
                 query_sql: None,
             })
             .await
@@ -8485,7 +8483,7 @@ mod tests {
                 plc_connection_id: connection_id,
                 period_ms: 1_000,
                 enabled: true,
-                default_writable: false,
+                writable: false,
                 query_sql: None,
             })
             .await
@@ -8805,7 +8803,7 @@ mod tests {
             plc_connection_id: conn,
             period_ms: 1_000,
             enabled: true,
-            default_writable: false,
+            writable: false,
             query_sql: None,
         };
         let expect_move_refused = |err: BantoError| {
@@ -9219,7 +9217,7 @@ mod tests {
                     plc_connection_id: conn.id,
                     period_ms: 1_000,
                     enabled: true,
-                    default_writable: true,
+                    writable: true,
                     query_sql: None,
                 })
                 .await
@@ -9977,7 +9975,7 @@ mod tests {
                 plc_connection_id: conn,
                 period_ms: 1_000,
                 enabled: true,
-                default_writable: true,
+                writable: true,
                 query_sql: None,
             };
             let (slmp_conn, _) = conn_and_group(&svc.pool, "S1", "slmp").await;
@@ -10050,7 +10048,7 @@ mod tests {
                         plc_connection_id: slmp_conn,
                         period_ms: 1_000,
                         enabled: true,
-                        default_writable: true,
+                        writable: true,
                         query_sql: None,
                     },
                 )

@@ -301,7 +301,7 @@ async fn env_with(inner: FakePlcDriver) -> Env {
             plc_connection_id: conn.id,
             period_ms: 1_000,
             enabled: true,
-            default_writable: true,
+            writable: true,
             query_sql: None,
         })
         .await
@@ -412,7 +412,7 @@ async fn boundary_1_a_tag_change_before_the_request_is_refused() {
             plc_connection_id: env.conn_id,
             period_ms: 1_000,
             enabled: true,
-            default_writable: true,
+            writable: true,
             query_sql: None,
         })
         .await
@@ -755,7 +755,7 @@ async fn a_group_move_not_yet_in_the_catalog_reaches_neither_connection() {
             plc_connection_id: other_conn.id,
             period_ms: 1_000,
             enabled: true,
-            default_writable: true,
+            writable: true,
             query_sql: None,
         })
         .await

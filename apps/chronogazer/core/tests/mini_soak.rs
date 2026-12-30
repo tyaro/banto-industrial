@@ -186,7 +186,7 @@ async fn register(pool: &SqlitePool, port: u16) -> Vec<RegisteredGroup> {
                 plc_connection_id: conn.id,
                 period_ms,
                 enabled: true,
-                default_writable: false,
+                writable: false,
                 query_sql: None,
             })
             .await

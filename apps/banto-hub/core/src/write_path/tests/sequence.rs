@@ -418,7 +418,7 @@ pub(super) async fn env_with(inner: FakePlcDriver) -> Env {
                 plc_connection_id: conn_id,
                 period_ms: 1_000,
                 enabled: true,
-                default_writable: true,
+                writable: true,
                 query_sql: None,
             })
             .await

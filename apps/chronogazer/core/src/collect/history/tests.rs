@@ -521,7 +521,7 @@ pub(in crate::collect) async fn group(
             plc_connection_id: conn_id,
             period_ms,
             enabled: true,
-            default_writable: false,
+            writable: false,
             query_sql: None,
         })
         .await
