@@ -192,7 +192,6 @@ test.describe.serial('banto-hub 登録後の確認導線 CTA (T18-4c)', () => {
 				dataType: 'i16',
 				decimals: 0,
 				enabled: true,
-				writable: false,
 				tagKind: 'plc'
 			}
 		});
@@ -213,7 +212,6 @@ test.describe.serial('banto-hub 登録後の確認導線 CTA (T18-4c)', () => {
 			dataType: 'i16',
 			decimals: 0,
 			enabled: true,
-			writable: false,
 			tagKind: 'plc'
 		});
 		const baseRes = await page.request.post('/api/tags', {

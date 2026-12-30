@@ -23,6 +23,13 @@ import type { DbColumn, DbResource, DbKind, DbDefinition, DbPage } from './dbRes
 import { recipeError, pageError, filterOps } from './dbResourceForm';
 
 /**
+ * 版 4（docs/simple-tag-setup-design.md §4.3）: 書込みの可否はグループで決める。
+ * `collectionGroups[].writable` は必須で、タグは `writable` を持たない（あれば断る）。
+ * 取り込みはタグの「以前の設定で読み取り専用」の印を変えない。印はパッケージで運べないので、
+ * 残っている間は書き出さない（`configPackageAdmin.ts`）。版 3 以前は読まない。
+ *
+ * 以下は版 3 の記録（接続の形は版 4 でも同じ）。
+ *
  * 版 3（R2b-6b-3、docs/hub/driver/banto-hub-driver-ui-design.md §5・§7.1、Q11 (a)）: 接続を REST と
  * 同じ `{ name, protocol, enabled, simulation, settings }` で持つ（版 2 の平らな `host`・
  * `port`・`unitId`・`wordOrder`・`cpuType`・`database`・`username` は無くなった）。
@@ -65,7 +72,7 @@ import { recipeError, pageError, filterOps } from './dbResourceForm';
  * 項目なし・`null` を通し、値付きは拒否する（`rejectTagThresholds`）- 版 2 でも
  * 同じ。）
  */
-export const CONFIG_PACKAGE_SCHEMA_VERSION = 3 as const;
+export const CONFIG_PACKAGE_SCHEMA_VERSION = 4 as const;
 export const CONFIG_PACKAGE_PRODUCT = 'banto-hub' as const;
 
 export const CONFIG_PACKAGE_EXCLUDED_SECRETS = [
@@ -125,11 +132,9 @@ export function configPackagePushBridge(
 
 export interface ConfigPackageCollectionGroup extends Omit<
 	CollectionGroupInput,
-	'plcConnectionId' | 'writable'
+	'plcConnectionId'
 > {
 	plcConnectionName: string;
-	/** グループの書込みの許可。版 3 のキーは前の名前のまま。 */
-	defaultWritable: boolean;
 }
 
 /**
@@ -138,7 +143,10 @@ export interface ConfigPackageCollectionGroup extends Omit<
  * 決まらない。パッケージ内のタグは `(plcConnectionName, collectionGroupName,
  * name)` で一意（タグ名はグループ内で一意、migration 0011）。
  */
-export interface ConfigPackageTag extends Omit<TagInput, 'collectionGroupId' | 'expectedRevision'> {
+export interface ConfigPackageTag extends Omit<
+	TagInput,
+	'collectionGroupId' | 'expectedRevision' | 'writable'
+> {
 	plcConnectionName: string;
 	collectionGroupName: string;
 }
@@ -421,14 +429,6 @@ function expectWriteKind(value: unknown, path: string): 'normal' | 'heartbeat' |
 	throw new ConfigPackageParseError(`${path} は normal または heartbeat のいずれかです`);
 }
 
-/**
- * T19 S1-b（UX-34、2026-09-02 オーナー決定）: `defaultWritable` は版 2 では
- * 必須の真偽値（省略は断る）。
- */
-function expectDefaultWritable(value: unknown, path: string): boolean {
-	return expectBoolean(value, path);
-}
-
 function ensureUniqueNames<T extends { name: string }>(items: readonly T[], path: string): void {
 	const seen = new Set<string>();
 	for (const item of items) {
@@ -545,9 +545,7 @@ function sanitizeGroup(
 		plcConnectionName: connectionName,
 		periodMs: input.periodMs,
 		enabled: input.enabled,
-		// 版 3 のファイルのキーは前の名前のまま（新しい版は画面と一緒に作る、
-		// docs/simple-tag-setup-design.md §7 の段 2）。
-		defaultWritable: input.writable,
+		writable: input.writable,
 		// S3（docs/hub/banto-hub-external-db-design.md §4.1・§4.2）: `database`/
 		// `username`（S1）と同じ「postgres 以外では常に null → undefined」
 		// の変換（`CollectionGroupInput::querySql`は`string | undefined`）。
@@ -575,7 +573,6 @@ function sanitizeTag(input: Tag, connectionName: string, groupName: string): Con
 		unit: input.unit,
 		decimals: input.decimals,
 		enabled: input.enabled,
-		writable: input.writable,
 		writeKind: input.writeKind,
 		tagKind: input.tagKind,
 		expression: input.expression,
@@ -950,10 +947,7 @@ function parseCollectionGroups(raw: unknown): ConfigPackageCollectionGroup[] {
 			),
 			periodMs: expectInteger(item.periodMs, `collectionGroups[${index}].periodMs`),
 			enabled: expectBoolean(item.enabled, `collectionGroups[${index}].enabled`),
-			defaultWritable: expectDefaultWritable(
-				item.defaultWritable,
-				`collectionGroups[${index}].defaultWritable`
-			),
+			writable: expectBoolean(item.writable, `collectionGroups[${index}].writable`),
 			// S3: `querySql`は postgres 接続配下のグループでだけ意味を持つので、
 			// `database`/`username`（S1、`expectOptionalString`）と同じく省略／
 			// `null`を通す（必須チェックはサーバー側に委ねる）。
@@ -999,6 +993,11 @@ function parseTags(raw: unknown): ConfigPackageTag[] {
 	return raw.map((entry, index) => {
 		const item = expectRecord(entry, `tags[${index}]`);
 		rejectTagThresholds(item, index);
+		if (item.writable !== undefined) {
+			throw new ConfigPackageParseError(
+				`tags[${index}].writable は使えません。書込みの可否はグループで決めます。パッケージから writable を消してから取り込んでください`
+			);
+		}
 		return {
 			name: expectString(item.name, `tags[${index}].name`),
 			...(item.comment === undefined
@@ -1021,7 +1020,6 @@ function parseTags(raw: unknown): ConfigPackageTag[] {
 			unit: expectNullableString(item.unit, `tags[${index}].unit`),
 			decimals: expectInteger(item.decimals, `tags[${index}].decimals`),
 			enabled: expectBoolean(item.enabled, `tags[${index}].enabled`),
-			writable: expectBoolean(item.writable, `tags[${index}].writable`),
 			...optionalWriteKind(expectWriteKind(item.writeKind, `tags[${index}].writeKind`)),
 			tagKind: expectString(item.tagKind, `tags[${index}].tagKind`) as TagInput['tagKind'],
 			retain: expectBoolean(item.retain, `tags[${index}].retain`)

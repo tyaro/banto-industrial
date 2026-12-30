@@ -2,6 +2,7 @@ import {
 	createCollectionGroup,
 	createPlcConnection,
 	createTag,
+	getConfigPackageRegistry,
 	listCollectionGroups,
 	listDrivers,
 	listPlcConnections,
@@ -11,6 +12,7 @@ import {
 	updateTag,
 	isQueuedWhileRunningError,
 	isSecretStateWire,
+	type BlockedReadOnlyTag,
 	type CollectionGroup,
 	type CollectionGroupUpdate,
 	type PlcConnection,
@@ -155,9 +157,9 @@ function groupPermissionWarnings(
 	const current = buildKeyedMap(currentGroups, keys.groupKey);
 	return pkg.collectionGroups.flatMap((group) => {
 		const now = current.get(configPackageGroupKey(group.plcConnectionName, group.name));
-		if (now === undefined || now.writable === group.defaultWritable) return [];
+		if (now === undefined || now.writable === group.writable) return [];
 		return [
-			`接続 '${group.plcConnectionName}' のグループ '${group.name}' の書込みの許可は、取り込みでは変わりません（今の設定: ${label(now.writable)}、ファイル: ${label(group.defaultWritable)}）`
+			`接続 '${group.plcConnectionName}' のグループ '${group.name}' の書込みの許可は、取り込みでは変わりません（今の設定: ${label(now.writable)}、ファイル: ${label(group.writable)}）`
 		];
 	});
 }
@@ -256,17 +258,46 @@ function resolveMqttCredentials(
 	};
 }
 
+/**
+ * パッケージはタグの「以前の設定で読み取り専用」の印を持たないので、印が残ったまま書き出すと
+ * 取り込んだ先で書けるようになる。残っていれば書き出さない。
+ */
+function assertNoBlockedTags(blocked: readonly BlockedReadOnlyTag[]): void {
+	const describe = (reason: BlockedReadOnlyTag['reason']): string => {
+		const counts = new Map<number, { label: string; count: number }>();
+		for (const tag of blocked) {
+			if (tag.reason !== reason) continue;
+			const label = `接続 '${tag.connectionName}' のグループ '${tag.groupName}'`;
+			const count = (counts.get(tag.groupId)?.count ?? 0) + 1;
+			counts.set(tag.groupId, { label, count });
+		}
+		return [...counts.values()].map(({ label, count }) => `${label}: ${count} 件`).join('、');
+	};
+	if (blocked.length === 0) return;
+	const clearable = describe('clearable');
+	const unknown = describe('unknown');
+	throw new Error(
+		[
+			'「以前の設定で読み取り専用」のタグがあるため、書き出せません。',
+			clearable && `先にグループの設定に合わせてください（${clearable}）。`,
+			unknown &&
+				`書けるかを確かめられないタグは、ドライバを入れるか番地を直してから合わせるか、いらなければ削除してください（${unknown}）。`
+		].join('')
+	);
+}
+
 export async function loadConfigPackage(): Promise<ConfigPackage> {
-	const [plcConnections, collectionGroups, tags, sinkGroups, mqtt, grpc, dbResources] =
-		await Promise.all([
-			listPlcConnections(),
-			listCollectionGroups(),
-			listTags(),
-			listSinkGroups(),
-			getMqttSettings(),
-			getGrpcSettings(),
-			listDbResources()
-		]);
+	// 接続・グループ・タグと印の確認は 1 回の応答だけを使う（別々に読むと、間に変わった
+	// 印を見落とす）。
+	const [registry, sinkGroups, mqtt, grpc, dbResources] = await Promise.all([
+		getConfigPackageRegistry(),
+		listSinkGroups(),
+		getMqttSettings(),
+		getGrpcSettings(),
+		listDbResources()
+	]);
+	assertNoBlockedTags(registry.blockedReadOnlyTags);
+	const { plcConnections, collectionGroups, tags } = registry;
 	return buildConfigPackage({
 		plcConnections,
 		collectionGroups,
@@ -654,7 +685,7 @@ async function applyConfigPackageInner(
 			const updated = await updateCollectionGroup(existing.id, input);
 			groupByKey.set(groupKey, updated);
 		} else {
-			const created = await createCollectionGroup({ ...input, writable: group.defaultWritable });
+			const created = await createCollectionGroup({ ...input, writable: group.writable });
 			groupByKey.set(groupKey, created);
 		}
 	}
@@ -685,7 +716,6 @@ async function applyConfigPackageInner(
 			unit: tag.unit,
 			decimals: tag.decimals,
 			enabled: tag.enabled,
-			writable: tag.writable,
 			...(tag.writeKind === undefined ? {} : { writeKind: tag.writeKind }),
 			tagKind: tag.tagKind,
 			expression: tag.expression,

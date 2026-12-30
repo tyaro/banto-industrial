@@ -96,7 +96,6 @@ test.describe.serial('banto-hub タグ削除前の参照影響表示 (TAG-UX-C)'
 					dataType: 'i16',
 					decimals: 0,
 					enabled: true,
-					writable: false,
 					tagKind: 'plc'
 				}
 			});
@@ -137,7 +136,6 @@ test.describe.serial('banto-hub タグ削除前の参照影響表示 (TAG-UX-C)'
 				dataType: 'f32',
 				decimals: 0,
 				enabled: true,
-				writable: false,
 				tagKind: 'computed',
 				// 単なる参照式 - REFERENCED_TAG_NAME の完全外部名をそのまま含む。
 				expression: `${REFERENCED_EXTERNAL_NAME} * 2`,

@@ -102,7 +102,6 @@ test.describe.serial('banto-hub タグ表編集 (T18-3e)', () => {
 				unit: 'kPa',
 				decimals: 1,
 				enabled: true,
-				writable: false,
 				tagKind: 'plc'
 			}
 		});

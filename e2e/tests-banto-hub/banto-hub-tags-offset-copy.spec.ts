@@ -85,7 +85,6 @@ test.describe.serial('banto-hub オフセットコピー DOM (T20 ②b)', () => 
 				dataType: 'i16',
 				decimals: 0,
 				enabled: true,
-				writable: false,
 				tagKind: 'plc'
 			}
 		});
@@ -101,7 +100,6 @@ test.describe.serial('banto-hub オフセットコピー DOM (T20 ②b)', () => 
 				decimals: 1,
 				unit: '℃',
 				enabled: true,
-				writable: false,
 				tagKind: 'plc'
 			}
 		});

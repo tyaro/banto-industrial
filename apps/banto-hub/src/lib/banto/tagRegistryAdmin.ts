@@ -495,7 +495,7 @@ export interface TagInput {
 	unit?: string | null;
 	decimals: number;
 	enabled: boolean;
-	/** 保存する書込みの印。CSV と構成パッケージだけがまだ送る（なくす予定）。画面は送らない。 */
+	/** 保存する書込みの印。送らない。サーバーが断るようになったら消す（デモの模擬だけが使う）。 */
 	writable?: boolean;
 	/** #1502 段 1a: `#[serde(default)]`（= `'normal'`）on the backend。 */
 	writeKind?: TagWriteKind;
@@ -818,6 +818,29 @@ export async function describeCollectionGroup(groupId: number): Promise<Describe
 
 export async function listTags(): Promise<Tag[]> {
 	return httpRequest<Tag[]>('/api/tags', { method: 'GET' });
+}
+
+/** 「以前の設定で読み取り専用」の印が、構成パッケージで失われると困るタグ。 */
+export interface BlockedReadOnlyTag {
+	id: number;
+	name: string;
+	groupId: number;
+	connectionName: string;
+	groupName: string;
+	/** `clearable`: 印を外せる。`unknown`: ドライバが無い・番地を解釈できないなど。 */
+	reason: 'clearable' | 'unknown';
+}
+
+/** 1 つの時点でまとめて読んだ設定（Mirrors `banto_hub_core` の `ConfigPackageRegistry`）。 */
+export interface ConfigPackageRegistry {
+	plcConnections: PlcConnection[];
+	collectionGroups: CollectionGroup[];
+	tags: Tag[];
+	blockedReadOnlyTags: BlockedReadOnlyTag[];
+}
+
+export async function getConfigPackageRegistry(): Promise<ConfigPackageRegistry> {
+	return httpRequest<ConfigPackageRegistry>('/api/config-package/registry', { method: 'GET' });
 }
 
 /**

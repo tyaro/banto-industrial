@@ -44,7 +44,6 @@ const CSV_HEADER = [
 	'engLo',
 	'engHi',
 	'enabled',
-	'writable',
 	'tagKind',
 	'expression',
 	'retain'
@@ -69,7 +68,6 @@ function csvRow(overrides: CsvOverrides): string[] {
 		engLo: '',
 		engHi: '',
 		enabled: 'true',
-		writable: 'false',
 		tagKind: 'plc',
 		expression: '',
 		retain: 'false'
@@ -171,7 +169,6 @@ test.describe.serial('banto-hub CSV 新規/更新インポート (T18-3d)', () =
 					dataType: 'i16',
 					decimals: 0,
 					enabled: true,
-					writable: false,
 					tagKind: 'plc'
 				}
 			});

@@ -80,7 +80,6 @@ test.describe.serial('banto-hub 値を見張る窓 (#1254)', () => {
 				unit: null,
 				decimals: 0,
 				enabled: true,
-				writable: false,
 				tagKind: 'plc'
 			}
 		});
@@ -136,7 +135,6 @@ test.describe.serial('banto-hub 値を見張る窓 (#1254)', () => {
 					unit: null,
 					decimals: 0,
 					enabled: true,
-					writable: false,
 					tagKind: 'plc'
 				}
 			});

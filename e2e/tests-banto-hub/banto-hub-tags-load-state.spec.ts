@@ -73,7 +73,6 @@ test.describe.serial('banto-hub タグ一覧の初期読込状態の区別 (TAG-
 				dataType: 'i16',
 				decimals: 0,
 				enabled: true,
-				writable: false,
 				tagKind: 'plc'
 			}
 		});

@@ -77,7 +77,6 @@ test.describe.serial('banto-hub タグ: ナビによるツリーの選択の引�
 				dataType: 'i16',
 				decimals: 0,
 				enabled: true,
-				writable: false,
 				tagKind: 'plc'
 			}
 		});

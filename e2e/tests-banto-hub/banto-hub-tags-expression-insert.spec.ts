@@ -146,7 +146,6 @@ test.describe.serial('banto-hub 演算タグの式欄「一覧から挿入」 (#
 				unit: '℃',
 				decimals: 0,
 				enabled: true,
-				writable: false,
 				tagKind: 'plc'
 			}
 		});
@@ -164,7 +163,6 @@ test.describe.serial('banto-hub 演算タグの式欄「一覧から挿入」 (#
 				dataType: 'i16',
 				decimals: 0,
 				enabled: true,
-				writable: false,
 				tagKind: 'plc'
 			}
 		});
@@ -203,7 +201,6 @@ test.describe.serial('banto-hub 演算タグの式欄「一覧から挿入」 (#
 				dataType: 'f32',
 				decimals: 0,
 				enabled: true,
-				writable: false,
 				tagKind: 'computed',
 				expression: `${REF_EXTERNAL_NAME} * 2`,
 				retain: false

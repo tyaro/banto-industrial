@@ -21,7 +21,7 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import type { ConfigPackage } from './configPackage';
 import { buildConfigPackage, parseConfigPackage, serializeConfigPackage } from './configPackage';
-import type { CollectionGroup, PlcConnection, Tag } from './tagRegistryAdmin';
+import type { BlockedReadOnlyTag, CollectionGroup, PlcConnection, Tag } from './tagRegistryAdmin';
 import { FAKE_SECRET_DRIVER, TEST_DRIVERS } from './configPackageTestDrivers';
 
 // `vi.mock` ファクトリはファイル先頭に hoist されるため、参照するクラスは
@@ -50,6 +50,7 @@ vi.mock('./tagRegistryAdmin', () => ({
 		value !== null &&
 		Object.keys(value).length === 1 &&
 		Object.hasOwn(value, '$secret'),
+	getConfigPackageRegistry: vi.fn(),
 	listDrivers: vi.fn(),
 	listPlcConnections: vi.fn(),
 	createPlcConnection: vi.fn(),
@@ -83,6 +84,7 @@ vi.mock('./sinkGroupsAdmin', () => ({
 }));
 
 import {
+	getConfigPackageRegistry,
 	listDrivers,
 	listPlcConnections,
 	createPlcConnection,
@@ -105,11 +107,12 @@ import {
 	isConfigPackageImportAbortedError,
 	ConfigPackageImportAbortedError,
 	configPackageExportFilename,
-	connectionImportOrder
+	connectionImportOrder,
+	loadConfigPackage
 } from './configPackageAdmin';
 
 const pkg: ConfigPackage = {
-	schemaVersion: 3,
+	schemaVersion: 4,
 	product: 'banto-hub',
 	exportedAt: '2026-08-12T00:00:00.000Z',
 	excludedSecrets: [],
@@ -128,7 +131,7 @@ const pkg: ConfigPackage = {
 			plcConnectionName: 'plc1',
 			periodMs: 1000,
 			enabled: true,
-			defaultWritable: true
+			writable: true
 		}
 	],
 	tags: [
@@ -148,7 +151,6 @@ const pkg: ConfigPackage = {
 			unit: null,
 			decimals: 0,
 			enabled: true,
-			writable: false,
 			tagKind: 'plc',
 			expression: null,
 			retain: false
@@ -228,6 +230,7 @@ function registryTag(id: number, name: string, collectionGroupId: number): Tag {
 }
 
 beforeEach(() => {
+	vi.mocked(getConfigPackageRegistry).mockReset();
 	vi.mocked(listDbResources).mockReset().mockResolvedValue([]);
 	vi.mocked(saveDbResource).mockReset();
 	vi.mocked(listDrivers).mockReset().mockResolvedValue(TEST_DRIVERS);
@@ -316,6 +319,97 @@ describe('applyConfigPackage: 収集稼働中の QueuedWhileRunningError を検�
 		vi.mocked(createPlcConnection).mockRejectedValue(boom);
 
 		await expect(applyConfigPackage(pkg)).rejects.toBe(boom);
+	});
+});
+
+describe('loadConfigPackage: 1 回で読んだ設定だけから書き出す', () => {
+	const registry = (blockedReadOnlyTags: BlockedReadOnlyTag[] = []) => ({
+		plcConnections: [plcConnection(1, 'plc1')],
+		collectionGroups: [collectionGroup(1, 'g1', 1), collectionGroup(2, 'g2', 1)],
+		tags: [registryTag(7, 'tag1', 2)],
+		blockedReadOnlyTags
+	});
+	const blocked = (
+		id: number,
+		groupId: number,
+		reason: BlockedReadOnlyTag['reason']
+	): BlockedReadOnlyTag => ({
+		id,
+		name: `t${id}`,
+		groupId,
+		connectionName: 'plc1',
+		groupName: `g${groupId}`,
+		reason
+	});
+
+	it('専用の口を 1 回だけ呼び、一覧は呼ばない（タグの writable から印を推測しない）', async () => {
+		vi.mocked(getConfigPackageRegistry).mockResolvedValue(registry());
+		const exported = await loadConfigPackage();
+		expect(exported.plcConnections.map((c) => c.name)).toEqual(['plc1']);
+		expect(exported.collectionGroups.map((g) => g.name)).toEqual(['g1', 'g2']);
+		expect(exported.tags.map((t) => [t.collectionGroupName, t.name])).toEqual([['g2', 'tag1']]);
+		expect(getConfigPackageRegistry).toHaveBeenCalledTimes(1);
+		for (const list of [listPlcConnections, listCollectionGroups, listTags]) {
+			expect(list).not.toHaveBeenCalled();
+		}
+	});
+
+	const heading = '「以前の設定で読み取り専用」のタグがあるため、書き出せません。';
+	const clearable = (groups: string) => `先にグループの設定に合わせてください（${groups}）。`;
+	const unknown = (groups: string) =>
+		`書けるかを確かめられないタグは、ドライバを入れるか番地を直してから合わせるか、いらなければ削除してください（${groups}）。`;
+
+	it.each([
+		[
+			'外せるタグだけ',
+			[blocked(1, 1, 'clearable'), blocked(2, 1, 'clearable'), blocked(3, 2, 'clearable')],
+			clearable("接続 'plc1' のグループ 'g1': 2 件、接続 'plc1' のグループ 'g2': 1 件")
+		],
+		[
+			'確かめられないタグだけ',
+			[blocked(1, 2, 'unknown')],
+			unknown("接続 'plc1' のグループ 'g2': 1 件")
+		],
+		[
+			'両方',
+			[blocked(1, 1, 'unknown'), blocked(2, 1, 'clearable')],
+			clearable("接続 'plc1' のグループ 'g1': 1 件") + unknown("接続 'plc1' のグループ 'g1': 1 件")
+		]
+	])(
+		'印が失われるタグがあれば、グループごとの件数を示して断る（%s）',
+		async (_label, tags, text) => {
+			vi.mocked(getConfigPackageRegistry).mockResolvedValue(registry(tags));
+			await expect(loadConfigPackage()).rejects.toThrow(new Error(heading + text));
+		}
+	);
+
+	it('読めなければ書き出さない', async () => {
+		vi.mocked(getConfigPackageRegistry).mockRejectedValue(new Error('boom'));
+		await expect(loadConfigPackage()).rejects.toThrow('boom');
+	});
+});
+
+describe('applyConfigPackage: タグの writable は送らない', () => {
+	it('作成でも更新でも writable を載せない（今あるタグの印は保たれる）', async () => {
+		vi.mocked(listPlcConnections).mockResolvedValue([plcConnection(1, 'plc1')]);
+		vi.mocked(listCollectionGroups).mockResolvedValue([collectionGroup(1, 'group1', 1)]);
+		vi.mocked(updatePlcConnection).mockImplementation(async (id, input) =>
+			plcConnection(id, input.name)
+		);
+		vi.mocked(updateCollectionGroup).mockImplementation(async (id, input) =>
+			collectionGroup(id, input.name, input.plcConnectionId)
+		);
+		vi.mocked(createTag).mockImplementation(async (input) =>
+			registryTag(8, input.name, input.collectionGroupId)
+		);
+		vi.mocked(updateTag).mockImplementation(async (id, input) =>
+			registryTag(id, input.name, input.collectionGroupId)
+		);
+		await applyConfigPackage(pkg);
+		vi.mocked(listTags).mockResolvedValue([registryTag(7, 'tag1', 1)]);
+		await applyConfigPackage(pkg);
+		expect(vi.mocked(createTag).mock.calls[0][0]).not.toHaveProperty('writable');
+		expect(vi.mocked(updateTag).mock.calls[0][1]).not.toHaveProperty('writable');
 	});
 });
 
@@ -691,7 +785,7 @@ describe('applyConfigPackage: postgres（DB Source）グループの querySql �
 					plcConnectionName: 'pg1',
 					periodMs: 1000,
 					enabled: true,
-					defaultWritable: false,
+					writable: false,
 					querySql: 'SELECT id, temperature FROM sensors'
 				}
 			],
@@ -1756,9 +1850,9 @@ describe('applyConfigPackage / inspectConfigPackage: グループの書込みの
 		vi.mocked(listCollectionGroups).mockResolvedValue([group]);
 		vi.mocked(updatePlcConnection).mockResolvedValue(conn);
 		vi.mocked(updateCollectionGroup).mockResolvedValue(group);
-		const file = (defaultWritable: boolean): ConfigPackage => ({
+		const file = (writable: boolean): ConfigPackage => ({
 			...pkg,
-			collectionGroups: [{ ...pkg.collectionGroups[0], defaultWritable }],
+			collectionGroups: [{ ...pkg.collectionGroups[0], writable }],
 			tags: [],
 			sinkGroups: []
 		});
@@ -1782,7 +1876,7 @@ describe('applyConfigPackage / inspectConfigPackage: グループの書込みの
 		vi.mocked(createCollectionGroup).mockResolvedValue(collectionGroup(2, 'group1', 1));
 		await applyConfigPackage({
 			...pkg,
-			collectionGroups: [{ ...pkg.collectionGroups[0], defaultWritable: false }],
+			collectionGroups: [{ ...pkg.collectionGroups[0], writable: false }],
 			tags: [],
 			sinkGroups: []
 		});

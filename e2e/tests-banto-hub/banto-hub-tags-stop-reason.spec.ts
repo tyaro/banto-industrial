@@ -49,7 +49,6 @@ test.describe.serial('banto-hub 無効・停止中の品質の表示 (#1199)', (
 		settings: { host: '127.0.0.1', port: 502, unit_id: 1 }
 	});
 
-	// 書き込み欄の現在値を見るため、タグ A は書き込み可にする。
 	const tagBody = (name: string, address: string, enabled: boolean) => ({
 		name,
 		collectionGroupId: groupId,
@@ -58,7 +57,6 @@ test.describe.serial('banto-hub 無効・停止中の品質の表示 (#1199)', (
 		unit: null,
 		decimals: 0,
 		enabled,
-		writable: name === TAG_A,
 		tagKind: 'plc'
 	});
 
@@ -213,7 +211,6 @@ test.describe.serial('banto-hub 無効・停止中の品質の表示 (#1199)', (
 					dataType: 'f32',
 					decimals: 0,
 					enabled: true,
-					writable: false,
 					tagKind: 'computed',
 					expression: `${CONNECTION}.${GROUP}.${TAG_B} * 2`,
 					retain: false

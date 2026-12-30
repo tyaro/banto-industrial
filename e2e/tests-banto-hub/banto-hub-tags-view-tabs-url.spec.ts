@@ -92,7 +92,6 @@ test.describe.serial('banto-hub タグ登録: 中央のタブと URL の状態 (
 				dataType: 'i16',
 				decimals: 0,
 				enabled: true,
-				writable: false,
 				tagKind: 'plc'
 			}
 		});
@@ -357,7 +356,7 @@ test.describe.serial('banto-hub タグ登録: 中央のタブと URL の状態 (
 			await expect(mqtt).toBeChecked();
 			await mqtt.click();
 			const dialog = page.getByRole('alertdialog', { name: 'MQTT の公開を停止しますか？' });
-			await expect(dialog).toContainText('タグ 1 件（書込み可 0 件）');
+			await expect(dialog).toContainText('タグ 1 件（書込み可 1 件）');
 			await expect(dialog).toContainText('経路全体の利用状況');
 			await dialog.getByRole('button', { name: 'キャンセル' }).click();
 			await expect(dialog).toBeHidden();

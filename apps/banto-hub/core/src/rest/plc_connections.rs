@@ -329,7 +329,16 @@ pub(crate) async fn connection_responses(
     service: &banto_tags::PlcConnectionService,
 ) -> Result<Vec<PlcConnectionResponse>, BantoError> {
     let (connections, rows) = service.list_with_secret_rows().await?;
-    Ok(connections
+    Ok(responses_from_rows(service, connections, &rows))
+}
+
+/// 1 つの取引で読んだ接続と秘密の行を、応答の形にする。
+pub(super) fn responses_from_rows(
+    service: &banto_tags::PlcConnectionService,
+    connections: Vec<PlcConnection>,
+    rows: &[banto_tags::StoredSecretRow],
+) -> Vec<PlcConnectionResponse> {
+    connections
         .into_iter()
         .map(|conn| {
             let own: Vec<banto_tags::StoredSecretRow> = rows
@@ -340,7 +349,7 @@ pub(crate) async fn connection_responses(
             let secret_keys = service.secret_keys(&conn.protocol);
             PlcConnectionResponse::with_secret_rows(conn, &own, &secret_keys)
         })
-        .collect())
+        .collect()
 }
 
 pub(super) async fn plc_connections_list(

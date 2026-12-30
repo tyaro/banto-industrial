@@ -79,7 +79,6 @@ test.describe.serial('banto-hub 見張りの別ウィンドウ (#1281 PR2)', () 
 				unit: null,
 				decimals: 0,
 				enabled: true,
-				writable: false,
 				tagKind: 'plc'
 			}
 		});
@@ -248,7 +247,6 @@ test.describe.serial('banto-hub 見張りの別ウィンドウ (#1281 PR2)', () 
 					decimals: 0,
 					unit: null,
 					enabled: true,
-					writable: false,
 					tagKind: 'plc',
 					expectedRevision: revision
 				}

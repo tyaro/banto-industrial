@@ -86,7 +86,6 @@ test.describe.serial('banto-hub 構造体タグ登録 DOM (T20 ②a)', () => {
 				dataType: 'i16',
 				decimals: 0,
 				enabled: true,
-				writable: false,
 				tagKind: 'plc'
 			}
 		});
@@ -203,7 +202,6 @@ test.describe.serial('banto-hub 構造体タグ登録 DOM (T20 ②a)', () => {
 				dataType: 'i16',
 				decimals: 0,
 				enabled: true,
-				writable: false,
 				tagKind: 'plc'
 			}
 		});

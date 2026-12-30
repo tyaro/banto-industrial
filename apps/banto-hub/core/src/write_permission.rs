@@ -14,7 +14,8 @@
 //!   無い・番地を解釈できないタグは、読み取り専用と決めつけずに [`WriteCapability::Unknown`]
 //!   とする（設定の移行で区別が要る。設計 §4.4）。実効の可否では書けない。
 //!   番地が書ける領域でも、書込みの能力が無いドライバ（`capabilities.write` が偽。
-//!   読み取り専用の WASM など）のタグは読み取り専用。
+//!   読み取り専用の WASM など）のタグも書けない（[`WriteCapability::DriverReadOnly`]。
+//!   ドライバを替えれば書けうるので、番地そのものが読み取り専用のタグと分ける）。
 //! - グループの許可を見るのは [`effective_writable`] の 1 か所だけ。許可を切り替える口と、
 //!   印（0 は「以前の設定で読み取り専用」）を外す口は `crate::hub::group_write`、前の版の DB の値を決める移行は [`migration`]。
 //! - ドライバのレジストリは起動の後に変わらないので、同じ行からは同じ答えになる。
@@ -22,6 +23,7 @@
 use banto_collect::RegistrySnapshot;
 use banto_driver_api::DriverRegistry;
 use banto_tags::{CollectionGroup, PlcConnection, Tag};
+use serde::Serialize;
 use sqlx::SqliteConnection;
 use std::collections::{HashMap, HashSet};
 
@@ -29,9 +31,10 @@ use std::collections::{HashMap, HashSet};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WriteCapability {
     Writable,
-    /// 計算・DB・push のタグ、ドライバが読み取り専用と答えた番地、書込みの能力が無い
-    /// ドライバのタグ。
+    /// 計算・DB・push のタグと、ドライバが読み取り専用と答えた番地。
     ReadOnly,
+    /// 番地は書ける領域だが、ドライバに書込みの能力が無い。別のドライバなら書けうる。
+    DriverReadOnly,
     /// ドライバが無い、または番地を解釈できない PLC タグ。
     Unknown,
 }
@@ -46,15 +49,15 @@ pub(crate) fn write_capability(
         banto_tags::INTERNAL_TAG_KIND => WriteCapability::Writable,
         banto_tags::PLC_TAG_KIND if conn.protocol != banto_tags::PUSH_PROTOCOL => {
             match crate::read_path::parse_plc_address(registry, &conn.protocol, &tag.address, tag) {
-                Ok(spec)
-                    if spec.address.writable_area
-                        && registry
-                            .get(&conn.protocol)
-                            .is_some_and(|d| d.base().descriptor().capabilities.write) =>
+                Ok(spec) if !spec.address.writable_area => WriteCapability::ReadOnly,
+                Ok(_)
+                    if registry
+                        .get(&conn.protocol)
+                        .is_some_and(|d| d.base().descriptor().capabilities.write) =>
                 {
                     WriteCapability::Writable
                 }
-                Ok(_) => WriteCapability::ReadOnly,
+                Ok(_) => WriteCapability::DriverReadOnly,
                 Err(_) => WriteCapability::Unknown,
             }
         }
@@ -111,6 +114,64 @@ fn unwritable_heartbeats(
             let conn = connections.get(&group.plc_connection_id)?;
             (!effective_writable(registry, conn, group, tag))
                 .then(|| (tag.id, format!("{}.{}.{}", conn.name, group.name, tag.name)))
+        })
+        .collect()
+}
+
+/// 印の無いタグとして別の環境に作り直すと、書けるようになりうる理由。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum BlockedReason {
+    /// 書ける種類。印を外す口で外せる。
+    Clearable,
+    /// ドライバが無い・番地を解釈できない・ドライバに書込みの能力が無い。
+    Unknown,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BlockedReadOnlyTag {
+    id: i64,
+    name: String,
+    group_id: i64,
+    connection_name: String,
+    group_name: String,
+    reason: BlockedReason,
+}
+
+/// 「以前の設定で読み取り専用」の印が失われると困るタグ（構成パッケージの書き出しを断る。
+/// 設計 §4.4）。どのドライバでも書けない [`WriteCapability::ReadOnly`] のタグは数えない。
+/// 番地を解釈するのは印のあるタグだけ。
+pub(crate) fn blocked_read_only_tags(
+    registry: &DriverRegistry,
+    snapshot: &RegistrySnapshot,
+) -> Vec<BlockedReadOnlyTag> {
+    let connections: HashMap<i64, &PlcConnection> =
+        snapshot.connections.iter().map(|c| (c.id, c)).collect();
+    let groups: HashMap<i64, &CollectionGroup> =
+        snapshot.groups.iter().map(|g| (g.id, g)).collect();
+    snapshot
+        .tags
+        .iter()
+        .filter(|tag| !tag.stored_writable)
+        .filter_map(|tag| {
+            let group = groups.get(&tag.collection_group_id)?;
+            let conn = connections.get(&group.plc_connection_id)?;
+            let reason = match write_capability(registry, conn, tag) {
+                WriteCapability::Writable => BlockedReason::Clearable,
+                WriteCapability::Unknown | WriteCapability::DriverReadOnly => {
+                    BlockedReason::Unknown
+                }
+                WriteCapability::ReadOnly => return None,
+            };
+            Some(BlockedReadOnlyTag {
+                id: tag.id,
+                name: tag.name.clone(),
+                group_id: group.id,
+                connection_name: conn.name.clone(),
+                group_name: group.name.clone(),
+                reason,
+            })
         })
         .collect()
 }

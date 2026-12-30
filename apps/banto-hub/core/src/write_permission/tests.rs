@@ -4,7 +4,7 @@ use super::*;
 use crate::test_support::{plc_conn, test_drivers, FakePlcDriver};
 use banto_driver_api::DriverEntry;
 use std::sync::Arc;
-use WriteCapability::{ReadOnly, Unknown, Writable};
+use WriteCapability::{DriverReadOnly, ReadOnly, Unknown, Writable};
 
 fn group(writable: bool) -> CollectionGroup {
     CollectionGroup {
@@ -88,7 +88,7 @@ fn acceptance_4_a_tag_needs_the_group_the_flag_and_a_writable_kind() {
 #[test]
 fn a_driver_without_the_write_capability_makes_a_writable_address_read_only() {
     for (driver, capability) in [
-        (FakePlcDriver::new("modbus-tcp").read_only(), ReadOnly),
+        (FakePlcDriver::new("modbus-tcp").read_only(), DriverReadOnly),
         (FakePlcDriver::new("modbus-tcp"), Writable),
     ] {
         let mut registry = DriverRegistry::new();
@@ -105,9 +105,65 @@ fn a_driver_without_the_write_capability_makes_a_writable_address_read_only() {
             effective_writable(&registry, &conn, &group(true), &tag_at("40001")),
             capability == Writable
         );
-        assert_eq!(
-            write_capability(&registry, &conn, &tag_at("bogus")),
-            Unknown
-        );
+        for (address, capability) in [("30001", ReadOnly), ("bogus", Unknown)] {
+            assert_eq!(
+                write_capability(&registry, &conn, &tag_at(address)),
+                capability
+            );
+        }
     }
+}
+
+/// 印が失われると困るタグだけを、理由を分けて数える。印の無いタグと、どのドライバでも書けない
+/// 種類は数えない。
+#[test]
+fn only_marks_that_could_become_writable_elsewhere_are_blocked() {
+    use BlockedReason::{Clearable, Unknown};
+    let drivers = crate::test_support::drivers_with_read_only_slmp();
+    let cases = [
+        ("modbus-tcp", "plc", "40001", Some(Clearable)),
+        ("virtual", "internal", "", Some(Clearable)),
+        ("modbus-tcp", "plc", "30001", None),
+        ("virtual", "computed", "", None),
+        ("postgres", "db", "col", None),
+        ("push", "plc", "line.temp", None),
+        ("no-driver", "plc", "D100", Some(Unknown)),
+        ("modbus-tcp", "plc", "bogus", Some(Unknown)),
+        // ドライバに書込みの能力が無いだけ。
+        ("slmp", "plc", "D100", Some(Unknown)),
+    ];
+    let mut snapshot = RegistrySnapshot::default();
+    let mut expected = Vec::new();
+    for (i, (protocol, kind, address, reason)) in (1_i64..).zip(cases) {
+        let mut conn = plc_conn(i, protocol, 1);
+        conn.name = format!("c{i}");
+        snapshot.connections.push(conn);
+        snapshot.groups.push(CollectionGroup {
+            id: 10 * i,
+            name: format!("g{i}"),
+            plc_connection_id: i,
+            // グループの許可は関係しない。
+            ..group(i % 2 == 0)
+        });
+        for (id, stored) in [(100 * i, false), (100 * i + 1, true)] {
+            snapshot.tags.push(Tag {
+                id,
+                name: format!("t{id}"),
+                collection_group_id: 10 * i,
+                ..tag(kind, address, "i16", stored)
+            });
+        }
+        expected.extend(reason.map(|reason| BlockedReadOnlyTag {
+            id: 100 * i,
+            name: format!("t{}", 100 * i),
+            group_id: 10 * i,
+            connection_name: format!("c{i}"),
+            group_name: format!("g{i}"),
+            reason,
+        }));
+    }
+    assert_eq!(
+        blocked_read_only_tags(&drivers.registry, &snapshot),
+        expected
+    );
 }

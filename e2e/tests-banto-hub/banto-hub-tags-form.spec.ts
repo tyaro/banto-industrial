@@ -70,7 +70,6 @@ test.describe.serial('banto-hub タグ create/edit Drawer の form 化 (TAG-UX-C
 				dataType: 'i16',
 				decimals: 0,
 				enabled: true,
-				writable: false,
 				tagKind: 'plc'
 			}
 		});

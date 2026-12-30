@@ -409,7 +409,7 @@ impl RegistrySnapshot {
     }
 
     /// [`Self::load`] with `between` awaited after the connection rows are read and
-    /// before the secret rows are (the tests commit a write there).
+    /// before the group, tag and secret rows are (the tests commit a write there).
     async fn load_between<F, Fut>(pool: &SqlitePool, between: F) -> Result<Self, CollectError>
     where
         F: FnOnce() -> Fut,
@@ -451,6 +451,8 @@ impl RegistrySnapshot {
         .fetch_all(&mut *connection)
         .await
         .map_err(|err| CollectError::Registry(banto_core::BantoError::Storage(err.to_string())))?;
+
+        between().await;
         let groups = sqlx::query_as::<_, CollectionGroup>(
             "SELECT id, name, plc_connection_id, period_ms, enabled, writable, \
              query_sql \
@@ -467,8 +469,6 @@ impl RegistrySnapshot {
         .fetch_all(&mut *connection)
         .await
         .map_err(|err| CollectError::Registry(banto_core::BantoError::Storage(err.to_string())))?;
-
-        between().await;
         let secrets = banto_tags::connection_secret::load_all_secret_rows(&mut *connection)
             .await
             .map_err(|err| {
@@ -3023,6 +3023,68 @@ pub(crate) mod tests {
             Some(NEW)
         );
         assert_eq!(after.secrets[0].sealed.r#ref, NEW);
+        pool.close().await;
+    }
+
+    /// 接続を読んだ後に、別の接続がタグを削除・移動し、印（`tags.writable` が 0）を外しても、
+    /// 読んだ結果は変更の前のままそろう（構成パッケージの書き出しが、印のあるタグを
+    /// 見落とさない）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn load_reads_groups_and_tags_in_the_snapshot_of_the_connections() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = banto_storage::connect_sqlite(dir.path().join("snapshot.sqlite3"))
+            .await
+            .unwrap();
+        banto_tags::migrate(&pool).await.unwrap();
+        let conn = PlcConnectionService::new(pool.clone())
+            .create(conn_input("PLC1", 502))
+            .await
+            .unwrap();
+        let groups = CollectionGroupService::new(pool.clone());
+        let g1 = groups
+            .create(group_input("g1", conn.id, 1000))
+            .await
+            .unwrap();
+        let g2 = groups
+            .create(group_input("g2", conn.id, 1000))
+            .await
+            .unwrap();
+        let tags = TagService::new(pool.clone());
+        for (name, address) in [("a", "40001"), ("b", "40002"), ("c", "40003")] {
+            tags.create(tag_input(name, g1.id, address)).await.unwrap();
+        }
+        sqlx::query("UPDATE tags SET writable = 0")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let before = RegistrySnapshot::load(&pool).await.unwrap();
+
+        let writer = pool.clone();
+        let snapshot = RegistrySnapshot::load_between(&pool, || async move {
+            let mut tx = writer.begin().await.unwrap();
+            for sql in [
+                "DELETE FROM tags WHERE name = 'a'",
+                "UPDATE tags SET collection_group_id = \
+                 (SELECT id FROM collection_groups WHERE name = 'g2') WHERE name = 'b'",
+                "UPDATE tags SET writable = 1 WHERE name = 'c'",
+                "UPDATE collection_groups SET name = 'renamed' WHERE name = 'g1'",
+            ] {
+                let done = sqlx::query(sql).execute(&mut *tx).await.unwrap();
+                assert_eq!(done.rows_affected(), 1, "{sql}");
+            }
+            tx.commit().await.unwrap();
+        })
+        .await
+        .unwrap();
+        assert_eq!(snapshot, before);
+
+        let after = RegistrySnapshot::load(&pool).await.unwrap();
+        let rows: Vec<_> = after
+            .tags
+            .iter()
+            .map(|t| (t.name.as_str(), t.collection_group_id, t.stored_writable))
+            .collect();
+        assert_eq!(rows, [("b", g2.id, false), ("c", g1.id, true)]);
         pool.close().await;
     }
 

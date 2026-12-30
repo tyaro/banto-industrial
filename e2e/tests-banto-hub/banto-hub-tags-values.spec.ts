@@ -121,7 +121,6 @@ test.describe.serial('banto-hub タグ登録の値の列 (#1255 段階 ②)', ()
 				unit: 'kPa',
 				decimals: 0,
 				enabled: true,
-				writable: false,
 				tagKind: 'plc'
 			}
 		});

@@ -186,7 +186,6 @@ test.describe.serial('banto-hub 取り込み口 push（R2a-2e）', () => {
 				dataType: 'i16',
 				decimals: 0,
 				enabled: true,
-				writable: false,
 				tagKind: 'plc'
 			}
 		});
