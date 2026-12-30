@@ -56,7 +56,7 @@ const GROUP_A: CollectionGroup = {
 	plcConnectionId: CONN_A.id,
 	periodMs: 1000,
 	enabled: true,
-	defaultWritable: true,
+	writable: true,
 	querySql: null
 };
 const GROUP_B: CollectionGroup = {
@@ -65,7 +65,7 @@ const GROUP_B: CollectionGroup = {
 	plcConnectionId: CONN_A.id,
 	periodMs: 1000,
 	enabled: true,
-	defaultWritable: true,
+	writable: true,
 	querySql: null
 };
 const GROUP_PG: CollectionGroup = { ...GROUP_A, id: 12, name: 'GroupPg', plcConnectionId: 2 };

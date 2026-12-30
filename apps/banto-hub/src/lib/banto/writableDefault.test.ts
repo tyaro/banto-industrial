@@ -97,11 +97,10 @@ describe('applyAreaVerdict（解析の後の、その時点のフォームの値
 		tagKind: 'plc' as const,
 		area: true as boolean | undefined,
 		touched: false,
-		writable: false,
-		groupDefault: true
+		writable: false
 	};
 
-	it('未操作 + 書き込める領域 + グループ既定 ON: true', () => {
+	it('未操作 + 書き込める領域: true', () => {
 		expect(applyAreaVerdict(base)).toBe(true);
 	});
 
@@ -119,10 +118,6 @@ describe('applyAreaVerdict（解析の後の、その時点のフォームの値
 
 	it('手動 OFF → 待ち中に ON へ直した: 書き込める領域なら true', () => {
 		expect(applyAreaVerdict({ ...base, touched: true, writable: true })).toBe(true);
-	});
-
-	it('グループ既定 OFF なら書き込める領域でも（未操作は）false', () => {
-		expect(applyAreaVerdict({ ...base, groupDefault: false })).toBe(false);
 	});
 
 	it('判定不能（undefined）: 未操作は既定を当てず false、手動の値は保つ', () => {

@@ -222,9 +222,20 @@ pub(crate) async fn compute_pending_base_fingerprint(
             .get(id)
             .await
             .ok()
-            .and_then(|row| serde_json::to_string(&row).ok()),
+            .and_then(|row| serde_json::to_string(&group_change_base(&row)).ok()),
         _ => None,
     }
+}
+
+/// 積んだグループの変更の「元の行」として比べる中身。書込みの許可は除く: 許可は専用の口で
+/// 反映待ちと別に変わり、更新の適用は許可に触れないので、積んだ後に切り替えても適用できる
+/// （docs/simple-tag-setup-design.md §8 の 12）。
+pub(super) fn group_change_base(row: &banto_tags::CollectionGroup) -> serde_json::Value {
+    let mut base = json!(row);
+    if let Some(fields) = base.as_object_mut() {
+        fields.remove("writable");
+    }
+    base
 }
 
 pub(super) async fn queue_pending_registry_change(

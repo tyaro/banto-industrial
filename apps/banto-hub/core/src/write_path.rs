@@ -1813,7 +1813,6 @@ async fn execute_write_gated(
     let (map, generation, heartbeat_epoch) = deps
         .manager
         .write_catalog(channel.map(ExternalChannel::publication_route));
-    let generation = channel.map(|_| generation);
     let collection_mode = if let Some(controller) = deps.collection_controller {
         let status = controller.status();
         let state = status.state;
@@ -1945,11 +1944,12 @@ async fn execute_write_gated(
         )
     });
     let tag_row = &set.tag_row;
-    // #1525: 管理 UI は確認済みの固定の一組。API キーでは生存信号も含め、
-    // 監査や broker のキューで待つ間に公開範囲や対象が変われば送らない。
+    // #1525: API キーでは生存信号も含め、監査や broker のキューで待つ間に公開範囲や対象が
+    // 変われば送らない。管理 UI は確認済みの固定の一組で、グループの書込みの許可の
+    // 切り替えだけを見る（`CollectorManager::write_catalog` の世代の違い）。
     let expected_target = set.connection_fingerprint().map(|target| WriteExpectation {
         target,
-        generation: generation.clone(),
+        generation: Some(generation.clone()),
     });
 
     // gate 8: log-before-write(PLC/internal 共通 - 実行前に必ず監査行を
@@ -2025,7 +2025,7 @@ async fn execute_write_gated(
                     *data_type,
                     tag_row.retain,
                     *value,
-                    generation.as_ref(),
+                    &generation,
                 )
                 .await
                 .map_err(PlcWriteFailure::from)
@@ -2334,7 +2334,7 @@ pub async fn execute_write_batch(
             data_type,
             tag_row.retain,
             value,
-            Some(&generation),
+            &generation,
         )
         .await;
         let final_result = match &outcome {
@@ -2867,7 +2867,7 @@ async fn write_internal_tag(
     data_type: DataType,
     retain: bool,
     requested: f64,
-    generation: Option<&WriteGeneration>,
+    generation: &WriteGeneration,
 ) -> Result<(), WriteRejection> {
     if data_type != DataType::Bit {
         if let Err(detail) = validate_numeric_range(data_type, requested) {
@@ -2987,6 +2987,11 @@ mod sequence_tests;
 #[cfg(test)]
 #[path = "write_path/tests/together.rs"]
 mod together_tests;
+
+// グループの書込みの許可の切り替え(`crate::hub::group_write`)と待機中の書込み。
+#[cfg(test)]
+#[path = "write_path/tests/group_write.rs"]
+mod group_write_tests;
 
 #[cfg(test)]
 mod tests {

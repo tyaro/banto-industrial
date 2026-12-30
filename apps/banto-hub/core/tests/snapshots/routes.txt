@@ -18,6 +18,7 @@ GET /api/auth/status
 GET /api/collection-groups
 GET /api/collection-groups/{id}
 GET /api/collection-groups/{id}/publication
+GET /api/collection-groups/{id}/write-permission
 GET /api/collection/timing
 GET /api/db-command-acceptance
 GET /api/db-keys
@@ -145,6 +146,7 @@ POST /mcp
 PUT /api/audit-log/config
 PUT /api/collection-groups/{id}
 PUT /api/collection-groups/{id}/publication
+PUT /api/collection-groups/{id}/write-permission
 PUT /api/collection/mode
 PUT /api/config-bundle
 PUT /api/config-bundle/correction

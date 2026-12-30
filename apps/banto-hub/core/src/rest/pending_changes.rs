@@ -7,8 +7,8 @@
 //! で使う。外から使われるパス（`crate::rest::X`）は親の re-export で保つ。
 
 use super::{
-    broadcast, commit_catalog_and_notify, default_payload_enabled, get, json, middleware, post,
-    preflight_api_error, preflight_transaction, record_as, record_write,
+    broadcast, commit_catalog_and_notify, default_payload_enabled, get, group_change_base, json,
+    middleware, post, preflight_api_error, preflight_transaction, record_as, record_write,
     redact_pending_change_for_response, registry_before, reject_delete_if_referenced_by_sink_group,
     remove_tag_from_all_sink_groups, require_session, require_session_role, storage_api_error,
     ApiError, Arc, AsyncMutex, AuditActor, AuditLogService, AuthGate, AuthState, BantoError,
@@ -18,6 +18,7 @@ use super::{
     PlcConnectionPayload, PlcConnectionResponse, PlcConnectionService, Query, Response, Role,
     Router, Serialize, ServerEvent, SessionRoleGuard, State, StatusCode, TagBatchUpdatePayload,
     TagInput, TagPayload, TagService, TagUpdateError, LIVE_APPLY_RECOVERY_HINT,
+    OLD_GROUP_CHANGE_MESSAGE, QUEUED_GROUP_FORM,
 };
 
 #[derive(Clone)]
@@ -166,6 +167,8 @@ enum PendingApplyError {
     Conflict {
         resource: &'static str,
     },
+    /// 前の版の形のグループの変更（[`QUEUED_GROUP_FORM`]）。何も適用しない。
+    OldGroupForm,
 }
 
 impl From<ApiError> for PendingApplyError {
@@ -231,6 +234,7 @@ impl PendingApplyError {
                 )
             }
             Self::Conflict { resource } => pending_apply_conflict_message(resource),
+            Self::OldGroupForm => OLD_GROUP_CHANGE_MESSAGE.to_string(),
         }
     }
 }
@@ -255,6 +259,14 @@ impl IntoResponse for PendingApplyError {
                     "error": "pending_apply_conflict",
                     "resource": resource,
                     "message": pending_apply_conflict_message(resource),
+                })),
+            )
+                .into_response(),
+            Self::OldGroupForm => (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": "pending_apply_old_form",
+                    "message": OLD_GROUP_CHANGE_MESSAGE,
                 })),
             )
                 .into_response(),
@@ -429,6 +441,11 @@ async fn execute_pending_apply(
                 .map_err(PendingApplyError::Api)?;
             "plc_connections"
         }
+        "collection_groups.create" | "collection_groups.update"
+            if pending.payload.get("groupForm") != Some(&json!(QUEUED_GROUP_FORM)) =>
+        {
+            return Err(PendingApplyError::OldGroupForm);
+        }
         "collection_groups.create" => {
             let body: PendingChangeWithInput<CollectionGroupPayload> =
                 decode_pending_payload(pending)?;
@@ -445,7 +462,11 @@ async fn execute_pending_apply(
                 decode_pending_payload(pending)?;
             if let Some(expected) = &pending.base_fingerprint {
                 check_fingerprint_unchanged(
-                    state.collection_groups.get(body.id).await,
+                    state
+                        .collection_groups
+                        .get(body.id)
+                        .await
+                        .map(|row| group_change_base(&row)),
                     expected,
                     "collection_groups",
                 )
@@ -463,7 +484,11 @@ async fn execute_pending_apply(
             let body: PendingChangeWithId = decode_pending_payload(pending)?;
             if let Some(expected) = &pending.base_fingerprint {
                 check_fingerprint_unchanged(
-                    state.collection_groups.get(body.id).await,
+                    state
+                        .collection_groups
+                        .get(body.id)
+                        .await
+                        .map(|row| group_change_base(&row)),
                     expected,
                     "collection_groups",
                 )
@@ -795,7 +820,9 @@ async fn pending_changes_apply(
             // 409 + conflict body を返す。`failure_reason` は既に
             // `mark_failed` で DB へ記録済みなので、`GET
             // /api/pending-changes/{id}` から後追いで確認できる。
-            err @ PendingApplyError::Conflict { .. } => err.into_response(),
+            err @ (PendingApplyError::Conflict { .. } | PendingApplyError::OldGroupForm) => {
+                err.into_response()
+            }
             // #341: 上の分岐で早期 return 済み。
             PendingApplyError::LiveApplyFailed(_) => unreachable!(),
         };

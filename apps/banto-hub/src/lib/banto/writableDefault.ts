@@ -4,6 +4,10 @@
  * （条件付き適用）」）: 新規タグフォームの `writable` チェックボックスの
  * 既定値を決める、依存ゼロの純関数モジュール。
  *
+ * グループの書込みの許可（`CollectionGroup.writable`）には**連動させない**。許可しないグループで
+ * 作ったタグに「読み取り専用」の印（`writable: false`）が付くと、後でグループを許可しても
+ * 書けないままになる（docs/simple-tag-setup-design.md §4.3）。
+ *
  * **既定 ON をグローバルに適用すると登録が失敗するタグがある**
  * （design §3.3）:
  *
@@ -133,10 +137,10 @@ export function writableAfterAreaVerdict(
 /**
  * R2b-2d（Codex レビュー P2・オーナーレビュー P2、2026-10-22）: 送信の時点の `writable` を
  * 決める純関数。解析の結果（`area`）が届いてから**その時点のフォームの値**
- * （`touched`・`writable`・グループの既定）を渡して呼ぶこと。解析を待つ前に値を
+ * （`touched`・`writable`）を渡して呼ぶこと。解析を待つ前に値を
  * 取っておくと、待っている間に利用者が直したチェックボックスを古い値で上書きする。
  *
- * - `touched` が `false` の間だけ既定（{@link canDefaultWritable} かつグループの既定）を当てる。
+ * - `touched` が `false` の間だけ既定（{@link canDefaultWritable}）を当てる。
  *   `true`（手動で触った）なら `writable` をそのまま使う。
  * - どちらの場合も最後に {@link writableAfterAreaVerdict} で、確定した読み取り専用は `false`。
  * - `area` が `undefined`（判定不能: 解析の失敗・`ok: false`）は既定 ON を当てず、手動の値を保つ。
@@ -147,10 +151,7 @@ export function applyAreaVerdict(args: {
 	area: boolean | undefined;
 	touched: boolean;
 	writable: boolean;
-	groupDefault: boolean;
 }): boolean {
-	const base = args.touched
-		? args.writable
-		: canDefaultWritable(args.tagKind, args.area) && args.groupDefault;
+	const base = args.touched ? args.writable : canDefaultWritable(args.tagKind, args.area);
 	return writableAfterAreaVerdict(args.tagKind, args.area, base);
 }

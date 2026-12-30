@@ -190,7 +190,7 @@ test.describe.serial('banto-hub postgres（DB Source）グループ作成・db �
 			(r) => r.url().includes('/api/collection-groups') && r.request().method() === 'POST'
 		);
 		await wizard.getByRole('button', { name: '作成', exact: true }).click();
-		expect(await (await created).json()).toMatchObject({ defaultWritable: false });
+		expect(await (await created).json()).toMatchObject({ writable: false });
 
 		await expect(adminPage.getByText('作成しました')).toBeVisible();
 		const groupNode = groupNodeByName(adminPage, PG_GROUP);

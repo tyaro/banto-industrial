@@ -12,7 +12,7 @@ import {
 	isQueuedWhileRunningError,
 	isSecretStateWire,
 	type CollectionGroup,
-	type CollectionGroupInput,
+	type CollectionGroupUpdate,
 	type PlcConnection,
 	type PlcConnectionInput,
 	type Tag,
@@ -140,6 +140,26 @@ function buildKeyedMap<T>(
 		if (k !== undefined) map.set(k, item);
 	}
 	return map;
+}
+
+/**
+ * 既存のグループの書込みの許可は、取り込みでは変えない（更新の口が受け付けない）。ファイルの値と
+ * 違うものを黙って落とさず知らせる。
+ */
+function groupPermissionWarnings(
+	pkg: ConfigPackage,
+	currentGroups: readonly CollectionGroup[],
+	keys: RegistryKeys
+): string[] {
+	const label = (writable: boolean) => (writable ? '許可' : '許可しない');
+	const current = buildKeyedMap(currentGroups, keys.groupKey);
+	return pkg.collectionGroups.flatMap((group) => {
+		const now = current.get(configPackageGroupKey(group.plcConnectionName, group.name));
+		if (now === undefined || now.writable === group.defaultWritable) return [];
+		return [
+			`接続 '${group.plcConnectionName}' のグループ '${group.name}' の書込みの許可は、取り込みでは変わりません（今の設定: ${label(now.writable)}、ファイル: ${label(group.defaultWritable)}）`
+		];
+	});
 }
 
 /** S6: `sinkGroups`の plan/apply 用（`buildConnectionMap`等と同じ形）。 */
@@ -404,7 +424,7 @@ export async function inspectConfigPackage(pkg: ConfigPackage): Promise<ConfigPa
 		keys.tagKey
 	);
 	const sinkGroupPlans = planByName(pkg.sinkGroups, currentSinkGroups);
-	const warnings: string[] = [];
+	const warnings: string[] = groupPermissionWarnings(pkg, currentGroups, keys);
 
 	for (const group of pkg.collectionGroups) {
 		if (!currentConnectionNames.has(group.plcConnectionName)) {
@@ -607,6 +627,7 @@ async function applyConfigPackageInner(
 		(tag) => configPackageTagKey(tag.plcConnectionName, tag.collectionGroupName, tag.name),
 		keys.tagKey
 	);
+	warnings.push(...groupPermissionWarnings(pkg, currentGroups, keys));
 	const groupByKey = buildKeyedMap(currentGroups, keys.groupKey);
 	for (const group of pkg.collectionGroups) {
 		const connection = connectionByName.get(group.plcConnectionName);
@@ -616,12 +637,11 @@ async function applyConfigPackageInner(
 			);
 			continue;
 		}
-		const input: CollectionGroupInput = {
+		const input: CollectionGroupUpdate = {
 			name: group.name,
 			plcConnectionId: connection.id,
 			periodMs: group.periodMs,
 			enabled: group.enabled,
-			defaultWritable: group.defaultWritable,
 			// S3（docs/hub/banto-hub-external-db-design.md §4.1・§4.2）: postgres
 			// 接続配下のグループでは非 undefined、それ以外では `pkg` 側が
 			// 既に省略している（`configPackage.ts::sanitizeGroup`）ので
@@ -634,7 +654,7 @@ async function applyConfigPackageInner(
 			const updated = await updateCollectionGroup(existing.id, input);
 			groupByKey.set(groupKey, updated);
 		} else {
-			const created = await createCollectionGroup(input);
+			const created = await createCollectionGroup({ ...input, writable: group.defaultWritable });
 			groupByKey.set(groupKey, created);
 		}
 	}

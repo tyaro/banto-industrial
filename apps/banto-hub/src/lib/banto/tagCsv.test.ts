@@ -69,7 +69,7 @@ const GROUP_A_X: CollectionGroup = {
 	plcConnectionId: CONN_A.id,
 	periodMs: 1000,
 	enabled: true,
-	defaultWritable: true,
+	writable: true,
 	querySql: null
 };
 const GROUP_A_Y: CollectionGroup = {
@@ -78,7 +78,7 @@ const GROUP_A_Y: CollectionGroup = {
 	plcConnectionId: CONN_A.id,
 	periodMs: 1000,
 	enabled: true,
-	defaultWritable: true,
+	writable: true,
 	querySql: null
 };
 const GROUP_B_X: CollectionGroup = {
@@ -87,7 +87,7 @@ const GROUP_B_X: CollectionGroup = {
 	plcConnectionId: CONN_B.id,
 	periodMs: 1000,
 	enabled: true,
-	defaultWritable: true,
+	writable: true,
 	querySql: null
 };
 // S3: postgres 接続配下のグループ - `tagKind=db` の唯一の正当な配置先。
@@ -97,7 +97,7 @@ const GROUP_PG: CollectionGroup = {
 	plcConnectionId: CONN_PG.id,
 	periodMs: 1000,
 	enabled: true,
-	defaultWritable: false,
+	writable: false,
 	querySql: 'SELECT id, temperature FROM sensors'
 };
 const GROUPS: CollectionGroup[] = [GROUP_A_X, GROUP_A_Y, GROUP_B_X, GROUP_PG];
@@ -587,7 +587,7 @@ describe('exportTagsCsv', () => {
 			plcConnectionId: 999999,
 			periodMs: 1000,
 			enabled: true,
-			defaultWritable: true,
+			writable: true,
 			querySql: null
 		};
 		const tag = makeTag({ collectionGroupId: orphanGroup.id });

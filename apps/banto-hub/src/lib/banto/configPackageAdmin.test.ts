@@ -196,7 +196,7 @@ function collectionGroup(id: number, name: string, plcConnectionId: number): Col
 		plcConnectionId,
 		periodMs: 1000,
 		enabled: true,
-		defaultWritable: true,
+		writable: true,
 		querySql: null
 	};
 }
@@ -297,7 +297,7 @@ describe('applyConfigPackage: 収集稼働中の QueuedWhileRunningError を検�
 				plcConnectionId: 1,
 				periodMs: 500,
 				enabled: true,
-				defaultWritable: true,
+				writable: true,
 				querySql: null
 			}
 		]);
@@ -355,7 +355,7 @@ describe('applyConfigPackage: 全件成功する通常の import（回帰ガー�
 			plcConnectionId: 1,
 			periodMs: 1000,
 			enabled: true,
-			defaultWritable: true,
+			writable: true,
 			querySql: null
 		});
 		vi.mocked(createTag).mockResolvedValue({
@@ -411,7 +411,7 @@ describe('applyConfigPackage: 全件成功する通常の import（回帰ガー�
 			plcConnectionId: 1,
 			periodMs: 1000,
 			enabled: true,
-			defaultWritable: true,
+			writable: true,
 			querySql: null
 		});
 		vi.mocked(createTag).mockResolvedValue({
@@ -711,7 +711,7 @@ describe('applyConfigPackage: postgres（DB Source）グループの querySql �
 			plcConnectionId: 1,
 			periodMs: 1000,
 			enabled: true,
-			defaultWritable: false,
+			writable: false,
 			querySql: 'SELECT id, temperature FROM sensors'
 		});
 
@@ -1745,5 +1745,49 @@ describe('applyConfigPackage / inspectConfigPackage: 接続名・グループ名
 		expect(updateCollectionGroup).toHaveBeenCalledTimes(1);
 		expect(createPlcConnection).not.toHaveBeenCalled();
 		expect(createCollectionGroup).not.toHaveBeenCalled();
+	});
+});
+
+describe('applyConfigPackage / inspectConfigPackage: グループの書込みの許可', () => {
+	it('既存のグループの許可は変えず、ファイルの値と違えば確認と結果の両方で知らせる', async () => {
+		const conn = plcConnection(1, 'plc1');
+		const group = collectionGroup(2, 'group1', 1);
+		vi.mocked(listPlcConnections).mockResolvedValue([conn]);
+		vi.mocked(listCollectionGroups).mockResolvedValue([group]);
+		vi.mocked(updatePlcConnection).mockResolvedValue(conn);
+		vi.mocked(updateCollectionGroup).mockResolvedValue(group);
+		const file = (defaultWritable: boolean): ConfigPackage => ({
+			...pkg,
+			collectionGroups: [{ ...pkg.collectionGroups[0], defaultWritable }],
+			tags: [],
+			sinkGroups: []
+		});
+		const notice =
+			/'group1' の書込みの許可は、取り込みでは変わりません（今の設定: 許可、ファイル: 許可しない）/;
+		expect((await inspectConfigPackage(file(false))).warnings).toEqual([
+			expect.stringMatching(notice)
+		]);
+		expect((await applyConfigPackage(file(false))).warnings).toEqual([
+			expect.stringMatching(notice)
+		]);
+		expect(vi.mocked(updateCollectionGroup).mock.calls[0][1]).not.toHaveProperty('writable');
+		expect((await applyConfigPackage(file(true))).warnings).toEqual([]);
+	});
+
+	it('新しいグループは、ファイルの値で作る', async () => {
+		const conn = plcConnection(1, 'plc1');
+		vi.mocked(listPlcConnections).mockResolvedValue([conn]);
+		vi.mocked(listCollectionGroups).mockResolvedValue([]);
+		vi.mocked(updatePlcConnection).mockResolvedValue(conn);
+		vi.mocked(createCollectionGroup).mockResolvedValue(collectionGroup(2, 'group1', 1));
+		await applyConfigPackage({
+			...pkg,
+			collectionGroups: [{ ...pkg.collectionGroups[0], defaultWritable: false }],
+			tags: [],
+			sinkGroups: []
+		});
+		expect(createCollectionGroup).toHaveBeenCalledWith(
+			expect.objectContaining({ name: 'group1', writable: false })
+		);
 	});
 });

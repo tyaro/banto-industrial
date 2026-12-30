@@ -190,7 +190,7 @@ async fn save_groups(
             .await
             .map_err(storage_error)?;
             if prev.period_ms != g.period_ms || prev.enabled != g.enabled {
-                input.writable = row.writable;
+                // 書込みの許可は更新では変わらない（`update_tx`）。新しいグループは許可。
                 input.query_sql = row.query_sql;
                 service.update_tx(conn, row.id, input).await?;
             }

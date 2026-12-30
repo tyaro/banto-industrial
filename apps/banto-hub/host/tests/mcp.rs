@@ -2636,7 +2636,6 @@ async fn update_group_with_admin_scope_updates_and_audits() {
                 "plcConnectionId": conn_id,
                 "periodMs": 200,
                 "enabled": true,
-                "defaultWritable": true,
                 // 外部 DB 連携 S2: PUT 置換なので全項目必須 - PLC 配下の
                 // グループでは `null` が正しい値。
                 "querySql": null,
@@ -3124,7 +3123,6 @@ async fn update_group_without_query_sql_is_rejected_as_a_missing_field() {
                 "plcConnectionId": conn_id,
                 "periodMs": 200,
                 "enabled": true,
-                "defaultWritable": true,
                 // "querySql" を意図的に省略。
             }),
         ),
@@ -3277,7 +3275,6 @@ async fn update_group_missing_field_is_rejected_and_row_unchanged() {
                 "plcConnectionId": conn_id,
                 "periodMs": 200,
                 // "enabled" を意図的に省略。
-                "defaultWritable": true,
                 "querySql": null,
             }),
         ),
@@ -7647,4 +7644,54 @@ async fn write_tag_value_missing_scope_rejection_carries_the_correlation_id() {
     assert!(!text.contains("correlation_id"), "{text}");
 
     sim.stop();
+}
+
+/// グループの書込みの許可は、MCP では作成のときだけ指定できる
+/// （docs/simple-tag-setup-design.md §4.2）。更新の `writable` と、前の版の `defaultWritable` は、
+/// 直し方を示して断り、何も変えない。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn group_write_permission_is_accepted_only_when_creating_a_group() {
+    let app = test_app("group-write-permission").await;
+    let key = common::published_key(&app.pool, "admin-key", &["admin"])
+        .await
+        .0;
+    let conn_id = create_test_connection(&app, "line1", 15022).await;
+    let call = async |tool: &str, extra: Value| {
+        let mut input = json!({"name": "fast", "plcConnectionId": conn_id, "periodMs": 200});
+        let fields = input.as_object_mut().unwrap();
+        fields.extend(extra.as_object().unwrap().clone());
+        let (status, body) = mcp_post(&app.router, Some(&key), tools_call(tool, input)).await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        let text = body["result"]["content"][0]["text"].as_str().unwrap();
+        (body["result"]["isError"] == true, text.to_string())
+    };
+    let (failed, text) = call("create_group", json!({"defaultWritable": true})).await;
+    assert!(failed && text.contains("write-permission"), "{text}");
+    assert_eq!(collection_groups_row_count(&app).await, 0);
+
+    let (failed, text) = call("create_group", json!({"writable": false})).await;
+    assert!(!failed, "{text}");
+    let created: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(created["created"]["writable"], false);
+    let id = created["created"]["id"].as_i64().unwrap();
+
+    for old in [json!({"writable": true}), json!({"defaultWritable": true})] {
+        let mut extra = json!({"id": id, "enabled": true, "querySql": null});
+        let fields = extra.as_object_mut().unwrap();
+        fields.extend(old.as_object().unwrap().clone());
+        fields.insert("periodMs".into(), json!(500));
+        let (failed, text) = call("update_group", extra).await;
+        assert!(failed && text.contains("write-permission"), "{text}");
+    }
+    let service = CollectionGroupService::new(app.pool.clone());
+    let row = service.get(id).await.unwrap();
+    assert_eq!((row.writable, row.period_ms), (false, 200));
+    let (failed, text) = call(
+        "update_group",
+        json!({"id": id, "enabled": true, "querySql": null, "periodMs": 500}),
+    )
+    .await;
+    assert!(!failed, "{text}");
+    let row = service.get(id).await.unwrap();
+    assert_eq!((row.writable, row.period_ms), (false, 500));
 }

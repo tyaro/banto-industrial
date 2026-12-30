@@ -952,6 +952,25 @@ async fn an_old_writable_flag_on_a_read_only_address_is_not_writable_on_any_path
     assert_eq!(env.seen(), vec![], "nothing reached any device");
 }
 
+/// 受入 2(docs/simple-tag-setup-design.md §8): 書込みを許可しないグループのタグは、番地も
+/// 印も書けるままでも、どの経路でも「書けない」。許可すると、どの経路でも書ける。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acceptance_2_a_group_that_is_off_is_not_writable_on_any_path() {
+    let env = env().await;
+    env.write_control.enable();
+    let group_id = super::catalog_entry_by_id(&env.manager, env.tag_id)
+        .unwrap()
+        .ids
+        .1;
+    for (writable, reason) in [(false, Some("not_writable")), (true, None)] {
+        env.manager
+            .set_group_write_for_test(group_id, writable)
+            .await
+            .unwrap();
+        assert_writability_on_every_path(&env, group_id, "40001", writable, reason).await;
+    }
+}
+
 /// 書込みの能力が無いドライバ(読み取り専用の WASM など)は、番地が書ける領域でも
 /// どの経路でも「書けない」。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

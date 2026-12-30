@@ -1107,27 +1107,12 @@
 		return () => clearTimeout(timer);
 	});
 
-	/** 選択中のグループの `defaultWritable`（未選択・見つからない間は全体既定の `true`）。 */
-	function createGroupWritableDefault(): boolean {
-		const groupId = Number(createForm.collectionGroupId);
-		const selectedGroup =
-			createForm.collectionGroupId !== '' && Number.isFinite(groupId)
-				? groups.find((g) => g.id === groupId)
-				: undefined;
-		return selectedGroup?.defaultWritable ?? true;
-	}
-
 	/**
 	 * T19 S1-b（UX-34）: create Drawer が開いている間、`createForm.writable`
 	 * を「PLC タグかどうか」（{@link canDefaultWritable}、
-	 * `#lib/banto/writableDefault.ts`）とグループ単位の既定値
-	 * （`CollectionGroup.defaultWritable` - 2026-09-02 オーナー判断
-	 * 「グループ単位の既定値は DB 列に持つ」により、既に読み込み済みの
-	 * `groups` 配列から直接引く。以前の実装は `localStorage` を使っていた
-	 * が、本番投入前に安いうちに正しく持たせる判断でサーバー側の列へ
-	 * 置き換えた）の両方から自動計算し続ける。`createWritableTouched` が
-	 * `true` になった後は何もしない（ユーザーが自分で決めた値を上書き
-	 * しない）。
+	 * `#lib/banto/writableDefault.ts`）から自動計算し続ける（グループの書込みの
+	 * 許可には連動させない）。`createWritableTouched` が `true` になった後は
+	 * 何もしない（ユーザーが自分で決めた値を上書きしない）。
 	 *
 	 * **アドレス領域（Modbus `1xxxx`/`3xxxx` 読み取り専用など）による絞り込み**
 	 * （R2b-2d、2026-10-22）: 文法を UI に写さず、`createWritableArea`（下の
@@ -1138,8 +1123,7 @@
 	 * `createWritableTouched` が `false` の間だけ既定が入る。
 	 *
 	 * 依存として読むのは `drawerMode`・`createWritableTouched`・
-	 * `createForm.tagKind`・`createForm.collectionGroupId`・`groups`・
-	 * `createWritableArea` の6つ -
+	 * `createForm.tagKind`・`createWritableArea` の4つ -
 	 * `createForm.writable` 自身は読まない（読むと自分の書き込みで自分を
 	 * 再トリガーする無限ループのリスクになる）。
 	 *
@@ -1150,8 +1134,7 @@
 	 */
 	$effect(() => {
 		if (drawerMode !== 'create' || createWritableTouched) return;
-		createForm.writable =
-			canDefaultWritable(createForm.tagKind, createWritableArea) && createGroupWritableDefault();
+		createForm.writable = canDefaultWritable(createForm.tagKind, createWritableArea);
 	});
 
 	/**
@@ -1312,8 +1295,7 @@
 					tagKind: createForm.tagKind,
 					area,
 					touched: createWritableTouched,
-					writable: createForm.writable,
-					groupDefault: createGroupWritableDefault()
+					writable: createForm.writable
 				});
 			}
 			const created = await createTag(toInput(createForm));
@@ -4909,7 +4891,7 @@
 	/**
 	 * R2b-6d-3（実機の確かめ 2026-10-24）: 連続登録の `writable` の既定。単体の新規登録
 	 * （`createWritableTouched` / `createWritableArea`）と同じ仕組みで、チェックボックスを
-	 * 利用者が触るまで「PLC タグかつ書き込める領域かつグループの `defaultWritable`」から自動で決める。
+	 * 利用者が触るまで「PLC タグかつ書き込める領域」から自動で決める。
 	 * 領域の判定は下の `continuousPrefillSeq` の effect が開始アドレスを解析した結果の
 	 * `writableArea` を使い回す（新しい API 呼び出しは増やさない）。`undefined` = 判定不能。
 	 * フォームを空に戻す `handleApplyContinuous` で両方リセットする（`openContinuousDrawer` は
@@ -4918,22 +4900,11 @@
 	let continuousWritableTouched = $state(false);
 	let continuousWritableArea = $state<boolean | undefined>(undefined);
 
-	/** 連続登録の対象グループの `defaultWritable`（未選択・見つからない間は全体既定の `true`）。 */
-	function continuousGroupWritableDefault(): boolean {
-		const groupId = Number(continuousForm.collectionGroupId);
-		const selectedGroup =
-			continuousForm.collectionGroupId !== '' && Number.isFinite(groupId)
-				? groups.find((g) => g.id === groupId)
-				: undefined;
-		return selectedGroup?.defaultWritable ?? true;
-	}
-
-	// 既定の適用（利用者が触るまで）。依存は `drawerMode`・touched・グループ・`groups`・area。
+	// 既定の適用（利用者が触るまで）。依存は `drawerMode`・touched・area。
 	// `continuousForm.writable` 自身は読まない（自分の書き込みで再実行しない）。
 	$effect(() => {
 		if (drawerMode !== 'continuous' || continuousWritableTouched) return;
-		continuousForm.writable =
-			canDefaultWritable('plc', continuousWritableArea) && continuousGroupWritableDefault();
+		continuousForm.writable = canDefaultWritable('plc', continuousWritableArea);
 	});
 
 	// 確定した断りへの追従: 読み取り専用の領域と確定したら、触った後でも `false` に揃える

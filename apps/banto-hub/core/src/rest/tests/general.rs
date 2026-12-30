@@ -970,7 +970,6 @@ async fn collection_group_names_are_unique_per_connection_over_rest() {
             "plcConnectionId": a,
             "periodMs": 1000,
             "enabled": true,
-            "defaultWritable": true,
             "querySql": null,
         }),
     )

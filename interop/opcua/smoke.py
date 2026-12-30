@@ -196,7 +196,7 @@ async def run(binary: Path):
                     raise RuntimeError("reserved mem connection was not present")
                 group = rest.expect("POST", "/api/collection-groups", {
                     "name": "interop", "plcConnectionId": mem["id"], "periodMs": 1000,
-                    "enabled": True, "defaultWritable": True,
+                    "enabled": True, "writable": True,
                 })
                 tag = rest.expect("POST", "/api/tags", {
                     "name": "number", "collectionGroupId": group["id"], "address": "",

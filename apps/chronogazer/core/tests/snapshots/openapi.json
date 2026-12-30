@@ -288,9 +288,6 @@
       },
       "CollectionGroup": {
         "properties": {
-          "defaultWritable": {
-            "type": "boolean"
-          },
           "enabled": {
             "type": "boolean"
           },
@@ -314,6 +311,9 @@
               "string",
               "null"
             ]
+          },
+          "writable": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -322,7 +322,7 @@
           "plcConnectionId",
           "periodMs",
           "enabled",
-          "defaultWritable"
+          "writable"
         ],
         "type": "object"
       },

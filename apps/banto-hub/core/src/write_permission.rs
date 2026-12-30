@@ -1,7 +1,8 @@
 //! タグの**実効の書込み可否**を求める、ただ 1 つの場所
 //! （docs/simple-tag-setup-design.md §4.2・§4.3）。
 //!
-//! 書けるのは「タグに保存された印（`tags.writable`）が真」かつ「書ける種類」のときだけ。
+//! 書けるのは「グループが書込みを許可（`collection_groups.writable`）」かつ「タグに保存された
+//! 印（`tags.writable`）が真」かつ「書ける種類」のときだけ。
 //! catalog（`crate::hub`）・書込みの関門（`crate::write_path`）・公開の件数
 //! （`crate::hub::publication`）・一括適用の差分（`crate::config_bundle`）は、どれも
 //! [`effective_writable`] の答えを使う。DB の印を直接読むと、読み取り専用の番地に残った
@@ -14,8 +15,8 @@
 //!   とする（設定の移行で区別が要る。設計 §4.4）。実効の可否では書けない。
 //!   番地が書ける領域でも、書込みの能力が無いドライバ（`capabilities.write` が偽。
 //!   読み取り専用の WASM など）のタグは読み取り専用。
-//! - グループの行は、グループの書込みの許可を条件に足すために引数に入れてある。
-//!   **まだ見ない**（足すのは [`effective_writable`] の 1 か所だけ）。
+//! - グループの許可を見るのは [`effective_writable`] の 1 か所だけ。許可を切り替える口は
+//!   `crate::hub::group_write`、前の版の DB の値を決める移行は [`migration`]。
 //! - ドライバのレジストリは起動の後に変わらないので、同じ行からは同じ答えになる。
 
 use banto_driver_api::DriverRegistry;
@@ -60,14 +61,16 @@ pub(crate) fn write_capability(
     }
 }
 
-/// 実効の書込み可否。印が無いタグは番地を解釈しない。
+/// 実効の書込み可否。グループが許可していないか、印が無いタグは番地を解釈しない。
 pub(crate) fn effective_writable(
     registry: &DriverRegistry,
     conn: &PlcConnection,
-    _group: &CollectionGroup,
+    group: &CollectionGroup,
     tag: &Tag,
 ) -> bool {
-    tag.stored_writable && write_capability(registry, conn, tag) == WriteCapability::Writable
+    group.writable
+        && tag.stored_writable
+        && write_capability(registry, conn, tag) == WriteCapability::Writable
 }
 
 /// `conn` の取引の中で読んだ行から、実効で書けるタグの ID を求める。`group` があれば
@@ -114,5 +117,6 @@ pub(crate) async fn effective_writable_tags(
         .collect())
 }
 
+pub(crate) mod migration;
 #[cfg(test)]
 mod tests;

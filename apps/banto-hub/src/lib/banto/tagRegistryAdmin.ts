@@ -268,14 +268,11 @@ export interface CollectionGroup {
 	periodMs: number;
 	enabled: boolean;
 	/**
-	 * T19 S1-b（UX-34、docs/hub/banto-hub-t19-design.md §2、2026-09-02 オーナー
-	 * 決定「グループ単位の既定値は DB 列に持つ」）: このグループへ新規タグを
-	 * 登録するときの `writable` チェックボックスの既定値。`tags.writable`
-	 * 自体の検証（computed タグ拒否・Modbus 読み取り専用領域拒否）とは
-	 * 無関係 - あくまで新規タグフォームを開いた瞬間の UI 上の初期値だけを
-	 * 決める（`#lib/banto/writableDefault.ts` 参照）。
+	 * グループの書込みの許可（docs/simple-tag-setup-design.md §4.2）。`false` なら、このグループの
+	 * タグはどれも書けない。作成した後に変えられるのは
+	 * `/api/collection-groups/{id}/write-permission` だけ。
 	 */
-	defaultWritable: boolean;
+	writable: boolean;
 	/**
 	 * S3（docs/hub/banto-hub-external-db-design.md §4.1・§4.2、2026-09-06
 	 * オーナー決定「案A」）: このグループが1周期ごとに実行する SELECT 文
@@ -286,14 +283,17 @@ export interface CollectionGroup {
 	querySql: string | null;
 }
 
-/** Mirrors `banto_hub_core::rest::CollectionGroupPayload`. */
-export interface CollectionGroupInput {
+/**
+ * グループの更新の本文（mirrors `banto_hub_core::rest::CollectionGroupPayload`）。書込みの許可は
+ * 含めない（サーバーが 422 で断る）。
+ */
+export interface CollectionGroupUpdate {
 	name: string;
 	plcConnectionId: number;
 	periodMs: number;
 	enabled: boolean;
-	/** {@link CollectionGroup.defaultWritable} 参照。 */
-	defaultWritable: boolean;
+	/** {@link CollectionGroup.writable}。更新では送らない。 */
+	writable?: never;
 	/**
 	 * S3: `protocol: 'postgres'` 接続配下のグループでは必須、それ以外では
 	 * 省略する（サーバーは非 postgres での指定を拒否する - mirrors
@@ -302,6 +302,12 @@ export interface CollectionGroupInput {
 	 * `undefined`/省略と空文字列はどちらも「未指定」として扱われる。
 	 */
 	querySql?: string;
+}
+
+/** グループの作成の本文。 */
+export interface CollectionGroupInput extends Omit<CollectionGroupUpdate, 'writable'> {
+	/** {@link CollectionGroup.writable}。 */
+	writable: boolean;
 }
 
 /**
@@ -757,7 +763,7 @@ export async function createCollectionGroup(input: CollectionGroupInput): Promis
 
 export async function updateCollectionGroup(
 	id: number,
-	input: CollectionGroupInput
+	input: CollectionGroupUpdate
 ): Promise<CollectionGroup> {
 	return httpRequest<CollectionGroup>(`/api/collection-groups/${id}`, {
 		method: 'PUT',

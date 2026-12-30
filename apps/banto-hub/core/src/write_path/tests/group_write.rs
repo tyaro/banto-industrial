@@ -1,0 +1,352 @@
+//! グループの書込みの許可の切り替えと書込みの関門（docs/simple-tag-setup-design.md §8 の
+//! 2・3・13）。PLC に届いたかは、応答でなく偽の機器の記録で確かめる。
+
+use std::future::Future;
+use std::time::Duration;
+
+use tokio::sync::oneshot;
+
+use super::sequence::{execute_write_sequence, SequenceRequest, SequenceResult, SequenceState};
+use super::sequence_tests::{canonical, env, env_with, num, Env, HIGH, LOW};
+use super::together::{execute_write_together, TogetherRequest, TogetherResult};
+use super::{
+    admin_write_target, catalog_entry_by_id, execute_write, execute_write_batch, ExternalChannel,
+    RequestedValue, WriteDeps, WriteMeta, WriteOutcome, WritePrincipal, WriteRejection,
+};
+use crate::audit::AuditActor;
+use crate::hub::group_write::SwitchError;
+use crate::test_support::FakePlcDriver;
+
+const FAR: &str = "other.g2.far";
+const MEMO: &str = "mem.m.memo";
+const CHANNELS: [ExternalChannel; 3] = [
+    ExternalChannel::Rest,
+    ExternalChannel::Grpc,
+    ExternalChannel::Mcp,
+];
+
+fn deps(env: &Env) -> WriteDeps<'_> {
+    WriteDeps {
+        manager: &env.manager,
+        collection_controller: env.controller.as_ref(),
+        write_audit: &env.write_audit,
+        write_control: &env.write_control,
+    }
+}
+
+/// タグ `name` の（グループ、タグ）の ID。
+fn ids(env: &Env, name: &str) -> (i64, i64) {
+    let ids = env.manager.tag_map().get(name).unwrap().ids;
+    (ids.1, ids.2)
+}
+
+async fn allow(env: &Env, tag: &str, writable: bool) {
+    let (shown, _) = env
+        .manager
+        .set_group_write_for_test(ids(env, tag).0, writable)
+        .await
+        .unwrap();
+    let shown = serde_json::to_value(shown).unwrap();
+    assert_eq!(shown["writable"], writable);
+    assert_eq!(shown["applied"], true);
+}
+
+async fn api(env: &Env, channel: ExternalChannel, tag: &str) -> WriteOutcome {
+    execute_write(
+        &deps(env),
+        WritePrincipal::ApiKey {
+            ctx: &env.key,
+            channel,
+        },
+        tag,
+        Some(RequestedValue::Num(7.0)),
+        &WriteMeta::default(),
+    )
+    .await
+}
+
+async fn admin(env: &Env, tag: &str, target: &str, hook: &str) -> WriteOutcome {
+    let actor = AuditActor::account("editor1", 2, None, "editor");
+    execute_write(
+        &deps(env),
+        WritePrincipal::AdminUi {
+            actor: &actor,
+            expected_target: target,
+        },
+        tag,
+        Some(RequestedValue::Num(7.0)),
+        &WriteMeta::parse(Some(hook.into()), None).unwrap(),
+    )
+    .await
+}
+
+fn written(env: &Env) -> Vec<String> {
+    let mut calls = env.calls();
+    calls.retain(|call| call.starts_with("W:"));
+    calls
+}
+
+fn wire(address: &str) -> String {
+    format!("W:{}", canonical(address))
+}
+
+/// `reached` を待ってから `change` を行い、書込みを続けさせる。
+async fn during(
+    (reached, resume): (oneshot::Receiver<()>, oneshot::Sender<()>),
+    change: impl Future<Output = ()>,
+) {
+    tokio::time::timeout(Duration::from_secs(10), reached)
+        .await
+        .unwrap()
+        .unwrap();
+    change.await;
+    resume.send(()).unwrap();
+}
+
+fn pause(env: &Env) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+    super::test_hooks::pause_after_verify(&format!("api:{:p}", env.manager.as_ref()))
+}
+
+/// 受入 2: 切り替えの成功の後は、REST・gRPC・MCP・管理画面・まとめ書き・順番書き・1 回の要求で
+/// 書く口・Hub の中のタグの全部が断り、何も届かない。戻すと書ける。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acceptance_2_every_write_path_refuses_a_group_that_is_off() {
+    let env = env_with(FakePlcDriver::new("modbus-tcp").with_write_together()).await;
+    let shown = admin_write_target(&deps(&env), ids(&env, HIGH).1)
+        .await
+        .unwrap();
+    assert!(shown.writable);
+    allow(&env, HIGH, false).await;
+    allow(&env, MEMO, false).await;
+
+    for channel in CHANNELS {
+        for tag in [HIGH, MEMO] {
+            let outcome = api(&env, channel, tag).await;
+            assert!(
+                matches!(outcome.result, Err(WriteRejection::NotWritable)),
+                "{tag}: {:?}",
+                outcome.result
+            );
+        }
+        let batch = execute_write_batch(&deps(&env), &env.key, channel, vec![num(HIGH, 1.0)]).await;
+        assert!(matches!(batch[0].result, Err(WriteRejection::NotWritable)));
+    }
+    let meta = WriteMeta::default();
+    let pair = || vec![num(HIGH, 1.0), num(LOW, 2.0)];
+    let request = SequenceRequest::new(pair(), None).unwrap();
+    let report =
+        execute_write_sequence(&deps(&env), &env.key, ExternalChannel::Rest, request, &meta)
+            .await
+            .unwrap();
+    assert_eq!(report.outcome, SequenceResult::Rejected);
+    let request = TogetherRequest::new(pair()).unwrap();
+    let report =
+        execute_write_together(&deps(&env), &env.key, ExternalChannel::Rest, request, &meta).await;
+    assert_eq!(report.outcome, TogetherResult::Rejected);
+    let now = admin_write_target(&deps(&env), ids(&env, HIGH).1)
+        .await
+        .unwrap();
+    assert_eq!((now.writable, now.reason), (false, Some("not_writable")));
+    for target in [&shown.target, &now.target] {
+        assert!(admin(&env, HIGH, target, "a2-off").await.result.is_err());
+    }
+    assert_eq!(written(&env), Vec::<String>::new());
+
+    allow(&env, HIGH, true).await;
+    allow(&env, MEMO, true).await;
+    for channel in CHANNELS {
+        api(&env, channel, HIGH).await.result.unwrap();
+        api(&env, channel, MEMO).await.result.unwrap();
+    }
+    assert_eq!(written(&env), vec![wire("40011"); 3]);
+}
+
+/// 受入 3: 受け付けて監査の行まで作った後・送る前にオフにしたら送らない（1 件・まとめ書き・
+/// 管理画面・Hub の中のタグ）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acceptance_3_a_waiting_write_is_not_sent_after_the_switch() {
+    let env = env().await;
+    let (outcome, ()) = tokio::join!(
+        api(&env, ExternalChannel::Rest, HIGH),
+        during(pause(&env), allow(&env, HIGH, false))
+    );
+    assert!(matches!(
+        outcome.result,
+        Err(WriteRejection::WriteTargetChanged(_))
+    ));
+    allow(&env, HIGH, true).await;
+
+    let deps_ = deps(&env);
+    let (batch, ()) = tokio::join!(
+        execute_write_batch(
+            &deps_,
+            &env.key,
+            ExternalChannel::Rest,
+            vec![num(HIGH, 1.0), num(LOW, 2.0)],
+        ),
+        during(pause(&env), allow(&env, HIGH, false))
+    );
+    assert!(batch.iter().all(|entry| entry.result.is_err()), "{batch:?}");
+    allow(&env, HIGH, true).await;
+
+    for (tag, hook) in [(HIGH, "a3-plc"), (MEMO, "a3-memo")] {
+        let target = admin_write_target(&deps(&env), ids(&env, tag).1)
+            .await
+            .unwrap()
+            .target;
+        let (outcome, ()) = tokio::join!(
+            admin(&env, tag, &target, hook),
+            during(
+                super::test_hooks::pause_after_verify(hook),
+                allow(&env, tag, false)
+            )
+        );
+        assert!(
+            matches!(outcome.result, Err(WriteRejection::WriteTargetChanged(_))),
+            "{tag}: {:?}",
+            outcome.result
+        );
+        allow(&env, tag, true).await;
+    }
+    assert_eq!(written(&env), Vec::<String>::new());
+}
+
+/// 受入 3: 順番書きの 1 件目を送った後にオフにしたら、2 件目からは送らない。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acceptance_3_the_rest_of_a_running_sequence_is_not_sent() {
+    let env = env().await;
+    let (manager, group) = (env.manager.clone(), ids(&env, HIGH).0);
+    // 偽の機器が 1 件目の書込みを受けた所で、切り替えが終わるまで待たせる。
+    env.device.lock().unwrap().on_call.insert(
+        canonical("40011"),
+        Box::new(move || {
+            let runtime = tokio::runtime::Handle::current();
+            std::thread::spawn(move || {
+                runtime
+                    .block_on(manager.set_group_write_for_test(group, false))
+                    .unwrap();
+            })
+            .join()
+            .unwrap();
+        }),
+    );
+    let request = SequenceRequest::new(vec![num(HIGH, 1.0), num(LOW, 2.0)], None).unwrap();
+    let report = execute_write_sequence(
+        &deps(&env),
+        &env.key,
+        ExternalChannel::Rest,
+        request,
+        &WriteMeta::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.outcome, SequenceResult::Stopped, "{report:?}");
+    let states: Vec<_> = report.writes.iter().map(|w| w.state).collect();
+    assert_eq!(states, [SequenceState::Ok, SequenceState::NotSent]);
+    assert_eq!(written(&env), [wire("40011")]);
+}
+
+/// 受入 13: 確定の結果が分からない失敗では成功を返さず、待機中の書込みも新しい書込みも
+/// 送らない。設定の反映で catalog を作り直しても解けない。同じ口でもう一度決めると解ける。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acceptance_13_a_failed_switch_keeps_the_group_closed() {
+    for writable in [false, true] {
+        let env = env().await;
+        allow(&env, HIGH, !writable).await;
+        let (group, tag) = ids(&env, HIGH);
+        let fail = async || {
+            env.manager.fail_next_permission_for_test();
+            let result = env.manager.set_group_write_for_test(group, writable).await;
+            assert!(matches!(result, Err(SwitchError::NotApplied)), "{result:?}");
+        };
+        if writable {
+            fail().await;
+        } else {
+            let (outcome, ()) = tokio::join!(
+                api(&env, ExternalChannel::Rest, HIGH),
+                during(pause(&env), fail())
+            );
+            assert!(outcome.result.is_err());
+        }
+        // 失敗の直後・catalog の作り直しの後・タグを全部よそへ移して戻した後。
+        for step in 0..3 {
+            if step == 1 {
+                env.commit().await;
+            }
+            if step == 2 {
+                let other = ids(&env, FAR).0;
+                let moved: Vec<i64> =
+                    sqlx::query_scalar("SELECT id FROM tags WHERE collection_group_id = ?")
+                        .bind(group)
+                        .fetch_all(&env.pool)
+                        .await
+                        .unwrap();
+                for to in [other, group] {
+                    for id in &moved {
+                        sqlx::query("UPDATE tags SET collection_group_id = ? WHERE id = ?")
+                            .bind(to)
+                            .bind(id)
+                            .execute(&env.pool)
+                            .await
+                            .unwrap();
+                    }
+                    env.commit().await;
+                }
+            }
+            let shown =
+                serde_json::to_value(env.manager.group_write_permission(group).await.unwrap())
+                    .unwrap();
+            assert_eq!(shown["applied"], false, "{shown}");
+            assert!(!catalog_entry_by_id(&env.manager, tag).unwrap().writable);
+            assert!(api(&env, ExternalChannel::Rest, HIGH).await.result.is_err());
+        }
+        assert_eq!(written(&env), Vec::<String>::new());
+
+        // DB には確定していた。同じ値への変更で、DB の値に戻る。
+        let (_, changed) = env
+            .manager
+            .set_group_write_for_test(group, writable)
+            .await
+            .unwrap();
+        assert!(changed);
+        let outcome = api(&env, ExternalChannel::Rest, HIGH).await;
+        assert_eq!(outcome.result.is_ok(), writable, "{:?}", outcome.result);
+        assert_eq!(written(&env).len(), usize::from(writable));
+    }
+}
+
+/// 切り替えの前に読んだ構成を後から反映しても（失敗した適用の巻き戻しも同じ形）、許可は
+/// 戻らない。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_older_snapshot_does_not_bring_the_permission_back() {
+    let env = env().await;
+    let old = banto_collect::RegistrySnapshot::load(&env.pool)
+        .await
+        .unwrap();
+    allow(&env, HIGH, false).await;
+    env.manager.commit_catalog(&old).await.unwrap();
+    assert!(!env.manager.tag_map().get(HIGH).unwrap().writable);
+    assert!(env.manager.tag_map().get(FAR).unwrap().writable);
+    assert!(api(&env, ExternalChannel::Rest, HIGH).await.result.is_err());
+    assert_eq!(written(&env), Vec::<String>::new());
+}
+
+/// 同じ値への切り替えは何も変えず、待機中の書込みも取り消さない。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn setting_the_same_value_changes_nothing() {
+    let env = env().await;
+    let (group, revision) = (ids(&env, HIGH).0, env.manager.revision());
+    let (outcome, ()) = tokio::join!(
+        api(&env, ExternalChannel::Rest, HIGH),
+        during(pause(&env), async {
+            let (_, changed) = env
+                .manager
+                .set_group_write_for_test(group, true)
+                .await
+                .unwrap();
+            assert!(!changed);
+        })
+    );
+    outcome.result.unwrap();
+    assert_eq!(env.manager.revision(), revision);
+}

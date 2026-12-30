@@ -81,25 +81,25 @@ describe('nextGroupName（修正1: pendingNames — 実機で再現した不具�
 });
 
 describe('blankGroupForm / groupToForm / formToGroupInput', () => {
-	it('blankGroupForm は渡された既定周期を文字列化した初期値を返す（defaultWritable も既定 ON、querySql は空文字列）', () => {
+	it('blankGroupForm は渡された既定周期を文字列化した初期値を返す（writable も既定 ON、querySql は空文字列）', () => {
 		expect(blankGroupForm(100)).toEqual({
 			name: '',
 			plcConnectionId: '',
 			periodMs: '100',
 			enabled: true,
-			defaultWritable: true,
+			writable: true,
 			querySql: ''
 		});
 	});
 
-	it('groupToForm は保存済みグループを文字列化したフォーム状態へ変換する（defaultWritable も引き継ぐ、querySql は null→空文字列）', () => {
+	it('groupToForm は保存済みグループを文字列化したフォーム状態へ変換する（writable も引き継ぐ、querySql は null→空文字列）', () => {
 		const group: CollectionGroup = {
 			id: 7,
 			name: 'Group1',
 			plcConnectionId: 3,
 			periodMs: 5000,
 			enabled: true,
-			defaultWritable: false,
+			writable: false,
 			querySql: null
 		};
 		expect(groupToForm(group)).toEqual({
@@ -107,7 +107,7 @@ describe('blankGroupForm / groupToForm / formToGroupInput', () => {
 			plcConnectionId: '3',
 			periodMs: '5000',
 			enabled: true,
-			defaultWritable: false,
+			writable: false,
 			querySql: ''
 		});
 	});
@@ -119,29 +119,29 @@ describe('blankGroupForm / groupToForm / formToGroupInput', () => {
 			plcConnectionId: 5,
 			periodMs: 5000,
 			enabled: true,
-			defaultWritable: false,
+			writable: false,
 			querySql: 'SELECT a, b FROM v1'
 		};
 		expect(groupToForm(group).querySql).toBe('SELECT a, b FROM v1');
 	});
 
-	it('formToGroupInput は数値フィールドを number へ戻す（往復変換、defaultWritable も含む、非 postgres では querySql を送らない）', () => {
+	it('formToGroupInput は数値フィールドを number へ戻す（writable は更新で送れないので含めない、非 postgres では querySql を送らない）', () => {
 		const group: CollectionGroup = {
 			id: 1,
 			name: 'X',
 			plcConnectionId: 2,
 			periodMs: 1000,
 			enabled: false,
-			defaultWritable: true,
+			writable: true,
 			querySql: null
 		};
 		const form: CollectionGroupFormState = groupToForm(group);
+		expect(formToGroupInput(form, false)).not.toHaveProperty('writable');
 		expect(formToGroupInput(form, false)).toEqual({
 			name: 'X',
 			plcConnectionId: 2,
 			periodMs: 1000,
 			enabled: false,
-			defaultWritable: true,
 			querySql: undefined
 		});
 	});
@@ -234,7 +234,7 @@ describe('CollectionGroupDrawer の dirty 判定（baseline は開いた時点�
 			plcConnectionId: 3,
 			periodMs: 5000,
 			enabled: true,
-			defaultWritable: false,
+			writable: false,
 			querySql: null
 		};
 		const baseline = groupToForm(group);
@@ -249,7 +249,7 @@ describe('CollectionGroupDrawer の dirty 判定（baseline は開いた時点�
 			plcConnectionId: 3,
 			periodMs: 5000,
 			enabled: true,
-			defaultWritable: false,
+			writable: false,
 			querySql: null
 		};
 		const baseline = groupToForm(group);
@@ -264,7 +264,7 @@ describe('CollectionGroupDrawer の dirty 判定（baseline は開いた時点�
 			plcConnectionId: 3,
 			periodMs: 1000,
 			enabled: true,
-			defaultWritable: false,
+			writable: false,
 			querySql: null
 		};
 		const baseline = groupToForm(group);

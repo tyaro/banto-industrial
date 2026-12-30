@@ -15,6 +15,7 @@ mod db_resources;
 mod db_resources_live;
 mod general;
 mod group_publication;
+mod group_write_permission;
 mod heartbeats;
 mod i3_router;
 mod ingest;

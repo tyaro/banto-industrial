@@ -241,11 +241,11 @@
 	}
 
 	const selectedIsDbSource = $derived(isDbSourceId(form.plcConnectionId));
-	let defaultWritableEdited = false;
+	let writableEdited = false;
 
 	function selectConnection(value: string) {
-		if (isCreate && !defaultWritableEdited) {
-			form.defaultWritable = !isDbSourceId(value);
+		if (isCreate && !writableEdited) {
+			form.writable = !isDbSourceId(value);
 		}
 		form.plcConnectionId = value;
 	}
@@ -282,7 +282,7 @@
 		const key = group ? `edit:${group.id}` : 'create';
 		if (key === lastOpenKey) return;
 		lastOpenKey = key;
-		defaultWritableEdited = false;
+		writableEdited = false;
 
 		if (group) {
 			form = groupToForm(group);
@@ -293,7 +293,7 @@
 			blank.name = initialName;
 			provisionalName = initialName;
 			if (presetPlcConnectionId != null) blank.plcConnectionId = String(presetPlcConnectionId);
-			if (isDbSourceId(blank.plcConnectionId)) blank.defaultWritable = false;
+			if (isDbSourceId(blank.plcConnectionId)) blank.writable = false;
 			form = blank;
 			void refinePendingNamePrefill(key);
 		}
@@ -414,8 +414,10 @@
 		saving = true;
 		errors = {};
 		try {
-			const createForm = selectedIsDbSource ? { ...form, defaultWritable: false } : form;
-			const created = await createCollectionGroup(formToGroupInput(createForm, selectedIsDbSource));
+			const created = await createCollectionGroup({
+				...formToGroupInput(form, selectedIsDbSource),
+				writable: form.writable && !selectedIsDbSource
+			});
 			toastStore.push('success', '作成しました');
 			onSaved(created);
 			onClose();
@@ -591,19 +593,9 @@
 			有効
 		</label>
 		<!--
-			T19 S1-b（UX-34「収集グループ単位で既定値を変更できるようにする」、
-			2026-09-02 オーナー決定「グループ単位の既定値は DB 列に持つ」）:
-			このグループへの新規タグ登録が「書き込み可（writable）」
-			チェックボックスをどちらの状態で始めるかを、グループ単位で
-			選べる。サーバーの `CollectionGroup.defaultWritable`
-			（`crates/banto-tags/src/collection_group.rs`）に永続化される -
-			`periodMs`/`enabled` と同じ、`form` の通常フィールドの1つ。
-			`writable` の実際の登録可否（computed タグ拒否、および
-			ドライバが読み取り専用と判定する領域の拒否を含む8段ゲート - 後者は
-			R2b-2d で解析の API の結果として新規タグフォームに配線済み、
-			`#lib/banto/writableDefault.ts` 参照）には
-			一切影響しない - あくまで新規タグフォームを開いた瞬間の
-			チェックボックスの初期値だけを決める。
+			グループの書込みの許可（`CollectionGroup.writable`）。作成でだけ選べる。編集では今の値を
+			見せるだけ（更新の口は受け付けない。切り替えの画面は docs/simple-tag-setup-design.md §7 の
+			段 2 で作る）。
 		-->
 		{#if selectedIsDbSource}
 			<span class="hint wide">DB Source のタグは読み取り専用です。</span>
@@ -611,16 +603,18 @@
 			<label class="field checkbox wide">
 				<input
 					type="checkbox"
-					bind:checked={form.defaultWritable}
-					onchange={() => (defaultWritableEdited = true)}
-					disabled={readOnly}
+					bind:checked={form.writable}
+					onchange={() => (writableEdited = true)}
+					disabled={readOnly || !isCreate}
 				/>
-				このグループの新規タグは既定で書込可（writable）
+				このグループのタグへの書き込みを許可
 			</label>
 			<span class="hint wide">
-				チェックを入れると、このグループへ新規タグを登録するとき「外部クライアントから PLC
-				への書き込みを許可」が既定でオンになります（computed タグには適用されません）。個々の
-				タグ側でいつでも上書きできます。
+				{#if isCreate}
+					オフにすると、このグループのタグはどれも書き込めません。
+				{:else}
+					作成した後の変更は、この画面ではできません。
+				{/if}
 			</span>
 		{/if}
 	</div>
@@ -640,13 +634,13 @@
 		{/if}
 		<dt>有効</dt>
 		<dd>{form.enabled ? 'はい' : 'いいえ'}</dd>
-		<dt>新規タグの書込可既定</dt>
+		<dt>書き込み</dt>
 		<dd>
 			{selectedIsDbSource
 				? '適用されません（DB Source のタグは読み取り専用）'
-				: form.defaultWritable
-					? 'ON'
-					: 'OFF'}
+				: form.writable
+					? '許可'
+					: '許可しない'}
 		</dd>
 	</dl>
 {/snippet}
@@ -761,7 +755,7 @@
 		width: auto;
 	}
 
-	/* T19 S1-b（UX-34）: 「このグループの新規タグは既定で書込可」チェックボックスと補足文を全幅にする。
+	/* T19 S1-b（UX-34）: 書き込みの許可のチェックボックスと補足文を全幅にする。
 	   S3: `query-sql` テキストエリアとその確認表示行も同じ全幅クラスを使う。 */
 	.field.wide {
 		grid-column: 1 / -1;

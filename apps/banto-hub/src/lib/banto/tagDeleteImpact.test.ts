@@ -35,7 +35,7 @@ function makeGroup(overrides: Partial<CollectionGroup>): CollectionGroup {
 		plcConnectionId: 1,
 		periodMs: 1000,
 		enabled: true,
-		defaultWritable: true,
+		writable: true,
 		querySql: null,
 		...overrides
 	};

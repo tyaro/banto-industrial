@@ -38,7 +38,7 @@ export function seedGroups(): CollectionGroup[] {
 			plcConnectionId: 1,
 			periodMs: 500,
 			enabled: true,
-			defaultWritable: false,
+			writable: true,
 			querySql: null
 		},
 		{
@@ -47,7 +47,7 @@ export function seedGroups(): CollectionGroup[] {
 			plcConnectionId: 2,
 			periodMs: 1000,
 			enabled: true,
-			defaultWritable: false,
+			writable: true,
 			querySql: null
 		}
 	];

@@ -9,6 +9,7 @@
 import type {
 	CollectionGroup,
 	CollectionGroupInput,
+	CollectionGroupUpdate,
 	DriverInfo,
 	ParsedAddress,
 	PlcConnection,
@@ -115,7 +116,7 @@ export class HubRegistry {
 			filtersApplied: defaults,
 			writeFiltersApplied: ['rest', 'grpc', 'mcp'],
 			tagCount: tags.length,
-			writableTagCount: tags.filter((t) => t.writable).length,
+			writableTagCount: tags.filter((t) => this.tagWritable(t)).length,
 			mqttRetainedDeletionCount: 0,
 			mqttRetainedUnavailableCount: 0,
 			activity: {
@@ -223,7 +224,7 @@ export class HubRegistry {
 
 	// --- 収集グループ -----------------------------------------------------
 
-	#validateGroup(input: CollectionGroupInput, selfId: number | null): void {
+	#validateGroup(input: CollectionGroupInput | CollectionGroupUpdate, selfId: number | null): void {
 		const errors: FieldError[] = [];
 		const name = (input.name ?? '').trim();
 		if (name === '') errors.push({ field: 'name', message: '名前は必須です' });
@@ -245,6 +246,11 @@ export class HubRegistry {
 		if (errors.length > 0) throw new DemoValidationError(errors);
 	}
 
+	/** 実効の可否（グループの許可とタグの印の両方）。 */
+	tagWritable(tag: Tag): boolean {
+		return tag.writable && this.group(tag.collectionGroupId)?.writable === true;
+	}
+
 	createGroup(input: CollectionGroupInput): CollectionGroup {
 		this.#validateGroup(input, null);
 		const created: CollectionGroup = {
@@ -253,7 +259,7 @@ export class HubRegistry {
 			plcConnectionId: input.plcConnectionId,
 			periodMs: input.periodMs,
 			enabled: input.enabled,
-			defaultWritable: input.defaultWritable,
+			writable: input.writable ?? true,
 			querySql: null
 		};
 		this.groups = [...this.groups, created];
@@ -261,17 +267,21 @@ export class HubRegistry {
 		return created;
 	}
 
-	updateGroup(id: number, input: CollectionGroupInput): CollectionGroup {
+	updateGroup(id: number, input: CollectionGroupUpdate): CollectionGroup {
 		const current = this.group(id);
 		if (!current) throw new DemoNotFoundError('collection-groups', id);
+		if ('writable' in input) {
+			throw new DemoValidationError([
+				{ field: 'writable', message: 'グループの更新では書込みの許可を変えられません' }
+			]);
+		}
 		this.#validateGroup(input, id);
 		const updated: CollectionGroup = {
 			...current,
 			name: input.name.trim(),
 			plcConnectionId: input.plcConnectionId,
 			periodMs: input.periodMs,
-			enabled: input.enabled,
-			defaultWritable: input.defaultWritable
+			enabled: input.enabled
 		};
 		this.groups = this.groups.map((g) => (g.id === id ? updated : g));
 		this.#changed();
@@ -517,7 +527,7 @@ export class HubRegistry {
 					decimals: tag.decimals,
 					periodMs: group.periodMs,
 					enabled: tag.enabled && group.enabled && connection.enabled,
-					writable: tag.writable,
+					writable: this.tagWritable(tag),
 					tagKind: tag.tagKind,
 					expression: tag.expression,
 					retain: tag.retain,
