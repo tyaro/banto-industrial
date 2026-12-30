@@ -820,7 +820,7 @@ dependencies = [
 
 [[package]]
 name = "banto-alarm"
-version = "0.3.0-alpha.12"
+version = "0.3.0-alpha.13"
 dependencies = [
  "serde",
  "serde_json",
@@ -828,7 +828,7 @@ dependencies = [
 
 [[package]]
 name = "banto-alarm-server-core"
-version = "0.3.0-alpha.12"
+version = "0.3.0-alpha.13"
 dependencies = [
  "axum 0.8.9",
  "banto-admin-services",
@@ -879,7 +879,7 @@ dependencies = [
 
 [[package]]
 name = "banto-alarm-server-host"
-version = "0.3.0-alpha.12"
+version = "0.3.0-alpha.13"
 dependencies = [
  "banto-alarm-server-core",
  "banto-safe-root",
@@ -911,7 +911,7 @@ dependencies = [
 
 [[package]]
 name = "banto-broker"
-version = "0.3.0-alpha.12"
+version = "0.3.0-alpha.13"
 dependencies = [
  "banto-driver-api",
  "banto-driver-engine",
@@ -927,7 +927,7 @@ dependencies = [
 
 [[package]]
 name = "banto-collect"
-version = "0.3.0-alpha.12"
+version = "0.3.0-alpha.13"
 dependencies = [
  "banto-broker",
  "banto-core",
@@ -959,7 +959,7 @@ dependencies = [
 
 [[package]]
 name = "banto-db-source"
-version = "0.3.0-alpha.12"
+version = "0.3.0-alpha.13"
 dependencies = [
  "sqlx",
  "tokio",
@@ -1087,14 +1087,14 @@ version = "0.1.0"
 
 [[package]]
 name = "banto-expr"
-version = "0.3.0-alpha.12"
+version = "0.3.0-alpha.13"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "banto-historian"
-version = "0.3.0-alpha.12"
+version = "0.3.0-alpha.13"
 dependencies = [
  "arrow-array",
  "banto-instance-lock",
@@ -1135,7 +1135,7 @@ dependencies = [
 
 [[package]]
 name = "banto-hub-core"
-version = "0.3.0-alpha.12"
+version = "0.3.0-alpha.13"
 dependencies = [
  "async-opcua",
  "axum 0.8.9",
@@ -1207,7 +1207,7 @@ dependencies = [
 
 [[package]]
 name = "banto-hub-host"
-version = "0.3.0-alpha.12"
+version = "0.3.0-alpha.13"
 dependencies = [
  "axum 0.8.9",
  "banto-api-keys",
@@ -1250,7 +1250,7 @@ dependencies = [
 
 [[package]]
 name = "banto-hub-shell"
-version = "0.3.0-alpha.12"
+version = "0.3.0-alpha.13"
 dependencies = [
  "banto-desktop-tray",
  "banto-drivers",
@@ -1274,7 +1274,7 @@ dependencies = [
 
 [[package]]
 name = "banto-hub-sink"
-version = "0.3.0-alpha.12"
+version = "0.3.0-alpha.13"
 dependencies = [
  "axum 0.8.9",
  "banto-broker",
@@ -1453,7 +1453,7 @@ dependencies = [
 
 [[package]]
 name = "banto-plc"
-version = "0.3.0-alpha.12"
+version = "0.3.0-alpha.13"
 dependencies = [
  "banto-driver-api",
  "banto-plc-address",
@@ -1466,11 +1466,11 @@ dependencies = [
 
 [[package]]
 name = "banto-plc-address"
-version = "0.3.0-alpha.12"
+version = "0.3.0-alpha.13"
 
 [[package]]
 name = "banto-plc-sim"
-version = "0.3.0-alpha.12"
+version = "0.3.0-alpha.13"
 dependencies = [
  "banto-driver-api",
  "banto-plc",
@@ -1484,7 +1484,7 @@ dependencies = [
 
 [[package]]
 name = "banto-plc-write"
-version = "0.3.0-alpha.12"
+version = "0.3.0-alpha.13"
 dependencies = [
  "banto-plc",
  "encoding_rs",
@@ -1495,11 +1495,11 @@ dependencies = [
 
 [[package]]
 name = "banto-register-codec"
-version = "0.3.0-alpha.12"
+version = "0.3.0-alpha.13"
 
 [[package]]
 name = "banto-reports"
-version = "0.3.0-alpha.12"
+version = "0.3.0-alpha.13"
 dependencies = [
  "banto-admin-services",
  "banto-core",
@@ -1526,7 +1526,7 @@ dependencies = [
 
 [[package]]
 name = "banto-rtsp"
-version = "0.3.0-alpha.12"
+version = "0.3.0-alpha.13"
 dependencies = [
  "thiserror 2.0.21",
 ]
@@ -1546,7 +1546,7 @@ dependencies = [
 
 [[package]]
 name = "banto-scenario"
-version = "0.3.0-alpha.12"
+version = "0.3.0-alpha.13"
 dependencies = [
  "serde_json",
 ]
@@ -1620,7 +1620,7 @@ dependencies = [
 
 [[package]]
 name = "banto-tagclient"
-version = "0.3.0-alpha.12"
+version = "0.3.0-alpha.13"
 dependencies = [
  "banto-hub-squat-harness",
  "banto-tls-provider",
@@ -1643,7 +1643,7 @@ dependencies = [
 
 [[package]]
 name = "banto-tags"
-version = "0.3.0-alpha.12"
+version = "0.3.0-alpha.13"
 dependencies = [
  "banto-core",
  "banto-driver-api",
@@ -1662,7 +1662,7 @@ dependencies = [
 
 [[package]]
 name = "banto-tarchive"
-version = "0.3.0-alpha.12"
+version = "0.3.0-alpha.13"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -1695,7 +1695,7 @@ dependencies = [
 
 [[package]]
 name = "banto-tsquery"
-version = "0.3.0-alpha.12"
+version = "0.3.0-alpha.13"
 dependencies = [
  "banto-safe-root",
  "banto-tarchive",
@@ -1710,7 +1710,7 @@ dependencies = [
 
 [[package]]
 name = "banto-tstore"
-version = "0.3.0-alpha.12"
+version = "0.3.0-alpha.13"
 dependencies = [
  "banto-safe-root",
  "sqlx",
@@ -2092,7 +2092,7 @@ dependencies = [
 
 [[package]]
 name = "chronogazer"
-version = "0.3.0-alpha.12"
+version = "0.3.0-alpha.13"
 dependencies = [
  "axum 0.8.9",
  "banto-admin-services",
@@ -2124,7 +2124,7 @@ dependencies = [
 
 [[package]]
 name = "chronogazer-core"
-version = "0.3.0-alpha.12"
+version = "0.3.0-alpha.13"
 dependencies = [
  "axum 0.8.9",
  "banto-admin-services",
@@ -2175,7 +2175,7 @@ dependencies = [
 
 [[package]]
 name = "chronogazer-elev"
-version = "0.3.0-alpha.12"
+version = "0.3.0-alpha.13"
 dependencies = [
  "banto-instance-lock",
  "banto-safe-root",
@@ -10012,9 +10012,9 @@ dependencies = [
 
 [[package]]
 name = "zbus"
-version = "5.18.0"
+version = "5.19.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe18fb60dc696039e738717b76eaea21e7a4489bbb1885020b43c94236d7e98a"
+checksum = "ab2f4ff70bd33dde7eeb4f4cc8d227d919fdbb45227c26ea72e4e343fb9ffd7b"
 dependencies = [
  "async-broadcast",
  "async-executor",
@@ -10047,14 +10047,14 @@ dependencies = [
 
 [[package]]
 name = "zbus_macros"
-version = "5.18.0"
+version = "5.19.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe96480bed92df2b442a1a30df364e12d08eed03aeb061f2b8dc6afb2be91119"
+checksum = "c7c03dd632319a517712c52b4839b3ea69b4fe702dc4d695886db808dc5307bd"
 dependencies = [
  "proc-macro-crate 3.5.0",
  "proc-macro2",
  "quote",
- "syn 2.0.118",
+ "syn 3.0.9",
  "zbus_names",
  "zvariant",
  "zvariant_utils",
@@ -10069,6 +10069,15 @@ dependencies = [
  "serde",
  "winnow 1.0.3",
  "zvariant",
+]
+
+[[package]]
+name = "zcheapstr"
+version = "1.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2da34e7164b75d803c3197b86e6cf61b874106fbd472c5082575a8bc5fbd0907"
+dependencies = [
+ "serde",
 ]
 
 [[package]]
@@ -10236,40 +10245,41 @@ dependencies = [
 
 [[package]]
 name = "zvariant"
-version = "5.13.1"
+version = "5.15.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bee2a0bcd2a907786a456fff45aaaaf54c9ba5f50b71ae9ec1a4edd200c94911"
+checksum = "e00fd8728c81d48b67a05acc60dae50faeefd3e22affd54593d1012f6d766346"
 dependencies = [
  "endi",
  "enumflags2",
  "serde",
  "winnow 1.0.3",
+ "zcheapstr",
  "zvariant_derive",
  "zvariant_utils",
 ]
 
 [[package]]
 name = "zvariant_derive"
-version = "5.13.1"
+version = "5.15.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "38a708216a18780796770bfe3f4739c7c83a3e8f789b755534bbbc06e4e23e12"
+checksum = "ef2672456ba1cb54b5eaec136e63135b3c7495fb938e53b28a62e633496d486d"
 dependencies = [
  "proc-macro-crate 3.5.0",
  "proc-macro2",
  "quote",
- "syn 2.0.118",
+ "syn 3.0.9",
  "zvariant_utils",
 ]
 
 [[package]]
 name = "zvariant_utils"
-version = "3.5.0"
+version = "4.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "90cb9383f9b45290407a1258b202d3f8f01db719eb60b4e4055c6375af4fc7c7"
+checksum = "4ffb822eb6f6c1e6270fb5b36ed350e44ac6ae864ac333f9e055d72007b507da"
 dependencies = [
  "proc-macro2",
  "quote",
  "serde",
- "syn 2.0.118",
+ "syn 3.0.9",
  "winnow 1.0.3",
 ]
