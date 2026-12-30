@@ -8,7 +8,12 @@
 //! - **差し替えるのは書込みの可否だけ**。registry を読み直して catalog 全体を作り直すと、
 //!   このグループと関係の無い設定の誤りで「止める」操作まで失敗する。可否は
 //!   `crate::write_permission` の答えをそのまま写す。DB にあって catalog にまだ無いタグや、
-//!   番地などが食い違うタグは、書込みの側の照合（`WriteSet::matches_catalog`）が断る。
+//!   番地などが食い違うタグは、書込みの側の照合（[`SettingRows`]）が断る。
+//! - **`applied` は、DB で書けるタグの全部が稼働中の catalog と一致するか**。設定の反映に
+//!   失敗すると、catalog だけが前の構成に戻る。このときも許可の変更は受けて保存し（止める
+//!   操作を断らないため）、`applied` を偽で返す。関門と同じ照合を使うので、偽のときに断られる
+//!   タグは、設定を反映し直すと書ける。書けないタグの食い違いは見ない。接続先（ホストなど）
+//!   だけの食い違いは catalog に無いので見えず、broker が送る直前に断る。
 //! - **待機中の書込みは送らない**。外の経路の世代と、管理画面用の世代
 //!   （`write_permission_epoch`）を進めるので、受け付け済みでも broker が送る直前に断る
 //!   （まとめ書きは接続ごとのジョブの前、順番書きは 1 件ごと）。同じ経路のほかのグループの
@@ -18,7 +23,7 @@
 //!   書けなくし、失敗を返す。ほかの設定の反映で catalog が作り直されても、ここで外した
 //!   可否は戻らない（`Inner::apply_held_groups`）。**解けるのは、同じ口でもう一度許可を
 //!   決めて成功したとき**（DB と同じ値への PUT でもよい。監査に残る）と、Hub を起動し直した
-//!   とき（DB の値で始まる）。止める前に読んだ確認の値では解けない。GET の `applied` が偽なら、この状態か反映の途中。
+//!   とき（DB の値で始まる）。止める前に読んだ確認の値では解けない。GET の `applied` は、この間も偽。
 //!   停止の識別に使う乱数を取れなかったときは、取り直せるまで PUT を断る（[`HoldId`]）。
 //!
 //! 「以前の設定で読み取り専用」の印（`tags.writable` が 0。§4.4）を外す操作も、同じ確認の値・
@@ -28,6 +33,7 @@
 use super::publication::{Route, Settings};
 use super::CollectorManager;
 use crate::audit::{record_on_sqlite, AuditActor, AuditEntry};
+use crate::write_path::SettingRows;
 use crate::write_permission::{effective_writable, write_capability, WriteCapability};
 use banto_collect::RegistrySnapshot;
 use banto_core::{BantoError, FieldError};
@@ -56,7 +62,7 @@ pub(crate) struct GroupWritePermission {
     group_id: i64,
     /// DB の今の許可。
     writable: bool,
-    /// 稼働中の関門が DB と同じ可否を使っているか（モジュールの doc）。
+    /// 止めておらず、DB で書けるタグが全部、稼働中の catalog と一致するか（モジュールの doc）。
     applied: bool,
     tag_count: usize,
     /// 切り替えると書けるようになる（今が許可なら、書けなくなる）タグ。
@@ -270,6 +276,34 @@ impl State {
         hex::encode(hash.finalize())
     }
 
+    /// 書けるタグが全部 `map` にあり、書込みの関門と同じ照合で一致するか。
+    fn matches_applied(&self, map: &super::TagMap) -> bool {
+        let entries: HashMap<i64, &super::TagEntry> = map
+            .data
+            .by_external
+            .values()
+            .filter(|entry| entry.ids.1 == self.group_id)
+            .map(|entry| (entry.ids.2, entry))
+            .collect();
+        let (group, owner, tags) = &self.content;
+        // `rows` は `tags` から同じ順で作っている。
+        self.rows
+            .iter()
+            .zip(tags)
+            .filter(|(row, _)| row.now)
+            .all(|(_, tag_row)| {
+                let rows = SettingRows {
+                    owner,
+                    group,
+                    tag_row,
+                    writable: true,
+                };
+                entries
+                    .get(&tag_row.id)
+                    .is_some_and(|entry| rows.matches_applied(entry, map))
+            })
+    }
+
     fn view(&self, applied: bool) -> GroupWritePermission {
         GroupWritePermission {
             group_id: self.group_id,
@@ -377,12 +411,21 @@ impl super::Inner {
 }
 
 impl CollectorManager {
-    fn write_permission_applied(&self, state: &State) -> bool {
+    /// 止めておらず、catalog にあるタグの可否が DB と同じか。ほかの設定の未反映は見ない
+    /// （同じ値の PUT が、未反映があるだけで監査と公開をしないように）。
+    fn write_permission_published(&self, state: &State) -> bool {
         let inner = self.inner.lock().expect("hub state lock poisoned");
         !inner.held_groups.contains_key(&state.group_id)
             && inner
                 .map
                 .group_writable_is(state.group_id, &state.writable_tags())
+    }
+
+    /// `state` を、今の `applied` を付けて返す。
+    fn permission_view(&self, state: &State) -> GroupWritePermission {
+        let applied =
+            self.write_permission_published(state) && state.matches_applied(&self.tag_map());
+        state.view(applied)
     }
 
     /// 書込みの可否を差し替え、待機中の書込みを古い世代にする。`rebuild_lock` を握って呼ぶ。
@@ -460,7 +503,7 @@ impl CollectorManager {
         let mut state = State::read(&mut tx, self.registry(), id).await?;
         state.held = held;
         tx.commit().await.map_err(storage_error)?;
-        Ok(state.view(self.write_permission_applied(&state)))
+        Ok(self.permission_view(&state))
     }
 
     /// 専用の口での変更。引数と戻り値は [`Self::replace_group_write_permission`] と同じ。
@@ -520,9 +563,9 @@ impl CollectorManager {
         }
         if state.writable == request.writable {
             // DB はもう同じ値。止めたままのグループなら、監査を残して DB の値に戻す。
-            if self.write_permission_applied(&state) {
+            if self.write_permission_published(&state) {
                 tx.commit().await.map_err(storage_error)?;
-                return Ok((state.view(true), false));
+                return Ok((self.permission_view(&state), false));
             }
             let detail = serde_json::json!({
                 "before": {
@@ -538,7 +581,7 @@ impl CollectorManager {
             });
             self.commit_and_publish(tx, &mut state, detail, actor)
                 .await?;
-            return Ok((state.view(true), true));
+            return Ok((self.permission_view(&state), true));
         }
         if !request.writable && !state.heartbeats.is_empty() {
             return Err(BantoError::Validation {
@@ -568,7 +611,7 @@ impl CollectorManager {
         });
         self.commit_and_publish(tx, &mut state, detail, actor)
             .await?;
-        Ok((state.view(true), true))
+        Ok((self.permission_view(&state), true))
     }
 
     /// `ids` のタグの「以前の設定で読み取り専用」の印を外す。1 つでも対象でなければ何も
@@ -633,7 +676,7 @@ impl CollectorManager {
         });
         self.commit_and_publish(tx, &mut state, detail, actor)
             .await?;
-        Ok(state.view(true))
+        Ok(self.permission_view(&state))
     }
 
     /// 監査を同じ取引で書いて確定し、`state` の可否を反映する。確定の失敗では止める。
