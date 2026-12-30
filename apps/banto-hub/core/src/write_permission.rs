@@ -12,6 +12,8 @@
 //!   尋ねる（`crate::read_path::parse_plc_address`。実際の書込みと同じ解釈）。ドライバが
 //!   無い・番地を解釈できないタグは、読み取り専用と決めつけずに [`WriteCapability::Unknown`]
 //!   とする（設定の移行で区別が要る。設計 §4.4）。実効の可否では書けない。
+//!   番地が書ける領域でも、書込みの能力が無いドライバ（`capabilities.write` が偽。
+//!   読み取り専用の WASM など）のタグは読み取り専用。
 //! - グループの行は、グループの書込みの許可を条件に足すために引数に入れてある。
 //!   **まだ見ない**（足すのは [`effective_writable`] の 1 か所だけ）。
 //! - ドライバのレジストリは起動の後に変わらないので、同じ行からは同じ答えになる。
@@ -25,7 +27,8 @@ use std::collections::{HashMap, HashSet};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WriteCapability {
     Writable,
-    /// 計算・DB・push のタグと、ドライバが読み取り専用と答えた番地。
+    /// 計算・DB・push のタグ、ドライバが読み取り専用と答えた番地、書込みの能力が無い
+    /// ドライバのタグ。
     ReadOnly,
     /// ドライバが無い、または番地を解釈できない PLC タグ。
     Unknown,
@@ -41,7 +44,14 @@ pub(crate) fn write_capability(
         banto_tags::INTERNAL_TAG_KIND => WriteCapability::Writable,
         banto_tags::PLC_TAG_KIND if conn.protocol != banto_tags::PUSH_PROTOCOL => {
             match crate::read_path::parse_plc_address(registry, &conn.protocol, &tag.address, tag) {
-                Ok(spec) if spec.address.writable_area => WriteCapability::Writable,
+                Ok(spec)
+                    if spec.address.writable_area
+                        && registry
+                            .get(&conn.protocol)
+                            .is_some_and(|d| d.base().descriptor().capabilities.write) =>
+                {
+                    WriteCapability::Writable
+                }
                 Ok(_) => WriteCapability::ReadOnly,
                 Err(_) => WriteCapability::Unknown,
             }

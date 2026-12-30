@@ -1,7 +1,9 @@
 //! 種類ごとの表。経路どうしの一致は `crate::write_path` の試験（`admin_ui_target`）で見る。
 
 use super::*;
-use crate::test_support::{plc_conn, test_drivers};
+use crate::test_support::{plc_conn, test_drivers, FakePlcDriver};
+use banto_driver_api::DriverEntry;
+use std::sync::Arc;
 use WriteCapability::{ReadOnly, Unknown, Writable};
 
 fn group() -> CollectionGroup {
@@ -78,5 +80,32 @@ fn a_tag_is_writable_only_with_the_stored_flag_and_a_writable_kind() {
                 "{case}"
             );
         }
+    }
+}
+
+#[test]
+fn a_driver_without_the_write_capability_makes_a_writable_address_read_only() {
+    for (driver, capability) in [
+        (FakePlcDriver::new("modbus-tcp").read_only(), ReadOnly),
+        (FakePlcDriver::new("modbus-tcp"), Writable),
+    ] {
+        let mut registry = DriverRegistry::new();
+        registry
+            .register(DriverEntry::session(Arc::new(driver)))
+            .unwrap();
+        let conn = plc_conn(1, "modbus-tcp", 1);
+        let tag_at = |address| tag("plc", address, "i16", true);
+        assert_eq!(
+            write_capability(&registry, &conn, &tag_at("40001")),
+            capability
+        );
+        assert_eq!(
+            effective_writable(&registry, &conn, &group(), &tag_at("40001")),
+            capability == Writable
+        );
+        assert_eq!(
+            write_capability(&registry, &conn, &tag_at("bogus")),
+            Unknown
+        );
     }
 }

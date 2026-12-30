@@ -2361,7 +2361,7 @@ async fn saved_bit_tags_keep_values_and_quality_after_collection() {
             .create(super::tag_input(name, group.id, address, "bit"))
             .await
             .unwrap();
-        assert!(!tag.writable);
+        assert!(!tag.stored_writable);
         tags.push((tag.id, value, quality));
     }
     app.commit_and_start().await;

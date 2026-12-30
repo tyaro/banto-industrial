@@ -1497,7 +1497,7 @@ async fn modbus_numeric_hub_case(manifest: &[u8], component: &[u8], input_regist
             ))
             .await
             .unwrap();
-        assert!(!tag.writable);
+        assert!(!tag.stored_writable);
         tag_ids.push((kind, tag.id, expected));
     }
     app.commit_and_start().await;
