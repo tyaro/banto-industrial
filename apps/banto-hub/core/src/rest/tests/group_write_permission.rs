@@ -807,40 +807,46 @@ async fn acceptance_14_an_already_unwritable_heartbeat_does_not_block_other_edit
     assert_eq!(tag_rows(&env).await, before);
 }
 
-/// 受入 14: 反映待ちは、適用する時の構成で確かめる。積んだ後にグループをオフにすると断られ、
-/// 理由にタグ名が出て一覧に残る。
+/// 受入 14: 反映待ちは、適用する時の構成で確かめる。積んだ後にグループをオフにしても、はじめ
+/// からオフでも（積む前の検査は段 2）断られ、理由にタグ名が出て一覧に残る。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn acceptance_14_a_queued_heartbeat_is_checked_again_when_applied() {
     let env = test_env().await;
     let (_, slow, slow_path) = two_groups(&env).await;
     start(&env).await;
-    let (status, body) = admin_post(
-        &env.router,
-        "/api/tags",
-        &env.admin_token,
-        payload("hb", slow, "40010", "heartbeat"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-    let pending = body["pending"]["id"].as_i64().unwrap();
-    assert_eq!(switch(&env, &slow_path, false).await.0, StatusCode::OK);
     let before = tag_rows(&env).await;
-    let (status, body) = admin_post(
-        &env.router,
-        &format!("/api/pending-changes/{pending}/apply"),
-        &env.admin_token,
-        json!({}),
-    )
-    .await;
-    refused(status, &body, "line2.slow.hb");
-    assert_eq!(tag_rows(&env).await, before);
-    let (state, reason): (String, String) =
-        sqlx::query_as("SELECT state, failure_reason FROM pending_changes WHERE id = ?")
-            .bind(pending)
-            .fetch_one(&env.pool)
-            .await
-            .unwrap();
-    assert_eq!(state, "failed");
-    assert!(reason.contains("line2.slow.hb"), "{reason}");
+    let queue = async |name: &str, address: &str| {
+        let (status, body) = admin_post(
+            &env.router,
+            "/api/tags",
+            &env.admin_token,
+            payload(name, slow, address, "heartbeat"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        body["pending"]["id"].as_i64().unwrap()
+    };
+    let queued_on = queue("hb", "40010").await;
+    assert_eq!(switch(&env, &slow_path, false).await.0, StatusCode::OK);
+    let queued_off = queue("hb2", "40011").await;
+    for (pending, name) in [(queued_on, "line2.slow.hb"), (queued_off, "line2.slow.hb2")] {
+        let (status, body) = admin_post(
+            &env.router,
+            &format!("/api/pending-changes/{pending}/apply"),
+            &env.admin_token,
+            json!({}),
+        )
+        .await;
+        refused(status, &body, name);
+        assert_eq!(tag_rows(&env).await, before);
+        let (state, reason): (String, String) =
+            sqlx::query_as("SELECT state, failure_reason FROM pending_changes WHERE id = ?")
+                .bind(pending)
+                .fetch_one(&env.pool)
+                .await
+                .unwrap();
+        assert_eq!(state, "failed");
+        assert!(reason.contains(name), "{reason}");
+    }
     env.manager.shutdown().await;
 }
