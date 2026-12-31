@@ -220,7 +220,18 @@ impl Admin {
             .map_err(|_| unavailable())?;
         }
         if pending.is_some() {
+            // 宣言したグループは、宣言が許可を決め直した。止めたままにしない。
+            let declared: Vec<i64> = sqlx::query_scalar(
+                "SELECT g.id FROM hub_config_bundle_pending p, json_each(p.declaration,'$.groups') d
+                 JOIN plc_connections c ON c.name=json_extract(d.value,'$.connection')
+                 JOIN collection_groups g ON g.plc_connection_id=c.id
+                   AND g.name=json_extract(d.value,'$.name')",
+            )
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|_| unavailable())?;
             // 公開はゲート内。反映記録の確定に失敗しても外部利用を許さない。
+            manager.release_held_groups(&declared);
             manager.publish_catalog(&catalog, prepared);
             Pending::clear(&mut tx, revision).await?;
             tx.commit().await.map_err(|_| unavailable())?;

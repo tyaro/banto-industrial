@@ -1,6 +1,7 @@
 //! #1584 差分と保存版の再照合を通った宣言を、呼出側の BEGIN IMMEDIATE 内で保存する。
 //! 監査・最終構成の検査・MQTT の予約・確定は束ごと。個別の commit や反映はしない。
 use super::{error, snapshot::Snapshot, word_blocks, Bundle, Resource, Settings, Tag};
+use crate::hub::group_write::store_permission;
 use banto_core::BantoError;
 use banto_driver_api::DriverRegistry;
 use banto_storage::storage_error;
@@ -177,7 +178,7 @@ async fn save_groups(
             plc_connection_id: parent,
             period_ms: g.period_ms,
             enabled: g.enabled,
-            writable: true,
+            writable: g.writable,
             query_sql: None,
         };
         let (id, publication) = if let Some(prev) = previous {
@@ -190,9 +191,12 @@ async fn save_groups(
             .await
             .map_err(storage_error)?;
             if prev.period_ms != g.period_ms || prev.enabled != g.enabled {
-                // 書込みの許可は更新では変わらない（`update_tx`）。新しいグループは許可。
                 input.query_sql = row.query_sql;
                 service.update_tx(conn, row.id, input).await?;
+            }
+            // 書込みの許可は通常の更新では変わらない。
+            if prev.writable != g.writable {
+                store_permission(conn, row.id, g.writable).await?;
             }
             (row.id, prev.publication)
         } else {
@@ -217,7 +221,8 @@ fn tag_input(t: &Tag, group_id: i64, current: Option<&banto_tags::Tag>) -> TagIn
         address: t.address.clone(),
         data_type: t.data_type.clone(),
         enabled: t.enabled,
-        writable: Some(t.writable),
+        // 新しいタグは印なし。今あるタグの印は保つ。
+        writable: None,
         write_kind: Some(t.write_kind.clone()),
         tag_kind: PLC_TAG_KIND.into(),
         // 変更対象は数値・ビットの PLC タグのみ。コメントは省略で維持。
@@ -322,13 +327,13 @@ mod tests {
             VALUES('edit',1,'D1','i16',1,'mm',2,'設備',3),('keep',1,'D2','i16',1,NULL,0,'',7)")
             .execute(&mut *tx).await.unwrap();
         let input = json!({
-            "version":1,"bundle":"line",
+            "version":2,"bundle":"line",
             "connections":[{"name":"line","protocol":"slmp","settings":{"host":"192.0.2.10","port":5007},"enabled":false,"simulation":false}],
-            "groups":[{"connection":"line","name":"g","periodMs":500,"enabled":true,
+            "groups":[{"connection":"line","name":"g","periodMs":500,"enabled":true,"writable":true,
                 "publication":{"opcua":true,"grpc":true,"rest":false,"mcp":true,"mqtt":true}}],
             "tags":[
-                {"connection":"line","group":"g","name":"edit","dataType":"i16","address":"D3","enabled":true,"writable":false,"writeKind":"normal"},
-                {"connection":"line","group":"g","name":"keep","dataType":"i16","address":"D2","enabled":true,"writable":false,"writeKind":"normal"}
+                {"connection":"line","group":"g","name":"edit","dataType":"i16","address":"D3","enabled":true,"writeKind":"normal"},
+                {"connection":"line","group":"g","name":"keep","dataType":"i16","address":"D2","enabled":true,"writeKind":"normal"}
             ]
         });
         let desired = parse(&registry, &serde_json::to_vec(&input).unwrap()).unwrap();
@@ -346,12 +351,6 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(c, (false, settings.to_owned()));
-        let defaults: bool =
-            sqlx::query_scalar("SELECT writable FROM collection_groups WHERE id=1")
-                .fetch_one(&mut *tx)
-                .await
-                .unwrap();
-        assert!(!defaults);
         let rows = sqlx::query_as::<_, banto_tags::Tag>("SELECT * FROM tags ORDER BY name")
             .fetch_all(&mut *tx)
             .await
@@ -361,5 +360,7 @@ mod tests {
         assert_eq!(rows[0].comment, "設備");
         assert_eq!(rows[0].revision, 4);
         assert_eq!(rows[1].revision, 7);
+        // 印は外さない。
+        assert!(rows.iter().all(|tag| !tag.stored_writable));
     }
 }

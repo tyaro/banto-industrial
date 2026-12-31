@@ -90,6 +90,7 @@ struct Preview {
     applied: bool,
     #[serde(flatten)]
     diff: diff::Diff,
+    read_only_tags: Vec<diff::ReadOnlyTag>,
     blockers: Vec<&'static str>,
 }
 
@@ -255,6 +256,7 @@ fn comparison(
     correction: Option<&Correction>,
 ) -> Result<(Preview, String), ApiError> {
     let diff = diff::compare(saved, desired).map_err(invalid)?;
+    let read_only_tags = diff::read_only_tags(admin.manager.registry(), saved, desired);
     let mut blockers = Vec::new();
     if admin.controller.status().state != CollectionState::Stopped {
         blockers.push("collectionRunning");
@@ -290,9 +292,13 @@ fn comparison(
         dry_run: true,
         saved: false,
         saved_revision: saved.revision.clone(),
-        applied: pending.is_none() && applied_revision.as_ref() == Some(&saved.revision),
+        // 宣言したグループの書込みを止めている間（`hub::group_write`）は、宣言どおりに動いていない。
+        applied: pending.is_none()
+            && applied_revision.as_ref() == Some(&saved.revision)
+            && !admin.manager.any_group_held(saved.group_ids(desired)),
         applied_revision,
         diff,
+        read_only_tags,
         blockers,
     };
     let bytes = serde_json::to_vec(&reply).map_err(|_| unavailable())?;
@@ -427,6 +433,10 @@ async fn apply(
         "changeCount": reply.diff.change.len(),
         "removeCount": reply.diff.remove.len()
     });
+    let permissions = reply.diff.group_permission_changes();
+    if !permissions.is_empty() {
+        detail["groupWritableChanges"] = json!(permissions);
+    }
     if let Some(c) = &correction {
         detail["reason"] = json!(c.reason);
     }

@@ -22,6 +22,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 
+/// 対応する宣言の版。書込みの可否はグループの許可で指定する。
+const VERSION: u8 = 2;
+
 /// 検証済みの宣言。差分と確認用に名前順でシリアライズする。
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -102,6 +105,7 @@ pub(crate) struct Group {
     pub(crate) name: String,
     pub(crate) period_ms: i64,
     pub(crate) enabled: bool,
+    pub(crate) writable: bool,
     pub(crate) publication: Settings,
 }
 
@@ -114,7 +118,6 @@ pub(crate) struct Tag {
     pub(crate) address: String,
     pub(crate) data_type: String,
     pub(crate) enabled: bool,
-    pub(crate) writable: bool,
     pub(crate) write_kind: String,
 }
 
@@ -189,12 +192,10 @@ fn connection_settings(
 }
 
 fn tag_address(registry: &DriverRegistry, t: &mut Tag, i: usize) -> Result<(), FieldError> {
-    if !ALLOWED_WRITE_KINDS.contains(&t.write_kind.as_str())
-        || (t.write_kind == WRITE_KIND_HEARTBEAT && !t.writable)
-    {
+    if !ALLOWED_WRITE_KINDS.contains(&t.write_kind.as_str()) {
         return Err(error(
             format!("tags[{i}].writeKind"),
-            "書込可の場合だけ heartbeat を指定できます。通常は normal です",
+            "normal か heartbeat（生存信号）を指定してください",
         ));
     }
     let probe = AddressProbe {
@@ -223,10 +224,10 @@ fn tag_address(registry: &DriverRegistry, t: &mut Tag, i: usize) -> Result<(), F
             )
         }
     })?;
-    if t.writable && !address.parsed.is_some_and(|p| p.writable_area) {
+    if t.write_kind == WRITE_KIND_HEARTBEAT && !address.parsed.is_some_and(|p| p.writable_area) {
         return Err(error(
-            format!("tags[{i}].writable"),
-            "書き込み可能な番地が必要です",
+            format!("tags[{i}].writeKind"),
+            "生存信号には、書き込みできる番地が必要です",
         ));
     }
     t.address = address.canonical;

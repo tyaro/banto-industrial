@@ -256,11 +256,14 @@ impl CollectorManager {
     }
 
     /// #1584 保存直前から全体の反映確認まで、旧版と新版の両方を非公開にする。
-    /// 開閉時は通常の公開変更と同様に、購読・書込双方の世代を進める。
+    /// 開閉時は通常の公開変更と同様に、購読・書込双方の世代を進める。一括適用はグループの書込みの
+    /// 許可も変えうるので、待機中の管理画面の書込みも古い世代にする。
     pub(crate) fn set_bundle_pending(&self, pending: bool) {
         let mut inner = self.inner.lock().expect("hub state lock poisoned");
         if inner.bundle_pending != pending {
             self.advance_write_target_epoch();
+            self.write_permission_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             inner.bundle_pending = pending;
             inner.revision += 1;
             let revision = inner.revision;

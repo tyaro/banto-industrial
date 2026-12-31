@@ -1,9 +1,11 @@
 /**
  * 「読み取り専用」の表示・書けない理由・「以前の設定で読み取り専用」の印を外す操作
  * （docs/simple-tag-setup-design.md §4.2・§4.4）。
- * 印はタグの入力では付けられないので、設定の一括適用（版 1。`tags[].writable: false`）で作る。
+ * 印は前の版から更新した DB にだけ残り、今の Hub には付ける口が無いので、E2E 用の DB に直接書く。
  * 接続はどれもシミュレーション（収集は動かさない。実 PLC 不要）。
  */
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { expect, test, type Page } from '@playwright/test';
 import { CSRF_HEADERS, fetchAuthToken, injectAuthToken } from './banto-hub-auth';
 import { cleanupFixtures } from './banto-hub-fixture-cleanup';
@@ -78,6 +80,20 @@ test.describe.serial('banto-hub タグ登録: 読み取り専用の表示と印�
 		expect(res.ok(), await res.text()).toBe(true);
 	}
 
+	/** Hub の DB のタグに印を付ける。稼働中の内容には、次に設定を変えたときに入る。 */
+	function markReadOnly(names: string[]): void {
+		const db = new DatabaseSync(
+			path.join(process.env.BANTO_HUB_E2E_DB_DIR!, 'banto-hub-e2e.sqlite3'),
+			{ timeout: 5000 }
+		);
+		try {
+			const update = db.prepare('UPDATE tags SET writable = 0 WHERE name = ?');
+			for (const name of names) expect(update.run(name).changes).toBe(1);
+		} finally {
+			db.close();
+		}
+	}
+
 	async function open(target: string, tab: 'list' | 'settings' = 'list'): Promise<void> {
 		await page.goto(`/tags?target=${target}${tab === 'settings' ? '&tab=settings' : ''}`);
 		if (tab === 'settings') await expect(toggle()).toBeEnabled();
@@ -118,20 +134,20 @@ test.describe.serial('banto-hub タグ登録: 読み取り専用の表示と印�
 			name,
 			periodMs: 1000,
 			enabled: true,
+			writable: true,
 			publication: { rest: true, grpc: false, opcua: false, mcp: false, mqtt: false }
 		});
-		const tag = (groupName: string, name: string, address: string, writable: boolean) => ({
+		const tag = (groupName: string, name: string, address: string) => ({
 			connection: CONN,
 			group: groupName,
 			name,
 			address,
 			dataType: 'u16',
 			enabled: true,
-			writable,
 			writeKind: 'normal'
 		});
 		const bundle = {
-			version: 1,
+			version: 2,
 			bundle: `e2e-read-only-${Date.now()}`,
 			prune: false,
 			connections: [
@@ -145,9 +161,9 @@ test.describe.serial('banto-hub タグ登録: 読み取り専用の表示と印�
 			],
 			groups: [group(GROUP), group(OTHER_GROUP)],
 			tags: [
-				...MARKED.map((name, i) => tag(GROUP, name, `D${100 + i}`, false)),
-				tag(GROUP, OPEN, 'D110', true),
-				tag(OTHER_GROUP, OTHER_MARKED, 'D120', false)
+				...MARKED.map((name, i) => tag(GROUP, name, `D${100 + i}`)),
+				tag(GROUP, OPEN, 'D110'),
+				tag(OTHER_GROUP, OTHER_MARKED, 'D120')
 			]
 		};
 		const preview = await page.request.put('/api/config-bundle?dryRun=true', {
@@ -160,6 +176,7 @@ test.describe.serial('banto-hub タグ登録: 読み取り専用の表示と印�
 			data: bundle
 		});
 		expect(applied.ok(), await applied.text()).toBe(true);
+		markReadOnly([...MARKED, OTHER_MARKED]);
 
 		const groups = await listNames('/api/collection-groups');
 		groupId = groups.find((g) => g.name === GROUP)!.id;

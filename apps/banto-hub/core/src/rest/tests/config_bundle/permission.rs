@@ -1,0 +1,510 @@
+//! 版 2 の宣言: グループの書込みの許可、「以前の設定で読み取り専用」の印、管理元の指紋
+//! （docs/simple-tag-setup-design.md §4.3〜§4.5）。
+use super::super::group_write_permission::{send, start, switch, tag_id};
+use super::*;
+use crate::config_bundle::{ownership::Carry, snapshot::Kind};
+use axum::http::Request;
+
+const VALUE: &str = "/api/v1/values/line1.fast.count";
+
+/// `line1.fast` に通常のタグ `count`（D100）と `other`（D101）。ワード列と生存信号は無い。
+fn plain(writable: bool) -> Value {
+    let mut body = declaration();
+    body["groups"] = json!([group("fast", writable)]);
+    body["tags"] = json!([tag("count", "D100"), tag("other", "D101")]);
+    body
+}
+
+fn group(name: &str, writable: bool) -> Value {
+    json!({"connection":"line1","name":name,"periodMs":1000,"enabled":true,"writable":writable,
+        "publication":{"rest":true,"grpc":true,"opcua":true,"mcp":true,"mqtt":true}})
+}
+
+fn tag(name: &str, address: &str) -> Value {
+    json!({"connection":"line1","group":"fast","name":name,"address":address,
+        "dataType":"i16","enabled":true,"writeKind":"normal"})
+}
+
+fn heartbeat(name: &str, address: &str) -> Value {
+    let mut row = tag(name, address);
+    row["writeKind"] = json!("heartbeat");
+    row
+}
+
+/// 確認してから適用する。
+async fn put(env: &TestEnv, body: &Value) -> Value {
+    let (etag, _) = preview(env, body.clone()).await;
+    let reply = apply(env, body, &etag, StatusCode::OK).await;
+    assert_eq!(reply["saved"], true, "{reply}");
+    reply
+}
+
+/// 確認が 422 で断られる位置と理由。
+async fn refused(env: &TestEnv, body: &Value) -> (String, String) {
+    let (status, reply) = admin_put(&env.router, PATH, &env.admin_token, body.clone()).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
+    let error = &reply["field_errors"][0];
+    let text = |key: &str| error[key].as_str().unwrap().to_owned();
+    (text("field"), text("message"))
+}
+
+async fn execute(env: &TestEnv, sql: &'static str) {
+    sqlx::query(sql).execute(&env.pool).await.unwrap();
+}
+
+/// 前の版の束が書込み不可で作ったタグの形にする（印があり、管理元の指紋はその内容と合う）。
+async fn mark(env: &TestEnv, sql: &'static str) {
+    let mut tx = env.pool.begin().await.unwrap();
+    let carry = Carry::before(&mut tx, Kind::Tag).await.unwrap();
+    sqlx::query(sql).execute(&mut *tx).await.unwrap();
+    carry.after(&mut tx).await.unwrap();
+    tx.commit().await.unwrap();
+}
+
+fn read_only(names: &[&str]) -> Value {
+    names
+        .iter()
+        .map(|name| json!({"connection":"line1","group":"fast","name":name}))
+        .collect()
+}
+
+fn removed(reply: &Value) -> Vec<(String, String)> {
+    let mut rows: Vec<_> = reply["remove"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| {
+            let text = |key: &str| v[key].as_str().unwrap().to_owned();
+            (text("kind"), text("name"))
+        })
+        .collect();
+    rows.sort_unstable();
+    rows
+}
+
+fn prune_all() -> Value {
+    json!({"version":2,"bundle":"app-main","prune":true,
+        "connections":[],"groups":[],"tags":[],"wordBlocks":[]})
+}
+
+async fn permission_path(env: &TestEnv, name: &str) -> (i64, String) {
+    let id = sqlx::query_scalar("SELECT id FROM collection_groups WHERE name=?")
+        .bind(name)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    (id, format!("/api/collection-groups/{id}/write-permission"))
+}
+
+async fn permission_audit(env: &TestEnv) -> Value {
+    let detail: String = sqlx::query_scalar(
+        "SELECT detail FROM audit_log WHERE resource='config_bundle' AND result='ok'
+         ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_one(&env.pool)
+    .await
+    .unwrap();
+    let detail: Value = serde_json::from_str(&detail).unwrap();
+    detail["groupWritableChanges"].clone()
+}
+
+#[tokio::test]
+async fn old_rows_are_refused_everywhere_without_saving() {
+    let env = test_env().await;
+    let before = counts_and_revision(&env).await;
+    let mut version = plain(true);
+    version["version"] = json!(1);
+    let mut missing = plain(true);
+    missing["groups"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("writable");
+    let mut extra = plain(true);
+    extra["tags"][1]["writable"] = json!(false);
+    for (body, field) in [
+        (version, "version"),
+        (missing, "groups[0].writable"),
+        (extra, "tags[1].writable"),
+    ] {
+        assert_eq!(refused(&env, &body).await.0, field);
+        let correction =
+            json!({"expectedSavedRevision":"x","reason":"直す","configuration":body.clone()});
+        for (path, body) in [
+            (APPLY, &body),
+            ("/api/config-bundle/correction?dryRun=true", &correction),
+            ("/api/config-bundle/correction?dryRun=false", &correction),
+        ] {
+            let (status, reply) =
+                admin_put(&env.router, path, &env.admin_token, body.clone()).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{path}: {reply}");
+            assert_eq!(reply["field_errors"][0]["field"], field, "{path}");
+        }
+    }
+    assert_eq!(counts_and_revision(&env).await, before);
+}
+
+/// 宣言の許可が、適用した後の REST の書込みにそのまま効く。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_declared_permission_opens_and_closes_the_write_route() {
+    let env = test_env().await;
+    let (_, key) =
+        super::super::common::legacy_api_key(&env.pool, "w", &["read", "write:line1.fast.count"])
+            .await;
+    let key = key["key"].as_str().unwrap().to_owned();
+    let (status, _) = admin_post(
+        &env.router,
+        "/api/write-control/enable",
+        &env.admin_token,
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    // 偽のドライバのセッションがつながる相手。
+    let device = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let plain = |writable| {
+        let mut body = plain(writable);
+        body["connections"][0]["settings"] =
+            json!({"host":"127.0.0.1","port":device.local_addr().unwrap().port()});
+        body
+    };
+    for writable in [false, true, false, true] {
+        let reply = put(&env, &plain(writable)).await;
+        assert_eq!(reply["applied"], true, "{reply}");
+        let (_, same) = preview(&env, plain(writable)).await;
+        for field in ["add", "change", "remove"] {
+            assert_eq!(same[field], json!([]), "{same}");
+        }
+        start(&env).await;
+        let mut result = (StatusCode::OK, Value::Null);
+        // 開始の直後は、セッションがつながるまで 502・503 になる。
+        for _ in 0..200 {
+            result = admin_post(&env.router, VALUE, &key, json!({"v":1})).await;
+            if !result.0.is_server_error() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let expected = if writable {
+            StatusCode::OK
+        } else {
+            StatusCode::FORBIDDEN
+        };
+        assert_eq!(result.0, expected, "{}", result.1);
+        let (status, _) = admin_post(
+            &env.router,
+            "/api/collection/stop",
+            &env.admin_token,
+            json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    env.manager.shutdown().await;
+}
+
+/// 許可だけの変更は、グループのほかの欄とタグの行の版を動かさず、監査に前後を残す。
+#[tokio::test]
+async fn a_permission_change_touches_nothing_else_and_is_audited() {
+    let env = test_env().await;
+    let mut body = plain(true);
+    body["groups"]
+        .as_array_mut()
+        .unwrap()
+        .push(group("slow", false));
+    put(&env, &body).await;
+    assert_eq!(permission_audit(&env).await, Value::Null);
+    let rows = async || {
+        sqlx::query_as::<_, (String, i64, i64, bool, bool)>(
+            "SELECT t.name,t.revision,g.period_ms,g.enabled,t.writable FROM tags t
+             JOIN collection_groups g ON g.id=t.collection_group_id ORDER BY t.id",
+        )
+        .fetch_all(&env.pool)
+        .await
+        .unwrap()
+    };
+    let before = rows().await;
+    assert_eq!(before.len(), 2);
+
+    body["groups"][0]["writable"] = json!(false);
+    let (_, diff) = preview(&env, body.clone()).await;
+    let changes = diff["change"].as_array().unwrap();
+    assert_eq!(changes.len(), 1, "{diff}");
+    assert_eq!(
+        (
+            &changes[0]["field"],
+            &changes[0]["before"],
+            &changes[0]["after"]
+        ),
+        (&json!("writable"), &json!(true), &json!(false))
+    );
+    put(&env, &body).await;
+    assert_eq!(rows().await, before);
+    assert_eq!(
+        permission_audit(&env).await,
+        json!([{"connection":"line1","group":"fast","before":true,"after":false}])
+    );
+    body["groups"][0]["periodMs"] = json!(500);
+    put(&env, &body).await;
+    assert_eq!(permission_audit(&env).await, Value::Null);
+    // 束から変えた許可は、手動の変更ではない。
+    assert_eq!(removed(&preview(&env, prune_all()).await.1).len(), 5);
+}
+
+/// 印だけが理由で書けないタグを、宣言の有無によらず、どの応答でも示す。印は外さない。
+#[tokio::test]
+async fn marks_stay_and_are_reported_in_every_reply() {
+    let env = test_env().await;
+    let body = plain(true);
+    assert_eq!(put(&env, &body).await["readOnlyTags"], json!([]));
+    execute(&env, "UPDATE tags SET writable=0").await;
+
+    let mut partial = body.clone();
+    partial["tags"] = json!([tag("count", "D102")]);
+    let (etag, shown) = preview(&env, partial.clone()).await;
+    assert_eq!(shown["readOnlyTags"], read_only(&["count", "other"]));
+    assert_eq!(preview(&env, partial.clone()).await.0, etag);
+    let saved = apply(&env, &partial, &etag, StatusCode::OK).await;
+    assert_eq!(saved["readOnlyTags"], shown["readOnlyTags"]);
+    let (etag, _) = preview(&env, partial.clone()).await;
+    let same = apply(&env, &partial, &etag, StatusCode::OK).await;
+    assert_eq!(same["saved"], false);
+    assert_eq!(same["readOnlyTags"], shown["readOnlyTags"]);
+    let marked: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tags WHERE writable=0")
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(marked, 2);
+    assert!(
+        !env.manager
+            .tag_map()
+            .get("line1.fast.count")
+            .unwrap()
+            .writable
+    );
+
+    // 許可しないグループと、宣言に無いグループのタグは数えない。
+    for body in [plain(false), declaration()] {
+        assert_eq!(preview(&env, body).await.1["readOnlyTags"], json!([]));
+    }
+}
+
+/// この適用で消えるタグと、ドライバに書込みの能力が無いタグは、印だけが理由ではない。
+#[tokio::test]
+async fn removed_tags_and_read_only_drivers_are_not_reported_as_marked() {
+    let env = test_env().await;
+    put(&env, &plain(true)).await;
+    mark(&env, "UPDATE tags SET writable=0").await;
+    let mut body = plain(true);
+    body["tags"].as_array_mut().unwrap().truncate(1);
+    body["wordBlocks"] = json!([]);
+    body["prune"] = json!(true);
+    let (_, shown) = preview(&env, body).await;
+    assert_eq!(removed(&shown), [("tag".into(), "other".into())]);
+    assert_eq!(shown["readOnlyTags"], read_only(&["count"]));
+
+    let env = test_env_with_drivers(crate::test_support::drivers_with_read_only_slmp()).await;
+    put(&env, &plain(true)).await;
+    execute(&env, "UPDATE tags SET writable=0").await;
+    let (_, shown) = preview(&env, plain(true)).await;
+    assert_eq!(shown["readOnlyTags"], json!([]));
+}
+
+/// 適用した後に書けない生存信号が新しく生まれる宣言を、確認の段階で断る。
+#[tokio::test]
+async fn the_preview_refuses_a_heartbeat_that_would_stop() {
+    let env = test_env().await;
+    let mut body = plain(true);
+    body["tags"] = json!([heartbeat("alive", "D100"), tag("count", "D101")]);
+    put(&env, &body).await;
+    let before = configuration_rows(&env).await;
+
+    // 宣言したタグ。
+    let mut off = body.clone();
+    off["groups"][0]["writable"] = json!(false);
+    assert_eq!(refused(&env, &off).await.0, "tags[0].writeKind");
+    // 宣言に無いタグ。
+    off["tags"] = json!([tag("count", "D101")]);
+    let (field, message) = refused(&env, &off).await;
+    assert_eq!(field, "groups[0].writable");
+    assert!(message.contains("（alive）"), "{message}");
+    // 印の残るタグを生存信号にする。
+    execute(&env, "UPDATE tags SET writable=0 WHERE name='count'").await;
+    let mut marked = body.clone();
+    marked["tags"][1] = heartbeat("count", "D101");
+    assert_eq!(refused(&env, &marked).await.0, "tags[1].writeKind");
+    assert_eq!(configuration_rows(&env).await, before);
+
+    // この適用で消える生存信号は、断る理由にしない。
+    off["prune"] = json!(true);
+    off["wordBlocks"] = json!([]);
+    let (_, shown) = preview(&env, off).await;
+    assert_eq!(removed(&shown), [("tag".into(), "alive".into())]);
+}
+
+/// 更新時の移行がグループの許可を決めても、束の行は消せるまま。手で変えた行は消えない。
+#[tokio::test]
+async fn rows_of_the_previous_version_stay_owned_after_the_upgrade() {
+    let env = test_env().await;
+    let mut body = plain(true);
+    body["groups"]
+        .as_array_mut()
+        .unwrap()
+        .push(group("edited", true));
+    let mut row = tag("kept", "D103");
+    row["group"] = json!("edited");
+    body["tags"].as_array_mut().unwrap().push(row);
+    put(&env, &body).await;
+    mark(&env, "UPDATE tags SET writable=0").await;
+    execute(
+        &env,
+        "UPDATE collection_groups SET period_ms=500 WHERE name='edited'",
+    )
+    .await;
+    execute(&env, "DELETE FROM hub_group_write_permission_migration").await;
+    crate::write_permission::migration::run(&env.pool, Some(env.manager.registry()))
+        .await
+        .unwrap();
+    let stored: Vec<bool> = sqlx::query_scalar("SELECT writable FROM collection_groups")
+        .fetch_all(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(stored, [false, false]);
+    // `edited` は移行の前から手で変えてあるので、移行の後も束のものに戻らない。
+    let kinds = |rows: &[(&str, &str)]| -> Vec<(String, String)> {
+        rows.iter()
+            .map(|(a, b)| ((*a).into(), (*b).into()))
+            .collect()
+    };
+    let owned = kinds(&[
+        ("connection", "line1"),
+        ("group", "fast"),
+        ("tag", "count"),
+        ("tag", "kept"),
+        ("tag", "other"),
+    ]);
+    assert_eq!(removed(&preview(&env, prune_all()).await.1), owned);
+
+    // 専用の口での切り替えは、手動の変更。
+    let (_, path) = permission_path(&env, "fast").await;
+    assert_eq!(switch(&env, &path, true).await.0, StatusCode::OK);
+    let left = removed(&preview(&env, prune_all()).await.1);
+    assert!(!left.contains(&("group".into(), "fast".into())), "{left:?}");
+}
+
+/// 印を外しても、束の行は消せるまま。手で変えた行は消えない。
+#[tokio::test]
+async fn clearing_a_mark_keeps_the_ownership_of_untouched_rows() {
+    let env = test_env().await;
+    put(&env, &plain(true)).await;
+    mark(&env, "UPDATE tags SET writable=0").await;
+    execute(&env, "UPDATE tags SET comment='edited' WHERE name='other'").await;
+    let (id, path) = permission_path(&env, "fast").await;
+    let shown = env.manager.group_write_permission(id).await.unwrap();
+    let shown = serde_json::to_value(shown).unwrap();
+    let ids = [tag_id(&env, "count").await, tag_id(&env, "other").await];
+    let (status, reply) = send(
+        &env,
+        Request::post(format!("{path}/clear-read-only")),
+        &env.admin_token,
+        shown["confirmation"].as_str(),
+        json!({ "tagIds": ids }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let mut empty = prune_all();
+    empty["connections"] = plain(true)["connections"].clone();
+    empty["groups"] = plain(true)["groups"].clone();
+    let (etag, shown) = preview(&env, empty.clone()).await;
+    assert_eq!(removed(&shown), [("tag".into(), "count".into())]);
+    let reply = apply(&env, &empty, &etag, StatusCode::OK).await;
+    assert_eq!(reply["applied"], true);
+    let left: Vec<String> = sqlx::query_scalar("SELECT name FROM tags")
+        .fetch_all(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, ["other"]);
+}
+
+/// 確定できずに止めたグループは、宣言した束が反映まで済んだときだけ、宣言した許可で動き始める。
+/// 反映に失敗している間は、どのタグも外に見えない。
+#[tokio::test]
+async fn a_held_group_follows_the_bundle_only_after_it_is_reflected() {
+    let env = test_env().await;
+    let mut body = plain(true);
+    body["groups"]
+        .as_array_mut()
+        .unwrap()
+        .push(group("slow", true));
+    let mut row = tag("aside", "D103");
+    row["group"] = json!("slow");
+    body["tags"].as_array_mut().unwrap().push(row);
+    put(&env, &body).await;
+    for name in ["fast", "slow"] {
+        // DB は許可のまま、切り替えの確定だけが失敗する。
+        env.manager.roll_back_next_permission_for_test();
+        let (_, path) = permission_path(&env, name).await;
+        let (status, _) = switch(&env, &path, false).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    let writable = |tag: &str| env.manager.tag_map().get(tag).map(|entry| entry.writable);
+    assert_eq!(writable("line1.fast.count"), Some(false));
+
+    // 差分が無ければ解けず、反映済みとも言わない。
+    let revision = preview(&env, body.clone()).await.1["savedRevision"].clone();
+    let mut reapply = session_request(
+        "POST",
+        "/api/collection/reapply",
+        Some(&env.admin_token),
+        None,
+    );
+    reapply.headers_mut().insert(
+        "x-banto-expected-saved-revision",
+        revision.as_str().unwrap().parse().unwrap(),
+    );
+    let (status, _) = session_call(&env.router, reapply).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(writable("line1.fast.count"), Some(false));
+    let (_, shown) = preview(&env, body.clone()).await;
+    assert_eq!(shown["appliedRevision"], revision);
+    assert_eq!(shown["applied"], false);
+
+    // `fast` だけを宣言して変える。まず反映に失敗させる。
+    body["groups"].as_array_mut().unwrap().truncate(1);
+    body["tags"].as_array_mut().unwrap().truncate(2);
+    body["groups"][0]["periodMs"] = json!(500);
+    execute(
+        &env,
+        "CREATE TRIGGER fail_reflect BEFORE DELETE ON hub_config_bundle_pending
+         BEGIN SELECT RAISE(ABORT,'fail'); END",
+    )
+    .await;
+    // 待機中の管理画面の書込みも、適用の後は送らない。
+    let (_, waiting, _) = env.manager.write_catalog(None);
+    let reply = put(&env, &body).await;
+    assert_eq!(reply["applied"], false);
+    assert!(!waiting.is_current());
+    assert!(env
+        .manager
+        .published(crate::hub::Route::Rest)
+        .get("line1.fast.count")
+        .is_none());
+    let (visible, ..) = env.manager.write_catalog(None);
+    assert!(visible.get("line1.fast.count").is_none());
+
+    execute(&env, "DROP TRIGGER fail_reflect").await;
+    let mut reapply = session_request(
+        "POST",
+        "/api/collection/reapply",
+        Some(&env.admin_token),
+        None,
+    );
+    reapply.headers_mut().insert(
+        "x-banto-expected-saved-revision",
+        reply["savedRevision"].as_str().unwrap().parse().unwrap(),
+    );
+    let (status, _) = session_call(&env.router, reapply).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(writable("line1.fast.count"), Some(true));
+    assert_eq!(writable("line1.slow.aside"), Some(false));
+    assert_eq!(preview(&env, body).await.1["applied"], true);
+}

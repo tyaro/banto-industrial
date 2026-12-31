@@ -139,6 +139,16 @@ pub(crate) fn effective_writable(
     setting_reason(group, tag).is_none() && kind_reason(registry, conn, tag).is_none()
 }
 
+/// 「以前の設定で読み取り専用」の印だけが、タグの側の書けない理由か（グループの許可は見ない）。
+/// 印を外す口（`crate::hub::group_write`）で外せるタグ。
+pub(crate) fn blocked_only_by_mark(
+    registry: &DriverRegistry,
+    conn: &PlcConnection,
+    tag: &Tag,
+) -> bool {
+    !tag.stored_writable && write_capability(registry, conn, tag) == WriteCapability::Writable
+}
+
 /// 管理の口（REST・MCP）が返すタグ。JSON の `writable` は**実効の書込み可否**で、保存した印は
 /// `readOnlyMark`（真は「以前の設定で読み取り専用」）に分ける。書けないときは、理由を
 /// `notWritableReason` に入れる（書けるなら `null`）。

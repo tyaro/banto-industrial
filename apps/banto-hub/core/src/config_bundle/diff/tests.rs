@@ -2,7 +2,7 @@ use super::*;
 
 fn declaration(input: Value) -> Bundle {
     let drivers = crate::test_support::test_drivers();
-    let mut body = json!({"version":1,"bundle":"project"});
+    let mut body = json!({"version":2,"bundle":"project"});
     for (k, v) in input.as_object().unwrap() {
         body[k] = v.clone();
     }
@@ -13,12 +13,12 @@ fn connection() -> Value {
     json!({"name":"line","enabled":true,"simulation":false,"protocol":"slmp","settings":{"host":"192.0.2.1","port":5007}})
 }
 fn group() -> Value {
-    json!({"connection":"line","name":"status","periodMs":500,"enabled":true,
+    json!({"connection":"line","name":"status","periodMs":500,"enabled":true,"writable":true,
         "publication":{"rest":false,"mcp":false,"grpc":false,"opcua":false,"mqtt":false}})
 }
 fn tag(name: &str) -> Value {
     json!({"connection":"line","group":"status","name":name,"enabled":true,
-        "writable":name=="a","writeKind":"normal","address":"D10","dataType":"i16"})
+        "writeKind":"normal","address":"D10","dataType":"i16"})
 }
 fn block() -> Value {
     json!({"name":"line.plan.rows","connection":"line","address":"ZR100","writable":true,"wordCount":32})
@@ -33,7 +33,8 @@ fn snapshot() -> Snapshot {
         ),
         non_plc: HashSet::new(),
         effective_writable: [("line".into(), "status".into(), "a".into())].into(),
-        denied_groups: Default::default(),
+        marked: Default::default(),
+        connection_rows: Default::default(),
         pending: false,
         revision: "41".into(),
     }
@@ -154,4 +155,92 @@ fn group_capacity_counts_retained_tags_and_replaces_updated_rows() {
     disabled.tags[0].enabled = false;
     add.tags.extend(disabled.tags);
     assert_eq!(compare(&saved, &add).unwrap().add.len(), 1);
+}
+
+fn heartbeat(name: &str) -> Value {
+    let mut row = tag(name);
+    row["writeKind"] = json!("heartbeat");
+    row
+}
+
+fn group_with(writable: bool) -> Value {
+    let mut row = group();
+    row["writable"] = json!(writable);
+    row
+}
+
+/// 生存信号は、保存済みでなく、適用した後の許可と印で見る（設計 §4.5）。
+#[test]
+fn heartbeats_are_judged_by_the_permission_after_the_bundle() {
+    let field = |snapshot: &Snapshot, body: Value| {
+        compare(snapshot, &declaration(body))
+            .err()
+            .map(|err| err.field)
+    };
+    let refused = Some("tags[0].writeKind".to_owned());
+    let mut off = snapshot();
+    off.saved.groups[0].writable = false;
+    off.effective_writable.clear();
+    // 保存済みは不許可。宣言が許可すれば置ける。グループが宣言に無ければ保存済みの値で見る。
+    let on = json!({"groups":[group_with(true)],"tags":[heartbeat("new")]});
+    assert_eq!(field(&off, on), None);
+    assert_eq!(field(&off, json!({"tags":[heartbeat("new")]})), refused);
+    // 保存済みは許可。宣言が不許可にするなら、新しいものも、今ある書けるものも断る。
+    let on = snapshot();
+    for name in ["new", "a"] {
+        let body = json!({"groups":[group_with(false)],"tags":[heartbeat(name)]});
+        assert_eq!(field(&on, body), refused, "{name}");
+    }
+    // 新しいグループも、宣言の値で見る。
+    let mut new_group = group_with(false);
+    new_group["name"] = json!("extra");
+    let mut row = heartbeat("new");
+    row["group"] = json!("extra");
+    let body = json!({"groups":[new_group],"tags":[row]});
+    assert_eq!(field(&on, body), refused);
+
+    // 許可しても印が残るタグ（`b`）は、生存信号にできない。印の無いタグはできる。
+    let mut marked = snapshot();
+    let row = marked_row("b");
+    marked
+        .marked
+        .insert(("line".into(), "status".into(), "b".into()), row);
+    let body = |name| json!({"groups":[group_with(true)],"tags":[heartbeat(name)]});
+    assert_eq!(field(&marked, body("b")), refused);
+    assert_eq!(field(&marked, body("a")), None);
+    // 前から生存信号で、前から書けないものは、不許可でも印があっても断らない。
+    marked.saved.tags[1].write_kind = "heartbeat".into();
+    assert_eq!(field(&marked, body("b")), None);
+    let body = json!({"groups":[group_with(false)],"tags":[heartbeat("b")]});
+    assert_eq!(field(&marked, body), None);
+}
+
+#[test]
+fn a_group_cannot_be_turned_off_under_an_undeclared_working_heartbeat() {
+    let mut saved = snapshot();
+    saved.saved.tags[0].write_kind = "heartbeat".into();
+    saved.saved.tags[1].write_kind = "heartbeat".into();
+    let mut other = group_with(true);
+    other["name"] = json!("other");
+    // `b` は前から書けないので、名前を出さない。
+    let off = declaration(json!({"groups":[other, group_with(false)]}));
+    let err = compare(&saved, &off).unwrap_err();
+    assert_eq!(err.field, "groups[1].writable");
+    assert!(err.message.contains("（a）"), "{}", err.message);
+    // 通常のタグに替える宣言と、書けない生存信号だけのグループは通す。
+    let normal = declaration(json!({"groups":[group_with(false)],"tags":[tag("a")]}));
+    compare(&saved, &normal).unwrap();
+    saved.effective_writable.clear();
+    compare(&saved, &off).unwrap();
+}
+
+/// 印のある `name` の行。
+fn marked_row(name: &str) -> banto_tags::Tag {
+    serde_json::from_value(json!({
+        "id":2,"name":name,"collectionGroupId":1,"address":"D10","dataType":"i16","enabled":true,
+        "writable":false,"writeKind":"heartbeat","tagKind":"plc","expression":null,"retain":false,
+        "stringLength":null,"stringEncoding":"utf8","rawLo":null,"rawHi":null,"engLo":null,
+        "engHi":null,"unit":null,"decimals":0,"comment":"","revision":1
+    }))
+    .unwrap()
 }

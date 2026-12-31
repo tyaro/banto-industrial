@@ -4,8 +4,10 @@ mod prune;
 #[cfg(test)]
 mod tests;
 use super::{
-    error, external_name, snapshot::Snapshot, Bundle, FieldError, Resource, Serialize, Value,
-    ALLOWED, DUPLICATE, MAX_COLLECTED_TAGS_PER_GROUP, SLMP,
+    error, external_name,
+    snapshot::{tag_key, Snapshot},
+    Bundle, FieldError, Resource, Serialize, Value, ALLOWED, DUPLICATE,
+    MAX_COLLECTED_TAGS_PER_GROUP, SLMP, WRITE_KIND_HEARTBEAT,
 };
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -62,6 +64,18 @@ fn fields(row: &impl Resource) -> BTreeMap<String, Value> {
 impl Diff {
     pub(crate) fn prune_blocked(&self) -> bool {
         self.remove.iter().any(|v| v.get("blockedBy").is_some())
+    }
+
+    /// 書込みの許可が変わる今あるグループと、前後の値（監査に残す）。
+    pub(crate) fn group_permission_changes(&self) -> Vec<Value> {
+        self.change
+            .iter()
+            .filter(|v| v["kind"] == "group" && v["field"] == "writable")
+            .map(|v| {
+                json!({"connection":v["connection"],"group":v["name"],
+                    "before":v["before"],"after":v["after"]})
+            })
+            .collect()
     }
 
     pub(crate) fn word_block_in_use(&self) -> bool {
@@ -145,6 +159,59 @@ fn new_name(key: &str, exists: bool, path: String) -> Result<(), FieldError> {
     Ok(())
 }
 
+/// 適用した後も、「以前の設定で読み取り専用」の印だけが理由で書けないタグ。
+#[derive(Serialize, Debug)]
+pub(crate) struct ReadOnlyTag {
+    connection: String,
+    group: String,
+    name: String,
+}
+
+/// 宣言で書込みを許可したグループの中の [`ReadOnlyTag`]（宣言に無いタグも含む）を、名前の順で返す。
+/// 束は印を外せないので、許可しても書けないままのタグとして示す。
+pub(crate) fn read_only_tags(
+    registry: &banto_driver_api::DriverRegistry,
+    snapshot: &Snapshot,
+    desired: &Bundle,
+) -> Vec<ReadOnlyTag> {
+    let groups = index(&desired.groups);
+    let declared = index(&desired.tags);
+    let saved = index(&snapshot.saved.tags);
+    snapshot
+        .marked
+        .iter()
+        .filter(|((connection, group, name), stored)| {
+            let key = (connection.as_str(), group.as_str(), name.as_str());
+            if !groups.get(&(key.0, "", key.1)).is_some_and(|g| g.writable) {
+                return false;
+            }
+            let Some(conn) = snapshot.connection_rows.get(connection) else {
+                return false;
+            };
+            let blocked = |row| crate::write_permission::blocked_only_by_mark(registry, conn, row);
+            match declared.get(&key) {
+                Some(t) => blocked(&banto_tags::Tag {
+                    address: t.address.clone(),
+                    data_type: t.data_type.clone(),
+                    ..(*stored).clone()
+                }),
+                None => {
+                    let removed = desired.prune
+                        && saved.get(&key).is_some_and(|t| {
+                            snapshot.ownership.removable(*t, &desired.bundle).is_some()
+                        });
+                    !removed && blocked(stored)
+                }
+            }
+        })
+        .map(|((connection, group, name), _)| ReadOnlyTag {
+            connection: connection.clone(),
+            group: group.clone(),
+            name: name.clone(),
+        })
+        .collect()
+}
+
 pub(crate) fn compare(snapshot: &Snapshot, desired: &Bundle) -> Result<Diff, FieldError> {
     let saved = &snapshot.saved;
     let connections = index(&saved.connections);
@@ -197,6 +264,8 @@ pub(crate) fn compare(snapshot: &Snapshot, desired: &Bundle) -> Result<Diff, Fie
     let mut effects = HashMap::<(&str, &str), Impact>::new();
     let mut counts = HashMap::new();
     let mut external = HashSet::new();
+    // グループを不許可にすると書けなくなる、宣言に無い生存信号（設計 §4.5）。
+    let mut stopped = HashMap::<_, Vec<&str>>::new();
     for t in &saved.tags {
         if new_tags.contains_key(&t.key())
             || (desired.prune && snapshot.ownership.removable(t, &desired.bundle).is_some())
@@ -204,11 +273,11 @@ pub(crate) fn compare(snapshot: &Snapshot, desired: &Bundle) -> Result<Diff, Fie
             continue;
         }
         external.insert(external_name(&t.connection, &t.group, &t.name));
-        let writable = snapshot.effective_writable.contains(&(
-            t.connection.clone(),
-            t.group.clone(),
-            t.name.clone(),
-        ));
+        let writable = snapshot.effective_writable.contains(&tag_key(t));
+        if writable && t.write_kind == WRITE_KIND_HEARTBEAT {
+            let group = (t.connection.as_str(), "", t.group.as_str());
+            stopped.entry(group).or_default().push(&t.name);
+        }
         for parent in [
             (t.connection.as_str(), ""),
             (t.connection.as_str(), t.group.as_str()),
@@ -219,6 +288,17 @@ pub(crate) fn compare(snapshot: &Snapshot, desired: &Bundle) -> Result<Diff, Fie
         }
         if t.enabled && t.data_type != banto_tags::STRING_DATA_TYPE {
             *counts.entry((&t.connection, &t.group)).or_insert(0usize) += 1;
+        }
+    }
+    for (i, g) in desired.groups.iter().enumerate() {
+        if let Some(names) = stopped.get(&g.key()).filter(|_| !g.writable) {
+            return Err(FieldError {
+                field: format!("groups[{i}].writable"),
+                message: format!(
+                    "生存信号のタグ（{}）が書けなくなるため、このグループの書込みを不許可にできません。先に生存信号のタグを別のグループへ移すか、生存信号の設定を外してください",
+                    names.join("、")
+                ),
+            });
         }
     }
     for (i, t) in desired.tags.iter().enumerate() {
@@ -232,20 +312,29 @@ pub(crate) fn compare(snapshot: &Snapshot, desired: &Bundle) -> Result<Diff, Fie
                 "参照先の収集グループがありません",
             ));
         }
-        // 生存信号を、書込みを許可していないグループへ新しく置くことはできない（設計 §4.5）。
-        // 新しいグループは許可で作るので、今あるグループだけを見る。
-        if t.write_kind == banto_tags::WRITE_KIND_HEARTBEAT
-            && snapshot
-                .denied_groups
-                .contains(&(t.connection.clone(), t.group.clone()))
-            && tags
+        // 適用した後のグループの許可と印で、書けない生存信号が新しく生まれないかを見る（設計
+        // §4.5）。前から書けない生存信号は、断る理由にしない。
+        let key = tag_key(t);
+        if t.write_kind == WRITE_KIND_HEARTBEAT
+            && !(tags
                 .get(&t.key())
-                .is_none_or(|old| old.write_kind != banto_tags::WRITE_KIND_HEARTBEAT)
+                .is_some_and(|old| old.write_kind == WRITE_KIND_HEARTBEAT)
+                && !snapshot.effective_writable.contains(&key))
         {
-            return Err(error(
-                format!("tags[{i}].writeKind"),
-                "このグループは書込みを許可していないため、生存信号を置けません。書込みを許可しているグループに置いてください",
-            ));
+            let allowed = new_groups
+                .get(&parent)
+                .or_else(|| groups.get(&parent))
+                .is_some_and(|g| g.writable);
+            let refusal = if !allowed {
+                Some("このグループは書込みを許可しないため、生存信号を置けません。書込みを許可するグループに置いてください")
+            } else if snapshot.marked.contains_key(&key) {
+                Some("このタグは「以前の設定で読み取り専用」のため、生存信号にできません。先に画面で「グループの設定に合わせる」を実行してください")
+            } else {
+                None
+            };
+            if let Some(message) = refusal {
+                return Err(error(format!("tags[{i}].writeKind"), message));
+            }
         }
         let name = external_name(&t.connection, &t.group, &t.name);
         if snapshot.non_plc.contains(&name)

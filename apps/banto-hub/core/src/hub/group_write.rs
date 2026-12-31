@@ -23,8 +23,9 @@
 //!   書けなくし、失敗を返す。ほかの設定の反映で catalog が作り直されても、ここで外した
 //!   可否は戻らない（`Inner::apply_held_groups`）。**解けるのは、同じ口でもう一度許可を
 //!   決めて成功したとき**（DB と同じ値への PUT でもよい。監査に残る）と、Hub を起動し直した
-//!   とき（DB の値で始まる）。止める前に読んだ確認の値では解けない。この間、GET の
-//!   `held` は真、`applied` は偽。
+//!   とき（DB の値で始まる）と、そのグループを宣言した一括適用の変更が反映まで済んだとき
+//!   （宣言が許可を決め直す。`release_held_groups`）。止める前に読んだ確認の値では解けない。
+//!   この間、GET の `held` は真、`applied` は偽。
 //!   停止の識別に使う乱数を取れなかったときは、取り直せるまで PUT を断る（[`HoldId`]）。
 //!
 //! 「以前の設定で読み取り専用」の印（`tags.writable` が 0。§4.4）を外す操作も、同じ確認の値・
@@ -37,10 +38,9 @@
 use super::publication::{self, Route, Settings};
 use super::CollectorManager;
 use crate::audit::{record_on_sqlite, AuditActor, AuditEntry};
+use crate::config_bundle::{ownership::Carry, snapshot::Kind};
 use crate::write_path::SettingRows;
-use crate::write_permission::{
-    effective_writable, newly_writable_tags, write_capability, WriteCapability,
-};
+use crate::write_permission::{blocked_only_by_mark, effective_writable, newly_writable_tags};
 use crate::write_target::TAG_EXCLUDED_FIELDS;
 use banto_broker::{canonical_json, canonical_json_without};
 use banto_collect::RegistrySnapshot;
@@ -343,8 +343,7 @@ impl State {
                     // 解釈は 1 回。
                     now: effective_writable(registry, &owner, &group, tag),
                     switched: effective_writable(registry, &owner, &opposite, tag),
-                    read_only: !tag.stored_writable
-                        && write_capability(registry, &owner, tag) == WriteCapability::Writable,
+                    read_only: blocked_only_by_mark(registry, &owner, tag),
                     tag: SwitchedTag {
                         id: tag.id,
                         name: tag.name.clone(),
@@ -469,6 +468,21 @@ impl State {
             confirmation: self.confirmation(),
         }
     }
+}
+
+/// 許可を保存する。呼び手は、新しく書けなくなる生存信号が無いことを同じ取引で確かめる。
+pub(crate) async fn store_permission(
+    conn: &mut sqlx::SqliteConnection,
+    id: i64,
+    writable: bool,
+) -> Result<(), BantoError> {
+    sqlx::query("UPDATE collection_groups SET writable = ? WHERE id = ?")
+        .bind(writable)
+        .bind(id)
+        .execute(conn)
+        .await
+        .map_err(storage_error)?;
+    Ok(())
 }
 
 /// `snapshot` のグループの許可とタグの印を、DB の今の値にしたもの。DB から消えたグループと
@@ -607,6 +621,21 @@ impl CollectorManager {
         Some(*held)
     }
 
+    /// 止めたままのグループが `groups` にあるか。
+    pub(crate) fn any_group_held(&self, mut groups: impl Iterator<Item = i64>) -> bool {
+        let inner = self.inner.lock().expect("hub state lock poisoned");
+        groups.any(|id| inner.held_groups.contains_key(&id))
+    }
+
+    /// 一括適用の宣言が許可を決め直したグループの停止を解く。呼び手は `rebuild_lock` を握り、
+    /// 反映待ち（`bundle_pending`）で外部利用を閉じたまま、続けて DB の値の catalog を公開する。
+    pub(crate) fn release_held_groups(&self, groups: &[i64]) {
+        let mut inner = self.inner.lock().expect("hub state lock poisoned");
+        for group in groups {
+            inner.held_groups.remove(group);
+        }
+    }
+
     fn hold_nonce(&self) -> Option<[u8; 16]> {
         #[cfg(test)]
         if self.fail_hold_nonce.load(Ordering::SeqCst) {
@@ -735,12 +764,7 @@ impl CollectorManager {
             .into());
         }
 
-        sqlx::query("UPDATE collection_groups SET writable = ? WHERE id = ?")
-            .bind(request.writable)
-            .bind(id)
-            .execute(&mut *tx)
-            .await
-            .map_err(storage_error)?;
+        store_permission(&mut tx, id, request.writable).await?;
         let before = state.writable_tags().len();
         state.switch();
         let detail = serde_json::json!({
@@ -794,6 +818,10 @@ impl CollectorManager {
             }
             .into());
         }
+        // 印は前の版の名残で、外しても束の設定の手動の変更ではない。
+        let carry = Carry::before(&mut tx, Kind::Tag)
+            .await
+            .map_err(storage_error)?;
         sqlx::query(
             "UPDATE tags SET writable = 1, revision = revision + 1
              WHERE id IN (SELECT value FROM json_each(?))",
@@ -802,6 +830,7 @@ impl CollectorManager {
         .execute(&mut *tx)
         .await
         .map_err(storage_error)?;
+        carry.after(&mut tx).await.map_err(storage_error)?;
         let before = state.writable_tags().len();
         state.clear_read_only(ids);
         let detail = serde_json::json!({

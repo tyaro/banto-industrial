@@ -53,7 +53,9 @@ fn native_slmp_bundle_errors_identify_the_offending_field() {
             "connections[0].settings.port",
         ),
         ("/tags/0/address", json!("D100.1"), "tags[0].address"),
-        ("/tags/1/writable", json!(false), "tags[1].writeKind"),
+        ("/tags/1/writeKind", json!("other"), "tags[1].writeKind"),
+        ("/groups/0/writable", json!("true"), "groups[0].writable"),
+        ("/version", json!(1), "version"),
         (
             "/wordBlocks/0/address",
             json!("@plan"),
@@ -69,6 +71,9 @@ fn native_slmp_bundle_errors_identify_the_offending_field() {
         *body.pointer_mut(pointer).unwrap() = value;
         invalid(&body, field);
     }
+    let mut body = original.clone();
+    body["tags"][0]["writable"] = json!(true);
+    invalid(&body, "tags[0].writable");
     // 末尾自体は有効だが、2 語を使う i32 は次の番地が範囲外。
     let mut body = original;
     body["tags"][0]["address"] = json!("D16777215");
