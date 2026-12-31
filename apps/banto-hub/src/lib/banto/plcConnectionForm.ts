@@ -789,3 +789,39 @@ export function formatBridgeReferenceDeleteRefusal(
 ): string {
 	return `${connectionName} は push 接続（${bridgeNames.join('、')}）の DB ブリッジが読んでいるため削除できません。先にその push 接続のブリッジの設定を外すか、別の接続に変えてください。`;
 }
+
+/**
+ * 422 の項目エラーのうち、今の画面のどの欄にも出ないものの文（全体のエラー `configuration` など。同じ文は 1 つにする）。
+ * `shownKeys` は欄の下にエラーを出している key。接続・グループのドロワーが保存のボタンの上に出す。
+ */
+export function unboundErrorMessages(
+	errors: Record<string, string>,
+	shownKeys: readonly string[]
+): string[] {
+	const messages = Object.entries(errors)
+		.filter(([key]) => !shownKeys.includes(key))
+		.map(([, message]) => message);
+	return [...new Set(messages)];
+}
+
+/** {@link unboundErrorMessages} の `shownKeys`: 接続のフォームが今の内容で欄の下に出す key。 */
+export function shownConnectionErrorKeys(
+	form: Pick<PlcConnectionFormState, 'protocol' | 'bridgeEnabled' | 'bridgeQueries'>
+): string[] {
+	const keys = ['name', 'protocol'];
+	if (form.protocol === POSTGRES_PROTOCOL) {
+		keys.push('host', 'port', 'database', 'username', 'password');
+	}
+	if (form.protocol === PUSH_PROTOCOL) {
+		keys.push('staleTimeoutMs');
+		if (form.bridgeEnabled) {
+			keys.push('bridgeDbConnectionId', 'bridge');
+			for (let i = 0; i < form.bridgeQueries.length; i++) {
+				for (const field of ['name', 'sql', 'columns'] as const) {
+					keys.push(bridgeQueryErrorKey(i, field));
+				}
+			}
+		}
+	}
+	return keys;
+}

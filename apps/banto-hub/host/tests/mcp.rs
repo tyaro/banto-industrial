@@ -7801,6 +7801,7 @@ async fn group_write_permission_is_accepted_only_when_creating_a_group() {
 }
 
 /// 受入 14: MCP の `create_tag`/`update_tag` も、許可していないグループへ生存信号を置けない。
+/// 反映待ちに積む状態でも、積まずに断る。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn acceptance_14_mcp_cannot_put_a_heartbeat_into_a_group_that_is_off() {
     let app = test_app("s1d-heartbeat-group-off").await;
@@ -7829,17 +7830,34 @@ async fn acceptance_14_mcp_cannot_put_a_heartbeat_into_a_group_that_is_off() {
     });
     let mut update = full_tag_update_args(tag.id, group.id, "alive", "D100", None);
     update["writeKind"] = json!("heartbeat");
-    for (tool, args, name) in [
+    let calls = [
         ("create_tag", create, "line1.off.hb"),
         ("update_tag", update, "line1.off.alive"),
-    ] {
-        let (status, body) = mcp_post(&app.router, Some(&admin_key), tools_call(tool, args)).await;
-        assert_eq!(status, StatusCode::OK, "{body:?}");
-        assert_eq!(body["result"]["isError"], true, "{body:?}");
-        let text = body["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(text.contains(name), "{text}");
-        let after: Vec<(String, String, i64)> =
-            sqlx::query_as(rows).fetch_all(&app.pool).await.unwrap();
-        assert_eq!(after, before);
+    ];
+    let left = "SELECT (SELECT count(*) FROM pending_changes), (SELECT count(*) FROM audit_log)";
+    // 即時の保存と、反映待ちに積む前（ロックダウン済みで収集中）で同じ答え。
+    let mut answers = Vec::new();
+    for queueing in [false, true] {
+        if queueing {
+            app.local_admin.lock_down().await.expect("lock_down");
+            start_collection(&app.router, &app.admin_token).await;
+        }
+        let left_before: (i64, i64) = sqlx::query_as(left).fetch_one(&app.pool).await.unwrap();
+        for (tool, args, name) in calls.clone() {
+            let (status, body) =
+                mcp_post(&app.router, Some(&admin_key), tools_call(tool, args)).await;
+            assert_eq!(status, StatusCode::OK, "{body:?}");
+            assert_eq!(body["result"]["isError"], true, "{body:?}");
+            let text = body["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains(name), "{text}");
+            answers.push(body["result"].clone());
+            let after: Vec<(String, String, i64)> =
+                sqlx::query_as(rows).fetch_all(&app.pool).await.unwrap();
+            assert_eq!(after, before);
+        }
+        let left_after: (i64, i64) = sqlx::query_as(left).fetch_one(&app.pool).await.unwrap();
+        assert_eq!(left_after, left_before, "nothing queued, nothing audited");
+        assert_eq!(left_after.0, 0);
     }
+    assert_eq!(answers[..2], answers[2..]);
 }

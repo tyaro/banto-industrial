@@ -17,6 +17,8 @@ import {
 	passwordForSubmit,
 	protocolOptions,
 	validatePostgresFields,
+	shownConnectionErrorKeys,
+	unboundErrorMessages,
 	blankBridgeQuery,
 	formatBridgeReferenceDeleteRefusal,
 	ingestEndpoints,
@@ -859,5 +861,36 @@ describe('driverFieldsOnLoad（一覧の取得完了でフォームのどこを�
 	it('編集・利用者がプロトコルを替えた: 触らない', () => {
 		const form = { ...connectionToForm(saved, []), protocol: 'slmp' };
 		expect(driverFieldsOnLoad(form, 'modbus-tcp', DRIVERS)).toBeNull();
+	});
+});
+
+describe('unboundErrorMessages', () => {
+	it('欄に出る key を除き、全体のエラーと欄の無い key の文を返す', () => {
+		expect(
+			unboundErrorMessages({ name: 'a', configuration: 'b', unitId: 'c' }, ['name', 'host'])
+		).toEqual(['b', 'c']);
+	});
+
+	it('同じ文は 1 つにする（画面は文を一覧のキーにする）', () => {
+		expect(unboundErrorMessages({ host: '必須です', port: '必須です' }, [])).toEqual(['必須です']);
+	});
+
+	it('接続の欄はプロトコルで変わる（ドライバの画面に host の欄は無い）', () => {
+		const blank = blankConnectionForm([]);
+		const driverKeys = shownConnectionErrorKeys({ ...blank, protocol: 'modbus-tcp' });
+		expect(driverKeys).toEqual(['name', 'protocol']);
+		expect(shownConnectionErrorKeys({ ...blank, protocol: 'postgres' })).toContain('host');
+	});
+
+	it('push のブリッジの欄は、ブリッジを使うときだけ', () => {
+		const push = { ...blankConnectionForm([]), protocol: 'push', bridgeEnabled: false };
+		expect(shownConnectionErrorKeys(push)).not.toContain('bridge');
+		const bridged = shownConnectionErrorKeys({
+			...push,
+			bridgeEnabled: true,
+			bridgeQueries: [blankBridgeQuery([])]
+		});
+		expect(bridged).toContain('bridge');
+		expect(bridged).toContain('bridgeQueries[0].sql');
 	});
 });

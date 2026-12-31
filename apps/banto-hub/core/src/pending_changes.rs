@@ -140,8 +140,10 @@ impl PendingChangesService {
         Self { pool }
     }
 
+    /// 製品のコードは `crate::rest::enqueue_registry_change` からだけ呼ぶ（積む前の検査を
+    /// 抜かさないため）。
     #[allow(clippy::too_many_arguments)]
-    pub async fn create_pending(
+    pub(crate) async fn create_pending(
         &self,
         source: &str,
         payload: &serde_json::Value,
@@ -218,6 +220,15 @@ impl PendingChangesService {
                 id: id.to_string(),
             }),
         }
+    }
+
+    /// 反映待ち（`pending`）の変更があるか。
+    pub(crate) async fn has_pending(&self) -> Result<bool, BantoError> {
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pending_changes WHERE state = ?)")
+            .bind(PendingChangeState::Pending.as_str())
+            .fetch_one(&self.pool)
+            .await
+            .map_err(banto_storage::storage_error)
     }
 
     pub async fn list(&self, limit: i64) -> Result<Vec<PendingChange>, BantoError> {

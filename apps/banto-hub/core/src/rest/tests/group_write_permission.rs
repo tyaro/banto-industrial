@@ -895,47 +895,264 @@ async fn acceptance_14_an_already_unwritable_heartbeat_does_not_block_other_edit
     assert_eq!(tag_rows(&env).await, before);
 }
 
-/// 受入 14: 反映待ちは、適用する時の構成で確かめる。積んだ後にグループをオフにしても、はじめ
-/// からオフでも（積む前の検査は段 2）断られ、理由にタグ名が出て一覧に残る。
+/// 反映待ちの件数（状態を問わない）。
+async fn queued_count(env: &TestEnv) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM pending_changes")
+        .fetch_one(&env.pool)
+        .await
+        .unwrap()
+}
+
+/// 接続とグループの全部の行。
+async fn owner_rows(env: &TestEnv) -> Vec<(String, String, String)> {
+    sqlx::query_as(
+        "SELECT name, protocol, settings FROM plc_connections
+         UNION ALL SELECT name, CAST(plc_connection_id AS TEXT), period_ms || '/' || writable
+         FROM collection_groups ORDER BY 1, 2",
+    )
+    .fetch_all(&env.pool)
+    .await
+    .unwrap()
+}
+
+const PENDING_HINT: &str = "反映待ちの変更が関わる場合は、先に適用してください。";
+
+/// 書込みの能力が無い `modbus-ro`（番地の書き方は `modbus-tcp` と同じ）を足したドライバ。
+fn drivers_with_read_only_twin() -> crate::broker_glue::HubDrivers {
+    use crate::test_support::FakePlcDriver;
+    let mut registry = banto_driver_api::DriverRegistry::new();
+    for driver in [
+        FakePlcDriver::new("modbus-tcp"),
+        FakePlcDriver::new("slmp"),
+        FakePlcDriver::with_grammar("modbus-ro", "modbus-tcp").read_only(),
+    ] {
+        registry
+            .register(banto_driver_api::DriverEntry::session(std::sync::Arc::new(
+                driver,
+            )))
+            .unwrap();
+    }
+    crate::host_provided::register_host_provided(&mut registry).unwrap();
+    crate::broker_glue::HubDrivers::new(std::sync::Arc::new(registry))
+}
+
+/// 受入 14: 書けない生存信号が生まれる変更は、反映待ちに積む前に断り、何も残さない。
+/// 生存信号の理由でない変更は、当てられないものも積む。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acceptance_14_an_unwritable_heartbeat_is_refused_before_it_is_queued() {
+    let env = test_env_with_drivers(drivers_with_read_only_twin()).await;
+    let (fast, slow, slow_path) = two_groups(&env).await;
+    assert_eq!(switch(&env, &slow_path, false).await.0, StatusCode::OK);
+    let post =
+        async |path: &str, body: Value| admin_post(&env.router, path, &env.admin_token, body).await;
+    let put =
+        async |path: &str, body: Value| admin_put(&env.router, path, &env.admin_token, body).await;
+    let connection = |name: &str, protocol: &str| {
+        json!({"name": name, "protocol": protocol,
+            "settings": {"host": "127.0.0.1", "port": 1}})
+    };
+    let (status, body) = post("/api/tags", payload("alive", fast, "40009", "heartbeat")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let alive_id = body["id"].as_i64().unwrap();
+    let alive = format!("/api/tags/{alive_id}");
+    let (status, body) = post("/api/plc-connections", connection("ro", "modbus-ro")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let read_only = body["id"].as_i64().unwrap();
+    let line1: i64 =
+        sqlx::query_scalar("SELECT plc_connection_id FROM collection_groups WHERE id = ?")
+            .bind(fast)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    let temp = tag_id(&env, "temp01").await;
+    start(&env).await;
+    let before = (
+        tag_rows(&env).await,
+        owner_rows(&env).await,
+        env.manager.configured_revision(),
+    );
+
+    let mut moved = payload("alive", slow, "40009", "heartbeat");
+    moved["id"] = json!(alive_id);
+    let mut renamed = payload("renamed", fast, "40001", "normal");
+    renamed["id"] = json!(temp);
+    let created = payload("hb", slow, "40010", "heartbeat");
+    for (is_put, path, body, name) in [
+        (
+            true,
+            alive.clone(),
+            payload("alive", fast, "30009", "heartbeat"),
+            "line1.fast.alive",
+        ),
+        (
+            true,
+            alive.clone(),
+            payload("alive", slow, "40009", "heartbeat"),
+            "line2.slow.alive",
+        ),
+        (false, "/api/tags".into(), created.clone(), "line2.slow.hb"),
+        (
+            false,
+            "/api/tags/batch".into(),
+            json!({"dryRun": false,
+                "tags": [payload("ok", fast, "40011", "normal"), created.clone()]}),
+            "line2.slow.hb",
+        ),
+        (
+            false,
+            "/api/tags/batch-update".into(),
+            json!({"dryRun": false, "tags": [renamed, moved]}),
+            "line2.slow.alive",
+        ),
+        (
+            true,
+            format!("/api/plc-connections/{line1}"),
+            connection("line1", "modbus-ro"),
+            "line1.fast.alive",
+        ),
+        (
+            true,
+            format!("/api/collection-groups/{fast}"),
+            json!({"name": "fast", "plcConnectionId": read_only, "periodMs": 100,
+                "enabled": true, "querySql": null}),
+            "ro.fast.alive",
+        ),
+    ] {
+        let (status, reply) = if is_put {
+            put(&path, body).await
+        } else {
+            post(&path, body).await
+        };
+        refused(status, &reply, name);
+        assert!(!reply.to_string().contains(PENDING_HINT), "{reply}");
+        assert_eq!(queued_count(&env).await, 0, "{path}");
+    }
+    let after = (
+        tag_rows(&env).await,
+        owner_rows(&env).await,
+        env.manager.configured_revision(),
+    );
+    assert_eq!(after, before);
+
+    // 関係ない変更と、ほかの理由（名前の重複・版の食い違い）で今は当てられない変更は積む。
+    let mut stale = payload("temp01", fast, "40001", "normal");
+    stale["expectedRevision"] = json!(999);
+    for (is_put, path, body) in [
+        (
+            false,
+            "/api/tags".into(),
+            payload("fine", fast, "40012", "heartbeat"),
+        ),
+        (
+            false,
+            "/api/tags".into(),
+            payload("alive", fast, "40013", "normal"),
+        ),
+        (true, format!("/api/tags/{temp}"), stale),
+    ] {
+        let (status, reply) = if is_put {
+            put(&path, body).await
+        } else {
+            post(&path, body).await
+        };
+        assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    }
+    assert_eq!(queued_count(&env).await, 3);
+    assert_eq!(tag_rows(&env).await, before.0);
+
+    // 反映待ちがあるときだけ、先に適用する案内を付ける（取り消した変更は数えない）。
+    let (status, reply) = post("/api/tags", created.clone()).await;
+    refused(status, &reply, "line2.slow.hb");
+    assert!(reply.to_string().contains(PENDING_HINT), "{reply}");
+    let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM pending_changes")
+        .fetch_all(&env.pool)
+        .await
+        .unwrap();
+    for id in ids {
+        let (status, reply) = post(&format!("/api/pending-changes/{id}/cancel"), json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+    }
+    let (status, reply) = post("/api/tags", created).await;
+    refused(status, &reply, "line2.slow.hb");
+    assert!(!reply.to_string().contains(PENDING_HINT), "{reply}");
+    env.manager.shutdown().await;
+}
+
+/// 積む前の検査: 前から書けない生存信号に関わる変更は積める。検査で DB を読めないときは積まない。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acceptance_14_queueing_keeps_old_unwritable_heartbeats_and_stops_on_a_db_error() {
+    let env = test_env().await;
+    let (_, slow, slow_path) = two_groups(&env).await;
+    assert_eq!(switch(&env, &slow_path, false).await.0, StatusCode::OK);
+    sqlx::raw_sql("UPDATE tags SET write_kind = 'heartbeat', writable = 1 WHERE name = 'press01'")
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let press = format!("/api/tags/{}", tag_id(&env, "press01").await);
+    start(&env).await;
+    let rename = async || {
+        admin_put(
+            &env.router,
+            &press,
+            &env.admin_token,
+            payload("press02", slow, "40001", "heartbeat"),
+        )
+        .await
+    };
+    let (status, reply) = rename().await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+
+    let table = async |from: &str, to: &str| {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "ALTER TABLE {from} RENAME TO {to}"
+        )))
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    };
+    table("tags", "tags_away").await;
+    let (status, reply) = rename().await;
+    table("tags_away", "tags").await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{reply}");
+    assert_eq!(queued_count(&env).await, 1);
+    env.manager.shutdown().await;
+}
+
+/// 受入 14: 反映待ちは、適用する時の構成でもう一度確かめる。積んだ後にグループをオフにすると
+/// 断られ、理由にタグ名が出て一覧に残る。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn acceptance_14_a_queued_heartbeat_is_checked_again_when_applied() {
     let env = test_env().await;
     let (_, slow, slow_path) = two_groups(&env).await;
     start(&env).await;
     let before = tag_rows(&env).await;
-    let queue = async |name: &str, address: &str| {
-        let (status, body) = admin_post(
-            &env.router,
-            "/api/tags",
-            &env.admin_token,
-            payload(name, slow, address, "heartbeat"),
-        )
-        .await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-        body["pending"]["id"].as_i64().unwrap()
-    };
-    let queued_on = queue("hb", "40010").await;
+    let (status, body) = admin_post(
+        &env.router,
+        "/api/tags",
+        &env.admin_token,
+        payload("hb", slow, "40010", "heartbeat"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let pending = body["pending"]["id"].as_i64().unwrap();
     assert_eq!(switch(&env, &slow_path, false).await.0, StatusCode::OK);
-    let queued_off = queue("hb2", "40011").await;
-    for (pending, name) in [(queued_on, "line2.slow.hb"), (queued_off, "line2.slow.hb2")] {
-        let (status, body) = admin_post(
-            &env.router,
-            &format!("/api/pending-changes/{pending}/apply"),
-            &env.admin_token,
-            json!({}),
-        )
-        .await;
-        refused(status, &body, name);
-        assert_eq!(tag_rows(&env).await, before);
-        let (state, reason): (String, String) =
-            sqlx::query_as("SELECT state, failure_reason FROM pending_changes WHERE id = ?")
-                .bind(pending)
-                .fetch_one(&env.pool)
-                .await
-                .unwrap();
-        assert_eq!(state, "failed");
-        assert!(reason.contains(name), "{reason}");
-    }
+    let (status, body) = admin_post(
+        &env.router,
+        &format!("/api/pending-changes/{pending}/apply"),
+        &env.admin_token,
+        json!({}),
+    )
+    .await;
+    refused(status, &body, "line2.slow.hb");
+    assert_eq!(tag_rows(&env).await, before);
+    let (state, reason): (String, String) =
+        sqlx::query_as("SELECT state, failure_reason FROM pending_changes WHERE id = ?")
+            .bind(pending)
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    assert_eq!(state, "failed");
+    assert!(reason.contains("line2.slow.hb"), "{reason}");
     env.manager.shutdown().await;
 }
 

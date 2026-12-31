@@ -93,6 +93,7 @@
 		validateQuerySql,
 		type CollectionGroupFormState
 	} from '#lib/banto/collectionGroupForm.js';
+	import { unboundErrorMessages } from '#lib/banto/plcConnectionForm.js';
 	import {
 		WRITE_PERMISSION_LABEL,
 		writePermissionStateLabel
@@ -534,6 +535,18 @@
 	}
 </script>
 
+{#snippet saveErrors()}
+	{@const shown = [
+		'name',
+		'plcConnectionId',
+		'periodMs',
+		...(selectedIsDbSource ? ['querySql'] : [])
+	]}
+	{#each unboundErrorMessages(errors, shown) as message (message)}
+		<p class="err" role="alert">{message}</p>
+	{/each}
+{/snippet}
+
 {#snippet nameField()}
 	<label class="field">
 		名前
@@ -664,6 +677,8 @@
 			{@render confirmSummary()}
 		{/if}
 
+		{@render saveErrors()}
+
 		<div class="wizard-actions">
 			{#if step > 1}
 				<button type="button" class="secondary" onclick={goBack} disabled={saving}>戻る</button>
@@ -703,6 +718,7 @@
 	{@render nameField()}
 	{@render destinationFields()}
 	{#if !readOnly}
+		{@render saveErrors()}
 		<div class="actions">
 			<button type="button" onclick={handleSave} disabled={saving || deleting}>保存</button>
 			<button type="button" class="danger" onclick={handleDelete} disabled={saving || deleting}>
