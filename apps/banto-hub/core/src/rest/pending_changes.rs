@@ -8,18 +8,19 @@
 
 use super::{
     broadcast, commit_catalog_and_notify, default_payload_enabled, get, group_change_base, json,
-    middleware, new_unwritable_heartbeats_message, post, preflight_api_error,
+    middleware, new_unwritable_heartbeats_message, newly_writable, post, preflight_api_error,
     preflight_transaction, record_as, record_write, redact_pending_change_for_response,
     registry_before, reject_delete_if_referenced_by_sink_group, remove_tag_from_all_sink_groups,
-    require_session, require_session_role, storage_api_error, ApiError, Arc, AsyncMutex,
-    AuditActor, AuditLogService, AuthGate, AuthState, BantoError, BatchTagDeleteOutcome,
-    BatchTagOutcome, BatchTagUpdateOutcome, CollectionController, CollectionGroupPayload,
-    CollectionGroupService, CollectorManager, Deserialize, Extension, FieldError, IntoResponse,
-    Json, OperationKind, Path, PendingChange, PendingChangesService, PlcConnectionPayload,
-    PlcConnectionResponse, PlcConnectionService, Query, RegistryBefore, RegistryQueue,
-    RegistrySnapshot, Response, Role, Router, Serialize, ServerEvent, SessionRoleGuard, State,
-    StatusCode, TagBatchUpdatePayload, TagInput, TagPayload, TagService, TagUpdateError,
-    LIVE_APPLY_RECOVERY_HINT, OLD_QUEUED_CHANGE_MESSAGE, QUEUED_GROUP_FORM, QUEUED_TAG_FORM,
+    require_session, require_session_role, storage_api_error, write_confirmation_conflict,
+    ApiError, Arc, AsyncMutex, AuditActor, AuditLogService, AuthGate, AuthState, BantoError,
+    BatchTagDeleteOutcome, BatchTagOutcome, BatchTagUpdateOutcome, CollectionController,
+    CollectionGroupPayload, CollectionGroupService, CollectorManager, Deserialize, Extension,
+    FieldError, IntoResponse, Json, OperationKind, Path, PendingChange, PendingChangesService,
+    PlcConnectionPayload, PlcConnectionResponse, PlcConnectionService, Query, RegistryBefore,
+    RegistryQueue, RegistrySnapshot, Response, Role, Router, Serialize, ServerEvent,
+    SessionRoleGuard, State, StatusCode, TagBatchUpdatePayload, TagInput, TagPayload, TagService,
+    TagUpdateError, LIVE_APPLY_RECOVERY_HINT, OLD_QUEUED_CHANGE_MESSAGE, QUEUED_GROUP_FORM,
+    QUEUED_TAG_FORM,
 };
 
 #[derive(Clone)]
@@ -174,10 +175,15 @@ enum PendingApplyError {
     Conflict {
         resource: &'static str,
     },
+    /// 積んだときの確認の値（`expectedWritePermission`）が、適用の時の構成と合わない
+    /// （docs/simple-tag-setup-design.md §4.5）。何も適用しない。
+    Unconfirmed,
     /// 前の版の形のグループ・タグの変更（[`QUEUED_GROUP_FORM`]・[`QUEUED_TAG_FORM`]）。
     /// 何も適用しない。
     OldForm,
 }
+
+const UNCONFIRMED_MESSAGE: &str = "この変更で書けるようになるタグか、公開の設定が、未適用キュー登録後に変わりました。この提案を破棄し、最新の内容を確認してから再作成してください。";
 
 impl From<ApiError> for PendingApplyError {
     fn from(value: ApiError) -> Self {
@@ -242,6 +248,7 @@ impl PendingApplyError {
                 )
             }
             Self::Conflict { resource } => pending_apply_conflict_message(resource),
+            Self::Unconfirmed => UNCONFIRMED_MESSAGE.to_string(),
             Self::OldForm => OLD_QUEUED_CHANGE_MESSAGE.to_string(),
         }
     }
@@ -267,6 +274,14 @@ impl IntoResponse for PendingApplyError {
                     "error": "pending_apply_conflict",
                     "resource": resource,
                     "message": pending_apply_conflict_message(resource),
+                })),
+            )
+                .into_response(),
+            Self::Unconfirmed => (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": "pending_apply_unconfirmed",
+                    "message": UNCONFIRMED_MESSAGE,
                 })),
             )
                 .into_response(),
@@ -760,9 +775,33 @@ async fn apply_queued_change(
     })
 }
 
-/// 積む前の検査（docs/simple-tag-setup-design.md §4.5）: 書けない生存信号が新しく生まれる変更は
-/// 積まずに断る。**保存済みの設定**に仮に当てて確かめ、どの戻り方でも rollback する。適用の時には
-/// [`preflight_transaction`] がもう一度確かめる（積んだ後に設定が変わりうる）。
+/// 積む変更に確認の値（`expectedWritePermission`）があれば、当てた後の構成と合うか。無い変更
+/// （確認の値を送らない利用者・MCP・前の版が積んだもの）は見ない。
+async fn still_confirmed(
+    tx: &mut sqlx::SqliteConnection,
+    before: &RegistryBefore,
+    after: &RegistrySnapshot,
+    payload: &serde_json::Value,
+) -> Result<bool, ApiError> {
+    let Some(expected) = payload.get("expectedWritePermission") else {
+        return Ok(true);
+    };
+    let now = newly_writable(tx, before, after).await?;
+    Ok(expected.as_str() == Some(now.confirmation.as_str()))
+}
+
+/// 積む前の検査で断る理由。
+enum QueueRefusal {
+    /// 書けない生存信号が新しく生まれる。中身は理由の文。
+    Heartbeat(String),
+    /// 確認の値が今の構成と合わない。
+    Unconfirmed,
+}
+
+/// 積む前の検査（docs/simple-tag-setup-design.md §4.5）: 書けない生存信号が新しく生まれる変更と、
+/// 確認の値（[`still_confirmed`]）が合わない変更は、積まずに断る。
+/// **保存済みの設定**に仮に当てて確かめ、どの戻り方でも rollback する。適用の時には
+/// [`execute_pending_apply`] がもう一度確かめる（積んだ後に設定が変わりうる）。
 ///
 /// ほかの理由（名前の重複・版の食い違い・項目の誤りなど）で当てられない変更は断らない: 先に
 /// 積んだ変更（同じ名前のタグの削除など）を適用すれば通るものがあり、適用の時に理由が出る。
@@ -784,8 +823,13 @@ pub(super) async fn check_before_queue(
         .map_err(storage_api_error)?;
     let refused = refusal_if_applied(services, &mut tx, source, payload).await;
     let rolled_back = tx.rollback().await;
-    let Some(mut message) = refused? else {
-        return rolled_back.map_err(storage_api_error);
+    let refused = refused?;
+    // 戻せなかったら、断る理由があっても DB の失敗として返す。
+    rolled_back.map_err(storage_api_error)?;
+    let mut message = match refused {
+        None => return Ok(()),
+        Some(QueueRefusal::Unconfirmed) => return Err(write_confirmation_conflict()),
+        Some(QueueRefusal::Heartbeat(message)) => message,
     };
     // 先に積んだ変更は検査に含めないので、それを適用すれば通ることがある。
     if services.pending_changes.has_pending().await? {
@@ -794,13 +838,13 @@ pub(super) async fn check_before_queue(
     Err(preflight_api_error(message))
 }
 
-/// [`check_before_queue`] の transaction の中身。断る理由の文を返す。
+/// [`check_before_queue`] の transaction の中身。断る理由を返す。
 async fn refusal_if_applied(
     services: &RegistryQueue<'_>,
     tx: &mut sqlx::SqliteConnection,
     source: &str,
     payload: &serde_json::Value,
-) -> Result<Option<String>, ApiError> {
+) -> Result<Option<QueueRefusal>, ApiError> {
     let storage = |err: banto_collect::CollectError| ApiError(BantoError::Storage(err.to_string()));
     let before = RegistryBefore(
         RegistrySnapshot::load_connection(tx)
@@ -822,7 +866,11 @@ async fn refusal_if_applied(
     let after = RegistrySnapshot::load_connection(tx)
         .await
         .map_err(storage)?;
-    Ok(new_unwritable_heartbeats_message(&before, &after))
+    if let Some(message) = new_unwritable_heartbeats_message(&before, &after) {
+        return Ok(Some(QueueRefusal::Heartbeat(message)));
+    }
+    let confirmed = still_confirmed(tx, &before, &after, payload).await?;
+    Ok((!confirmed).then_some(QueueRefusal::Unconfirmed))
 }
 
 /// #341（2026-09-14 オーナー回答「明示適用も無停止」）: かつてここには
@@ -866,13 +914,24 @@ async fn execute_pending_apply(
     // catalog へ反映するのは `CollectionController::commit_catalog_and_apply_live`
     // が transition ロックの下で読み直す最新の snapshot（同 fn の doc
     // comment「古い snapshot の窓」節）。
-    let _preflighted = match preflight_transaction(&mut tx, &registry_before).await {
+    let preflighted = match preflight_transaction(&mut tx, &registry_before).await {
         Ok(snapshot) => snapshot,
         Err(err) => {
             let _ = tx.rollback().await;
             return Err(PendingApplyError::Api(err));
         }
     };
+    // 積んだ後に、書けるようになるタグ・公開の設定が変わりうる。
+    let refused =
+        match still_confirmed(&mut tx, &registry_before, &preflighted, &pending.payload).await {
+            Ok(true) => None,
+            Ok(false) => Some(PendingApplyError::Unconfirmed),
+            Err(err) => Some(PendingApplyError::Api(err)),
+        };
+    if let Some(err) = refused {
+        let _ = tx.rollback().await;
+        return Err(err);
+    }
 
     if let Err(err) = tx.commit().await {
         return Err(PendingApplyError::Api(storage_api_error(err)));
@@ -1017,9 +1076,9 @@ async fn pending_changes_apply(
             // 409 + conflict body を返す。`failure_reason` は既に
             // `mark_failed` で DB へ記録済みなので、`GET
             // /api/pending-changes/{id}` から後追いで確認できる。
-            err @ (PendingApplyError::Conflict { .. } | PendingApplyError::OldForm) => {
-                err.into_response()
-            }
+            err @ (PendingApplyError::Conflict { .. }
+            | PendingApplyError::Unconfirmed
+            | PendingApplyError::OldForm) => err.into_response(),
             // #341: 上の分岐で早期 return 済み。
             PendingApplyError::LiveApplyFailed(_) => unreachable!(),
         };

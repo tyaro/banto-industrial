@@ -321,3 +321,162 @@ async fn a_tag_list_is_read_in_one_generation_of_tags_and_groups() {
     );
     pool.close().await;
 }
+
+/// 設計 §4.5: 新しく書けるようになるのは、新しい書けるタグ、変更の前に同じ ID で書けなかった
+/// タグ、書込みの経路が増えるグループへ移ったタグだけ。2 番のグループだけが不許可で、書込みの
+/// 経路は [`ROUTES`]。
+#[test]
+fn only_tags_that_were_not_writable_before_are_newly_writable() {
+    /// グループの ID と、公開中の書込みの経路。
+    const ROUTES: [(i64, &[&str]); 6] = [
+        (1, &["rest"]),
+        (2, &["rest"]),
+        (3, &[]),
+        (4, &["rest", "mcp"]),
+        (5, &["rest"]),
+        (6, &["mcp"]),
+    ];
+    let routes = |id: i64| ROUTES.iter().find(|(group, _)| *group == id).unwrap().1;
+    let gains_route = |old: i64, new: i64| {
+        assert_ne!(old, new, "同じグループの変更では尋ねない");
+        routes(new).iter().any(|route| !routes(old).contains(route))
+    };
+    let registry = test_drivers().registry;
+    let at = |id: i64, group: i64, address: &str, stored: bool| Tag {
+        id,
+        name: format!("t{id}"),
+        collection_group_id: group,
+        ..tag("plc", address, "i16", stored)
+    };
+    let snapshot = |tags: Vec<Tag>| RegistrySnapshot {
+        connections: vec![plc_conn(1, "modbus-tcp", 1)],
+        groups: ROUTES
+            .iter()
+            .map(|(id, _)| CollectionGroup {
+                id: *id,
+                name: format!("g{id}"),
+                ..group(*id != 2)
+            })
+            .collect(),
+        tags,
+        ..RegistrySnapshot::default()
+    };
+    let renamed = Tag {
+        name: "renamed".into(),
+        ..at(1, 1, "40001", true)
+    };
+    for (case, before, after, expected) in [
+        ("追加", None, at(1, 1, "40001", true), Some(true)),
+        (
+            "書けないグループへの追加",
+            None,
+            at(1, 2, "40001", true),
+            None,
+        ),
+        (
+            "読み取り専用の番地の追加",
+            None,
+            at(1, 1, "30001", true),
+            None,
+        ),
+        (
+            "不許可から許可のグループへの移動",
+            Some(at(1, 2, "40001", true)),
+            at(1, 1, "40001", true),
+            Some(false),
+        ),
+        (
+            "読み取り専用から書ける番地",
+            Some(at(1, 1, "30001", true)),
+            at(1, 1, "40001", true),
+            Some(false),
+        ),
+        (
+            "印のあるタグの移動",
+            Some(at(1, 2, "40001", false)),
+            at(1, 1, "40001", false),
+            None,
+        ),
+        (
+            "書けるタグの改名",
+            Some(at(1, 1, "40001", true)),
+            renamed,
+            None,
+        ),
+        (
+            "変更なし",
+            Some(at(1, 1, "40001", true)),
+            at(1, 1, "40001", true),
+            None,
+        ),
+        (
+            "書けるタグの番地",
+            Some(at(1, 1, "40001", true)),
+            at(1, 1, "40002", true),
+            None,
+        ),
+        (
+            "書けるタグの移動: 経路なし→REST",
+            Some(at(1, 3, "40001", true)),
+            at(1, 1, "40001", true),
+            Some(false),
+        ),
+        (
+            "書けるタグの移動: REST→REST+MCP",
+            Some(at(1, 1, "40001", true)),
+            at(1, 4, "40001", true),
+            Some(false),
+        ),
+        (
+            "書けるタグの移動: 数は同じで REST→MCP",
+            Some(at(1, 1, "40001", true)),
+            at(1, 6, "40001", true),
+            Some(false),
+        ),
+        (
+            "書けるタグの移動: 同じ経路",
+            Some(at(1, 1, "40001", true)),
+            at(1, 5, "40001", true),
+            None,
+        ),
+        (
+            "書けるタグの移動: REST+MCP→REST",
+            Some(at(1, 4, "40001", true)),
+            at(1, 1, "40001", true),
+            None,
+        ),
+        (
+            "書けるタグの移動: REST→経路なし",
+            Some(at(1, 1, "40001", true)),
+            at(1, 3, "40001", true),
+            None,
+        ),
+        (
+            "経路の増える、書けない番地への移動",
+            Some(at(1, 3, "40001", true)),
+            at(1, 1, "30001", true),
+            None,
+        ),
+    ] {
+        let before = snapshot(before.into_iter().collect());
+        let after = snapshot(vec![after]);
+        let newly = newly_writable_tags(&registry, &before, &after, gains_route);
+        let created: Vec<bool> = newly.iter().map(|row| row.created).collect();
+        assert_eq!(created, Vec::from_iter(expected), "{case}");
+    }
+
+    // グループの許可や接続のドライバだけが変わっても、行の変わらないタグを数える。
+    let before = snapshot(vec![at(1, 2, "40001", true), at(2, 1, "40002", true)]);
+    let mut after = before.clone();
+    after.groups[1].writable = true;
+    let ids = |before: &RegistrySnapshot, after: &RegistrySnapshot| -> Vec<i64> {
+        newly_writable_tags(&registry, before, after, gains_route)
+            .iter()
+            .map(|row| row.tag.id)
+            .collect()
+    };
+    assert_eq!(ids(&before, &after), [1]);
+    let mut no_driver = after.clone();
+    no_driver.connections[0].protocol = "no-driver".into();
+    assert_eq!(ids(&no_driver, &after), [1, 2]);
+}

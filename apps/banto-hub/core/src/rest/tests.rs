@@ -25,6 +25,7 @@ mod ingest_ws;
 mod key_upgrade;
 mod local_admin;
 mod log_feed;
+mod newly_writable;
 mod opcua_certificates;
 mod opcua_connections;
 mod opcua_keys;

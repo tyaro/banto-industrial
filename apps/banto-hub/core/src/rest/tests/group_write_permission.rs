@@ -47,7 +47,7 @@ async fn clear(
     send(env, request, token, expected, json!({ "tagIds": ids })).await
 }
 
-async fn send(
+pub(super) async fn send(
     env: &TestEnv,
     request: axum::http::request::Builder,
     token: &str,
@@ -80,7 +80,7 @@ async fn show(env: &TestEnv, path: &str) -> Value {
     body
 }
 
-async fn switch(env: &TestEnv, path: &str, writable: bool) -> (StatusCode, Value) {
+pub(super) async fn switch(env: &TestEnv, path: &str, writable: bool) -> (StatusCode, Value) {
     let shown = show(env, path).await;
     put(
         env,
@@ -545,7 +545,7 @@ async fn an_update_racing_with_the_switch_never_restores_the_permission() {
     }
 }
 
-async fn start(env: &TestEnv) {
+pub(super) async fn start(env: &TestEnv) {
     let (status, body) = admin_post(
         &env.router,
         "/api/collection/start",
@@ -747,7 +747,7 @@ async fn a_group_delete_queued_by_the_previous_version_still_applies() {
 }
 
 /// `line1.fast`（許可）と `line2.slow` の ID。`slow` は呼び手がオフにする。
-async fn two_groups(env: &TestEnv) -> (i64, i64, String) {
+pub(super) async fn two_groups(env: &TestEnv) -> (i64, i64, String) {
     let (fast, _) = group(env).await;
     let slow = env
         .manager
@@ -764,7 +764,7 @@ async fn two_groups(env: &TestEnv) -> (i64, i64, String) {
 }
 
 /// タグの全部の行。断った変更が何も保存していないことを比べる。
-async fn tag_rows(env: &TestEnv) -> Vec<(i64, String, i64, String, String, i64)> {
+pub(super) async fn tag_rows(env: &TestEnv) -> Vec<(i64, String, i64, String, String, i64)> {
     sqlx::query_as(
         "SELECT id, name, collection_group_id, address, write_kind, revision
          FROM tags ORDER BY id",
@@ -774,12 +774,12 @@ async fn tag_rows(env: &TestEnv) -> Vec<(i64, String, i64, String, String, i64)>
     .unwrap()
 }
 
-fn payload(name: &str, group: i64, address: &str, write_kind: &str) -> Value {
+pub(super) fn payload(name: &str, group: i64, address: &str, write_kind: &str) -> Value {
     json!({"name": name, "collectionGroupId": group, "address": address, "dataType": "u16",
         "writeKind": write_kind})
 }
 
-async fn tag_id(env: &TestEnv, name: &str) -> i64 {
+pub(super) async fn tag_id(env: &TestEnv, name: &str) -> i64 {
     sqlx::query_scalar("SELECT id FROM tags WHERE name = ?")
         .bind(name)
         .fetch_one(&env.pool)
@@ -896,7 +896,7 @@ async fn acceptance_14_an_already_unwritable_heartbeat_does_not_block_other_edit
 }
 
 /// 反映待ちの件数（状態を問わない）。
-async fn queued_count(env: &TestEnv) -> i64 {
+pub(super) async fn queued_count(env: &TestEnv) -> i64 {
     sqlx::query_scalar("SELECT count(*) FROM pending_changes")
         .fetch_one(&env.pool)
         .await

@@ -10,6 +10,7 @@
 use banto_core::{SortDirection, SortState};
 use banto_tags::{offset_tag_address, parse_tag_address, AddressProbe, OffsetUnit};
 
+use crate::hub::group_write::NewlyWritable;
 use crate::write_permission::{
     read_tag_list, read_tag_response, tag_response, tag_responses, TagResponse,
 };
@@ -29,7 +30,8 @@ use super::plc_connections::{
     plc_connections_test, plc_connections_test_saved, plc_connections_update,
 };
 use super::{
-    broadcast, commit_catalog_and_notify, get, json, middleware, post, preflight_transaction,
+    broadcast, commit_catalog_and_notify, expected_write_permission, get, json, middleware,
+    newly_writable, post, preflight_confirmed, preflight_transaction,
     queue_pending_registry_change, record_write, registry_before, registry_change_should_queue,
     remove_tag_from_all_sink_groups, require_editor, require_session, storage_api_error,
     tags_expression_check, tags_expression_functions, ApiError, Arc, AuditActor, AuditLogService,
@@ -203,6 +205,16 @@ impl TagPayload {
 /// 省略の `null`）の意味が版によって違い、欄の有無でも見分けられないので適用しない
 /// （docs/simple-tag-setup-design.md §4.4）。
 pub(crate) const QUEUED_TAG_FORM: i64 = 2;
+
+/// [`queued_tag_change`] に、確認の値のヘッダがあれば `expectedWritePermission` として足す。
+/// 積む前の検査と適用の両方が照合する（docs/simple-tag-setup-design.md §4.5）。
+fn confirmed_tag_change(fields: serde_json::Value, headers: &HeaderMap) -> serde_json::Value {
+    let mut fields = queued_tag_change(fields);
+    if let Some(expected) = expected_write_permission(headers) {
+        fields["expectedWritePermission"] = json!(expected);
+    }
+    fields
+}
 
 /// 未適用キューに積むタグの作成・更新の本文（`fields` に [`QUEUED_TAG_FORM`] を足す）。
 pub(crate) fn queued_tag_change(mut fields: serde_json::Value) -> serde_json::Value {
@@ -562,7 +574,7 @@ async fn tags_create(
             &state,
             &headers,
             "tags.create",
-            queued_tag_change(json!({ "input": input })),
+            confirmed_tag_change(json!({ "input": input }), &headers),
             status,
         )
         .await;
@@ -593,7 +605,8 @@ async fn tags_create(
     // catalog へ反映するのは `CollectionController::commit_catalog_and_apply_live`
     // が transition ロックの下で読み直す最新の snapshot（同 fn の doc
     // comment「古い snapshot の窓」節）。
-    let snapshot = match preflight_transaction(&mut tx, &registry_before).await {
+    let expected = expected_write_permission(&headers);
+    let snapshot = match preflight_confirmed(&mut tx, &registry_before, expected.as_deref()).await {
         Ok(snapshot) => snapshot,
         Err(err) => {
             let _ = tx.rollback().await;
@@ -666,7 +679,7 @@ async fn tags_update(
             &state,
             &headers,
             "tags.update",
-            queued_tag_change(json!({ "id": id, "input": input })),
+            confirmed_tag_change(json!({ "id": id, "input": input }), &headers),
             status,
         )
         .await;
@@ -714,7 +727,8 @@ async fn tags_update(
     // catalog へ反映するのは `CollectionController::commit_catalog_and_apply_live`
     // が transition ロックの下で読み直す最新の snapshot（同 fn の doc
     // comment「古い snapshot の窓」節）。ここでは保存前検証と応答に使う。
-    let snapshot = match preflight_transaction(&mut tx, &registry_before).await {
+    let expected = expected_write_permission(&headers);
+    let snapshot = match preflight_confirmed(&mut tx, &registry_before, expected.as_deref()).await {
         Ok(snapshot) => snapshot,
         Err(err) => {
             let _ = tx.rollback().await;
@@ -893,6 +907,10 @@ struct BatchTagsResponse {
     /// タグ)。dry run では何も書き込まないので `None`。
     #[serde(skip_serializing_if = "Option::is_none")]
     tags: Option<Vec<TagResponse>>,
+    /// dry run が成功したときだけ: 新しくほかのアプリから書けるようになるタグと、保存のときに
+    /// 送り返す確認の値（docs/simple-tag-setup-design.md §4.5）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    newly_writable: Option<NewlyWritable>,
 }
 
 /// `POST /api/tags/batch` - T11-1。editor 以上、CSRF は `/api/tags/*` と
@@ -934,6 +952,7 @@ async fn tags_batch(
             count: 0,
             errors: field_errors_by_row,
             tags: None,
+            newly_writable: None,
         })
         .into_response());
     }
@@ -944,7 +963,7 @@ async fn tags_batch(
                 &state,
                 &headers,
                 "tags.batch_create",
-                queued_tag_change(json!({ "dryRun": false, "tags": body.tags })),
+                confirmed_tag_change(json!({ "dryRun": false, "tags": body.tags }), &headers),
                 status,
             )
             .await;
@@ -961,6 +980,7 @@ async fn tags_batch(
             count: 0,
             errors: Vec::new(),
             tags: (!dry_run).then(Vec::new),
+            newly_writable: dry_run.then(NewlyWritable::none),
         })
         .into_response());
     }
@@ -997,13 +1017,26 @@ async fn tags_batch(
                 count: 0,
                 errors: errors.into_iter().map(Into::into).collect(),
                 tags: None,
+                newly_writable: None,
             })
             .into_response())
         }
         BatchTagOutcome::Valid { count, tags } => {
             // #341 レビュー対応: 上記と同じ - preflight 専用。
-            let snapshot = match preflight_transaction(&mut tx, &registry_before).await {
-                Ok(snapshot) => snapshot,
+            let expected = expected_write_permission(&headers).filter(|_| !dry_run);
+            let checked = async {
+                let snapshot =
+                    preflight_confirmed(&mut tx, &registry_before, expected.as_deref()).await?;
+                let newly = if dry_run {
+                    Some(newly_writable(&mut tx, &registry_before, &snapshot).await?)
+                } else {
+                    None
+                };
+                Ok::<_, ApiError>((snapshot, newly))
+            }
+            .await;
+            let (snapshot, newly_writable) = match checked {
+                Ok(checked) => checked,
                 Err(err) => {
                     let _ = tx.rollback().await;
                     return Err(err.into());
@@ -1040,6 +1073,7 @@ async fn tags_batch(
                         tags,
                     )
                 }),
+                newly_writable,
             })
             .into_response())
         }
@@ -1117,6 +1151,10 @@ struct BatchTagsUpdateResponse {
     /// `ok: true && dry_run: false` のときだけ `Some`(実際に更新されたタグ)。
     #[serde(skip_serializing_if = "Option::is_none")]
     tags: Option<Vec<TagResponse>>,
+    /// dry run が成功したときだけ: 新しくほかのアプリから書けるようになるタグと、保存のときに
+    /// 送り返す確認の値（docs/simple-tag-setup-design.md §4.5）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    newly_writable: Option<NewlyWritable>,
 }
 
 /// `POST /api/tags/batch-update` - T18-3b（bulk tag operations）。editor
@@ -1163,6 +1201,7 @@ async fn tags_batch_update(
             count: 0,
             errors: field_errors_by_row,
             tags: None,
+            newly_writable: None,
         })
         .into_response());
     }
@@ -1173,7 +1212,7 @@ async fn tags_batch_update(
                 &state,
                 &headers,
                 "tags.batch_update",
-                queued_tag_change(json!({ "dryRun": false, "tags": body.tags })),
+                confirmed_tag_change(json!({ "dryRun": false, "tags": body.tags }), &headers),
                 status,
             )
             .await;
@@ -1190,6 +1229,7 @@ async fn tags_batch_update(
             count: 0,
             errors: Vec::new(),
             tags: (!dry_run).then(Vec::new),
+            newly_writable: dry_run.then(NewlyWritable::none),
         })
         .into_response());
     }
@@ -1226,13 +1266,26 @@ async fn tags_batch_update(
                 count: 0,
                 errors: errors.into_iter().map(Into::into).collect(),
                 tags: None,
+                newly_writable: None,
             })
             .into_response())
         }
         BatchTagUpdateOutcome::Valid { count, tags } => {
             // #341 レビュー対応: 上記と同じ - preflight 専用。
-            let snapshot = match preflight_transaction(&mut tx, &registry_before).await {
-                Ok(snapshot) => snapshot,
+            let expected = expected_write_permission(&headers).filter(|_| !dry_run);
+            let checked = async {
+                let snapshot =
+                    preflight_confirmed(&mut tx, &registry_before, expected.as_deref()).await?;
+                let newly = if dry_run {
+                    Some(newly_writable(&mut tx, &registry_before, &snapshot).await?)
+                } else {
+                    None
+                };
+                Ok::<_, ApiError>((snapshot, newly))
+            }
+            .await;
+            let (snapshot, newly_writable) = match checked {
+                Ok(checked) => checked,
                 Err(err) => {
                     let _ = tx.rollback().await;
                     return Err(err.into());
@@ -1270,6 +1323,7 @@ async fn tags_batch_update(
                         tags,
                     )
                 }),
+                newly_writable,
             })
             .into_response())
         }

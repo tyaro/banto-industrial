@@ -302,6 +302,85 @@ fn unwritable_heartbeats(
         .collect()
 }
 
+/// 変更で新しくほかのアプリから書けるようになるタグと、変更の後の持ち主。
+pub(crate) struct NewlyWritableTag<'a> {
+    pub(crate) connection: &'a PlcConnection,
+    pub(crate) group: &'a CollectionGroup,
+    pub(crate) tag: &'a Tag,
+    /// 変更の前に同じ ID のタグが無い。
+    pub(crate) created: bool,
+}
+
+/// 変更の後に実効で書けるタグのうち、新しいタグ、変更の前に（同じ ID で）書けなかったもの、
+/// 書込みに使える公開中の経路が増えるグループへ移ったもの（設計 §4.5）。前から書けるタグでも、
+/// 公開を止めたグループから公開中のグループへ移せば、新しくほかのアプリから書ける。
+///
+/// `gains_route` は、前のグループの ID と後のグループの ID から、前に無い経路が後にあるかを
+/// 答える。グループが変わったタグにだけ尋ねる。結果は `after` のタグの順（ID の順）。
+/// 行・グループ・接続が前後で同じタグは番地を解釈しない。
+pub(crate) fn newly_writable_tags<'a>(
+    registry: &DriverRegistry,
+    before: &RegistrySnapshot,
+    after: &'a RegistrySnapshot,
+    gains_route: impl Fn(i64, i64) -> bool,
+) -> Vec<NewlyWritableTag<'a>> {
+    let old_owners = group_owners(before);
+    let owners = group_owners(after);
+    let unchanged_groups: HashSet<i64> = owners
+        .iter()
+        .filter(|(id, owner)| old_owners.get(*id) == Some(*owner))
+        .map(|(id, _)| *id)
+        .collect();
+    let old_tags: HashMap<i64, &Tag> = before.tags.iter().map(|t| (t.id, t)).collect();
+    let writable = |(conn, group): (&PlcConnection, &CollectionGroup), tag: &Tag| {
+        effective_writable(registry, conn, group, tag)
+    };
+    after
+        .tags
+        .iter()
+        .filter_map(|tag| {
+            let old = old_tags.get(&tag.id).copied();
+            if old == Some(tag) && unchanged_groups.contains(&tag.collection_group_id) {
+                return None;
+            }
+            let owner = *owners.get(&tag.collection_group_id)?;
+            let was_writable = || {
+                old.is_some_and(|old| {
+                    old_owners
+                        .get(&old.collection_group_id)
+                        .is_some_and(|owner| writable(*owner, old))
+                })
+            };
+            let moved_to_new_route = old.is_some_and(|old| {
+                old.collection_group_id != tag.collection_group_id
+                    && gains_route(old.collection_group_id, tag.collection_group_id)
+            });
+            (writable(owner, tag) && (moved_to_new_route || !was_writable())).then_some(
+                NewlyWritableTag {
+                    connection: owner.0,
+                    group: owner.1,
+                    tag,
+                    created: old.is_none(),
+                },
+            )
+        })
+        .collect()
+}
+
+/// グループの ID → 接続とグループの行。接続の無いグループは入れない。
+fn group_owners(snapshot: &RegistrySnapshot) -> HashMap<i64, (&PlcConnection, &CollectionGroup)> {
+    let connections: HashMap<i64, &PlcConnection> =
+        snapshot.connections.iter().map(|c| (c.id, c)).collect();
+    snapshot
+        .groups
+        .iter()
+        .filter_map(|group| {
+            let conn = *connections.get(&group.plc_connection_id)?;
+            Some((group.id, (conn, group)))
+        })
+        .collect()
+}
+
 /// 印の無いタグとして別の環境に作り直すと、書けるようになりうる理由。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]

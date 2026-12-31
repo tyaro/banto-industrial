@@ -227,6 +227,13 @@ pub(super) fn group_change_base(row: &banto_tags::CollectionGroup) -> serde_json
     base
 }
 
+/// 確認の値のヘッダ。無ければ `None`、読めない値は、どの確認とも合わない空の文字列。
+pub(super) fn expected_write_permission(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("x-banto-expected-write-permission")
+        .map(|value| value.to_str().unwrap_or_default().to_string())
+}
+
 /// 反映待ちに積む・当てるのに要るサービス。REST と MCP が自分の状態から作る。
 pub(crate) struct RegistryQueue<'a> {
     pub(crate) manager: &'a CollectorManager,
