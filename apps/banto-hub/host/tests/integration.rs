@@ -1066,8 +1066,7 @@ async fn creating_a_tag_with_writable_true_appears_writable_in_catalog() {
     .await;
     let group_id = group_json["id"].as_i64().unwrap();
 
-    // Explicit `"writable": true` - the opt-in this endpoint's `TagPayload`
-    // added in T2-3 (design §6 item 1/§10-2).
+    // 新しいタグには印が付かず、許可したグループ（作成の既定）の書ける番地は書ける。
     let (status, tag_json) = write_json(
         &app.router,
         "POST",
@@ -1078,7 +1077,6 @@ async fn creating_a_tag_with_writable_true_appears_writable_in_catalog() {
             "collectionGroupId": group_id,
             "address": "40001",
             "dataType": "i16",
-            "writable": true,
         }),
     )
     .await;

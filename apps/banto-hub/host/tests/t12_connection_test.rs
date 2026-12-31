@@ -2340,7 +2340,7 @@ async fn native_slmp_v_is_rejected_by_tag_rest_and_csv_style_batch() {
     let payload = |name: &str, address: &str| {
         json!({
             "name": name, "collectionGroupId": group.id, "address": address,
-            "dataType": "bit", "enabled": true, "writable": false
+            "dataType": "bit", "enabled": true
         })
     };
     let (status, body) = admin_write(

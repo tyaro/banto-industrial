@@ -401,18 +401,25 @@ impl Scene {
         assert_eq!(status, StatusCode::OK, "{name} {address}: {body:?}");
     }
 
-    /// `writable: false`（読み取り専用の印）でタグを登録し、タグの ID を返す。
+    /// タグを登録して読み取り専用の印を付け、タグの ID を返す。印は入力できないので DB で
+    /// 付ける（収集の開始が catalog に読み直す）。
     async fn add_read_only(&self, name: &str, address: &str, data_type: &str) -> i64 {
         let body = json!({
             "name": name, "collectionGroupId": self.group_id,
-            "address": address, "dataType": data_type, "enabled": true, "writable": false,
+            "address": address, "dataType": data_type, "enabled": true,
         });
         let (status, body) = rest_post(&self.app, "/api/tags", body).await;
         assert_eq!(status, StatusCode::OK, "{name} {address}: {body:?}");
-        body["id"].as_i64().expect("tag id")
+        let id = body["id"].as_i64().expect("tag id");
+        sqlx::query("UPDATE tags SET writable = 0 WHERE id = ?")
+            .bind(id)
+            .execute(&self.app.pool)
+            .await
+            .expect("set the read-only mark");
+        id
     }
 
-    /// `writable: true` でタグを登録し、タグの ID を返す（#1501 段 ③-b）。
+    /// 書けるタグを登録し、タグの ID を返す（#1501 段 ③-b）。
     async fn add_writable(
         &self,
         name: &str,
@@ -422,7 +429,7 @@ impl Scene {
     ) -> i64 {
         let mut body = json!({
             "name": name, "collectionGroupId": self.group_id,
-            "address": address, "dataType": data_type, "enabled": true, "writable": true,
+            "address": address, "dataType": data_type, "enabled": true,
         });
         if let Some(words) = string_length {
             body["stringLength"] = words.into();
@@ -1019,7 +1026,7 @@ async fn a_label_written_through_the_hub_reads_back_from_gx3sim() {
             "/api/tags",
             json!({
                 "name": name, "collectionGroupId": group["id"], "address": address,
-                "dataType": "i16", "enabled": true, "writable": true,
+                "dataType": "i16", "enabled": true,
             }),
         )
         .await;

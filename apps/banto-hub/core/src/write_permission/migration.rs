@@ -105,12 +105,17 @@ pub(crate) async fn run(
         "UPDATE pending_changes SET state = 'failed', failure_reason = ?1,
            updated_at = datetime('now')
          WHERE state IN ('pending', 'applying', 'failed')
-           AND source IN ('collection_groups.create', 'collection_groups.update')
-           AND CASE WHEN json_valid(payload) THEN json_extract(payload, '$.groupForm') END
-               IS NOT ?2",
+           AND ((source IN ('collection_groups.create', 'collection_groups.update')
+                 AND CASE WHEN json_valid(payload)
+                     THEN json_extract(payload, '$.groupForm') END IS NOT ?2)
+             OR (source IN ('tags.create', 'tags.update',
+                            'tags.batch_create', 'tags.batch_update')
+                 AND CASE WHEN json_valid(payload)
+                     THEN json_extract(payload, '$.tagForm') END IS NOT ?3))",
     )
-    .bind(crate::rest::OLD_GROUP_CHANGE_MESSAGE)
+    .bind(crate::rest::OLD_QUEUED_CHANGE_MESSAGE)
     .bind(crate::rest::QUEUED_GROUP_FORM)
+    .bind(crate::rest::QUEUED_TAG_FORM)
     .execute(&mut *tx)
     .await?
     .rows_affected();
@@ -130,7 +135,7 @@ pub(crate) async fn run(
     }
     if refused > 0 {
         crate::hub_log::log_line(&format!(
-            "banto-hub: 前の版で反映待ちにしたグループの変更 {refused} 件は適用できません。\
+            "banto-hub: 前の版で反映待ちにしたグループ・タグの変更 {refused} 件は適用できません。\
              取り消して、もう一度変更してください"
         ));
     }

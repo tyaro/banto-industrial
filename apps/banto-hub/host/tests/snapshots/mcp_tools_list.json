@@ -433,7 +433,7 @@
       "name": "delete_group"
     },
     {
-      "description": "指定した1タグの全フィールド(revision 含む)を返す(admin スコープ必須)。update_tag は全項目指定の PUT 置換のため、事前にこれで現在値を読んでから必要な項目だけ変更して送り返す read-modify-write に使う。副作用なし・監査対象外。list_tags(read スコープの一覧・サブセット)とは別物。",
+      "description": "指定した1タグの全フィールド(revision 含む)を返す(admin スコープ必須)。writable は実効の書込み可否(グループの許可・番地の種類・印で決まる)、readOnlyMark は「以前の設定で読み取り専用」の印。update_tag は全項目指定の PUT 置換のため、事前にこれで現在値を読んでから必要な項目だけ変更して送り返す read-modify-write に使う(writable・readOnlyMark は結果だけの欄なので送り返さない)。副作用なし・監査対象外。list_tags(read スコープの一覧・サブセット)とは別物。",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -450,7 +450,7 @@
       "name": "get_tag"
     },
     {
-      "description": "タグを新規作成する(admin スコープ必須)。しきい値(H/HH/L/LL)は Hub では持たない(記録計・SCADA の側の設定) - thresholdH などを値付きで送ると入力エラーになる。ロックダウン済みで収集中のときだけ直接反映せず、未適用キュー(pending queue)に保存する(ローカル管理中は収集中でも即時・無停止で反映する)。",
+      "description": "タグを新規作成する(admin スコープ必須)。しきい値(H/HH/L/LL)は Hub では持たない(記録計・SCADA の側の設定) - thresholdH などを値付きで送ると入力エラーになる。書込みの可否は指定できない(グループの書込みの許可と番地の種類で決まる。writable を送ると入力エラー。結果の writable が実効の可否)。ロックダウン済みで収集中のときだけ直接反映せず、未適用キュー(pending queue)に保存する(ローカル管理中は収集中でも即時・無停止で反映する)。",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -543,13 +543,6 @@
               "string",
               "null"
             ]
-          },
-          "writable": {
-            "description": "タグに保存する書込みの印。通常は省略する(書込みの可否はグループの許可と番地の種類で決まる)。false はこのタグを読み取り専用にする。省略(null)は印なし。",
-            "type": [
-              "boolean",
-              "null"
-            ]
           }
         },
         "required": [
@@ -563,7 +556,7 @@
       "name": "create_tag"
     },
     {
-      "description": "既存のタグを更新する(admin スコープ必須)。しきい値(H/HH/L/LL)は Hub では持たない(記録計・SCADA の側の設定)。更新は全項目指定が必須(PUT 置換。省略項目は既定値で上書きされるため許可しない。writable だけは省略でき、今の値を保つ) - get_tag で現在値を取得してから項目を送り返すこと。expectedRevision を付けると楽観ロックになり、他者が先に更新していた場合は revision_conflict エラーで拒否される(get_tag で最新の revision を取り直して再試行)。ロックダウン済みで収集中のときだけ直接反映せず、未適用キュー(pending queue)に保存する(ローカル管理中は収集中でも即時・無停止で反映する)。",
+      "description": "既存のタグを更新する(admin スコープ必須)。しきい値(H/HH/L/LL)は Hub では持たない(記録計・SCADA の側の設定)。更新は全項目指定が必須(PUT 置換。省略項目は既定値で上書きされるため許可しない) - get_tag で現在値を取得してから項目を送り返すこと。get_tag の応答の writable・readOnlyMark は結果だけの欄で、送り返さない(書込みの可否は指定できず、writable を送ると入力エラー)。expectedRevision を付けると楽観ロックになり、他者が先に更新していた場合は revision_conflict エラーで拒否される(get_tag で最新の revision を取り直して再試行)。ロックダウン済みで収集中のときだけ直接反映せず、未適用キュー(pending queue)に保存する(ローカル管理中は収集中でも即時・無停止で反映する)。",
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
@@ -665,13 +658,6 @@
             "description": "工学単位。未使用時は null。",
             "type": [
               "string",
-              "null"
-            ]
-          },
-          "writable": {
-            "description": "タグに保存する書込みの印。省略(null)は今の値を保つ。false はこのタグを読み取り専用にする。",
-            "type": [
-              "boolean",
               "null"
             ]
           }

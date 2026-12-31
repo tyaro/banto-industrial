@@ -533,7 +533,7 @@ async fn locked_down_admin_status_values_and_catalog_require_a_token() {
 #[tokio::test]
 async fn v1_tags_still_works_with_an_api_key_after_the_admin_catalog_split() {
     let env = test_env().await;
-    seed_scope_fixture(&env.router, &env.admin_token).await;
+    seed_scope_fixture(&env).await;
     let (status, issued) =
         issue_api_key(&env.router, &env.admin_token, "catalog-reader", &[]).await;
     assert_eq!(status, StatusCode::CREATED, "{issued:?}");
@@ -551,7 +551,7 @@ async fn v1_tags_still_works_with_an_api_key_after_the_admin_catalog_split() {
 #[tokio::test]
 async fn admin_tag_catalog_carries_the_same_information_as_v1_tags() {
     let env = test_env().await;
-    seed_scope_fixture(&env.router, &env.admin_token).await;
+    seed_scope_fixture(&env).await;
 
     let (status, v1_body) = v1_get(&env.router, &env.admin_token, "/api/v1/tags").await;
     assert_eq!(status, StatusCode::OK, "{v1_body:?}");

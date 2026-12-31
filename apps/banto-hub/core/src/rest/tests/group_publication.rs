@@ -168,7 +168,7 @@ async fn mqtt_retain_upgrade_registers_stopped_groups_on_the_saved_broker_only_o
 }
 
 pub(super) async fn fixture(env: &TestEnv) -> String {
-    seed_scope_fixture(&env.router, &env.admin_token).await;
+    seed_scope_fixture(env).await;
     let id = env
         .manager
         .tag_map()
@@ -177,9 +177,12 @@ pub(super) async fn fixture(env: &TestEnv) -> String {
         .ids
         .1;
     let (status, body) = admin_post(
-        &env.router, "/api/tags", &env.admin_token,
-        json!({"name":"output", "address":"40005", "dataType":"i16", "collectionGroupId":id, "writable": true}),
-    ).await;
+        &env.router,
+        "/api/tags",
+        &env.admin_token,
+        json!({"name":"output", "address":"40005", "dataType":"i16", "collectionGroupId":id}),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{body:?}");
     format!("/api/collection-groups/{id}/publication")
 }

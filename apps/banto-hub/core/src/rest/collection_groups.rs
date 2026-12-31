@@ -70,7 +70,8 @@ use super::{
 /// 入力の欄の有無では見分けない（更新の新しい形には許可の欄が無い）。
 pub(crate) const QUEUED_GROUP_FORM: i64 = 2;
 
-pub(crate) const OLD_GROUP_CHANGE_MESSAGE: &str =
+/// 前の版の形の反映待ち（グループ・タグ）を適用しないときの案内。
+pub(crate) const OLD_QUEUED_CHANGE_MESSAGE: &str =
     "この変更は前の版の形で保存されたため適用できません。取り消して、もう一度変更してください。";
 
 const OLD_WRITABLE_KEY_MESSAGE: &str =
@@ -121,7 +122,7 @@ fn given_bool<'de, D: serde::Deserializer<'de>>(value: D) -> Result<Option<bool>
 }
 
 /// 欄があれば、値によらず真。
-fn given<'de, D: serde::Deserializer<'de>>(value: D) -> Result<bool, D::Error> {
+pub(super) fn given<'de, D: serde::Deserializer<'de>>(value: D) -> Result<bool, D::Error> {
     serde::de::IgnoredAny::deserialize(value).map(|_| true)
 }
 
