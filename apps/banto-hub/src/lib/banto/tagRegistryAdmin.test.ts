@@ -208,7 +208,7 @@ describe('httpRequest の 202 (queued while running) 処理', () => {
 	it('T18-3b: updateTagsBatch も同様に QueuedWhileRunningError で reject する', async () => {
 		mockFetchOnce({ status: 202, ok: true, body: queuedBody });
 		const rows: BatchTagUpdateRow[] = [{ id: 1, expectedRevision: 1, ...tagInput }];
-		await expect(updateTagsBatch(rows, false, undefined)).rejects.toSatisfy((err: unknown) => {
+		await expect(updateTagsBatch(rows, false, 'abc')).rejects.toSatisfy((err: unknown) => {
 			expect(isQueuedWhileRunningError(err)).toBe(true);
 			return true;
 		});
@@ -246,7 +246,7 @@ describe('httpRequest の通常成功パス（200/201）は 202 分岐追加の�
 		};
 		mockFetchOnce({ status: 200, ok: true, body: batchResult });
 		const rows: BatchTagUpdateRow[] = [{ id: 1, expectedRevision: 1, ...tagInput }];
-		const result = await updateTagsBatch(rows, false, undefined);
+		const result = await updateTagsBatch(rows, false, 'abc');
 		expect(result).toEqual(batchResult);
 	});
 });
@@ -367,7 +367,7 @@ describe('#341 レビュー対応2: httpRequest の 500 live_reconfigure_failed 
 				enabled: false
 			}
 		];
-		await expect(updateTagsBatch(rows, false, undefined)).rejects.toThrow(/変更は保存しました/);
+		await expect(updateTagsBatch(rows, false, 'abc')).rejects.toThrow(/変更は保存しました/);
 	});
 
 	it('無関係な 500 は従来どおりの汎用エラーのまま（回帰ガード）', async () => {
@@ -421,9 +421,12 @@ describe('PostgreSQL connection tests (#1010)', () => {
 
 describe('タグの保存に付ける確認の値（docs/hub/hub-access-simplification-design.md §5.8）', () => {
 	const row: BatchTagUpdateRow = { ...tagInput, id: 1 };
-	const saves: [string, (confirmation: string | undefined) => Promise<unknown>][] = [
+	const singles: [string, (confirmation: string | undefined) => Promise<unknown>][] = [
 		['createTag', (c) => createTag(tagInput, c)],
-		['updateTag', (c) => updateTag(1, tagInput, c)],
+		['updateTag', (c) => updateTag(1, tagInput, c)]
+	];
+	const saves: [string, (confirmation: string) => Promise<unknown>][] = [
+		...singles,
 		['createTagsBatch', (c) => createTagsBatch([tagInput], false, c)],
 		['updateTagsBatch', (c) => updateTagsBatch([row], false, c)]
 	];
@@ -432,10 +435,13 @@ describe('タグの保存に付ける確認の値（docs/hub/hub-access-simplifi
 			'X-Banto-Expected-Write-Permission'
 		];
 
-	it.each(saves)('%s は渡された値をヘッダで送り、無ければ付けない', async (_, save) => {
+	it.each(saves)('%s は渡された値をヘッダで送る', async (_, save) => {
 		mockFetchOnce({ status: 200, ok: true, body: {} });
 		await save('abc');
 		expect(sentHeader()).toBe('abc');
+	});
+
+	it.each(singles)('%s は値が無ければヘッダを付けない', async (_, save) => {
 		mockFetchOnce({ status: 200, ok: true, body: {} });
 		await save(undefined);
 		expect(sentHeader()).toBeUndefined();

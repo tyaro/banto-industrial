@@ -891,6 +891,8 @@
 	function confirmNewlyWritable(newlyWritable: NewlyWritable): Promise<boolean> {
 		const text = newlyWritableConfirm(newlyWritable.groups);
 		if (text === null) return Promise.resolve(true);
+		// 保存は `tagSaving` で 1 つずつにしている。それでも重なったら、出ている確認を残して保存しない。
+		if (writableConfirm) return Promise.resolve(false);
 		return new Promise((resolve) => {
 			writableConfirm = {
 				...text,
@@ -902,9 +904,13 @@
 		});
 	}
 
-	/** 成功した dry run の `newlyWritable`（サーバーは必ず返す）。 */
-	function newlyWritableOf(result: BatchTagsResult | BatchTagsUpdateResult): NewlyWritable {
-		if (!result.newlyWritable) throw new Error('保存の前の確認の内容を取得できませんでした');
+	/**
+	 * 成功した dry run の `newlyWritable`（サーバーは必ず返す）。確認の値が無いまま保存すると
+	 * サーバーが照合しないので、無ければ失敗にする。
+	 */
+	function newlyWritableOf(result: BatchTagsResult | BatchTagsUpdateResult | null): NewlyWritable {
+		if (!result?.newlyWritable?.confirmation)
+			throw new Error('保存の前の確認の内容を取得できませんでした');
 		return result.newlyWritable;
 	}
 
@@ -1265,7 +1271,7 @@
 	 * （名前・アドレスへ次の入力をしたときにだけ dirty になる）。
 	 */
 	async function handleCreate(closeAfterSave: boolean): Promise<void> {
-		if (isDrawerBusy()) return;
+		if (isDrawerBusy() || tagSaving) return;
 		const opener = document.activeElement;
 		let canceled = false;
 		creating = true;
@@ -1856,6 +1862,7 @@
 		try {
 			const checkedJson = cellEditRowsJson;
 			const result = await updateTagsBatch(cellEditBatch.rows, true);
+			if (result.ok) newlyWritableOf(result);
 			cellEditValidationResult = result;
 			cellEditValidatedRowsJson = checkedJson;
 			cellEditPanelOpen = true;
@@ -1863,6 +1870,7 @@
 				toastStore.push('error', 'エラーがあります。下の一覧を確認してください。');
 			}
 		} catch (err) {
+			invalidateCellEditValidation();
 			toastStore.push('error', errorMessage(err));
 		} finally {
 			cellEditValidating = false;
@@ -1887,7 +1895,7 @@
 			const result = await updateTagsBatch(
 				cellEditBatch.rows,
 				false,
-				cellEditValidationResult?.newlyWritable?.confirmation
+				newlyWritableOf(cellEditValidationResult).confirmation
 			);
 			cellEditValidationResult = result;
 			if (result.ok) {
@@ -1913,7 +1921,7 @@
 	}
 
 	async function saveEdit(): Promise<void> {
-		if (!selected || isDrawerBusy()) return;
+		if (!selected || isDrawerBusy() || tagSaving) return;
 		const opener = document.activeElement;
 		let canceled = false;
 		saving = true;
@@ -2010,6 +2018,7 @@
 	 * そのまま呼び直せば `expectedRevision` が最新値になり保存が通る。
 	 */
 	async function resolveConflictWithLocal(): Promise<void> {
+		if (isDrawerBusy() || tagSaving) return;
 		editConflict = null;
 		await saveEdit();
 	}
@@ -5068,6 +5077,7 @@
 		try {
 			const checkedJson = continuousTagsJson;
 			const result = await createTagsBatch(continuousPreview.tags, true);
+			if (result.ok) newlyWritableOf(result);
 			validationResult = result;
 			validatedTagsJson = checkedJson;
 			if (result.ok) {
@@ -5076,6 +5086,7 @@
 				toastStore.push('error', 'エラーがあります。下の一覧を確認してください。');
 			}
 		} catch (err) {
+			invalidateContinuousValidation();
 			toastStore.push('error', errorMessage(err));
 		} finally {
 			validating = false;
@@ -5089,7 +5100,7 @@
 			const result = await createTagsBatch(
 				continuousPreview.tags,
 				false,
-				validationResult?.newlyWritable?.confirmation
+				newlyWritableOf(validationResult).confirmation
 			);
 			validationResult = result;
 			if (result.ok) {
@@ -5349,6 +5360,7 @@
 		try {
 			const checkedJson = structTagsJson;
 			const result = await createTagsBatch(structTagInputs, true);
+			if (result.ok) newlyWritableOf(result);
 			structValidationResult = result;
 			structValidatedTagsJson = checkedJson;
 			if (result.ok) {
@@ -5357,6 +5369,7 @@
 				toastStore.push('error', 'エラーがあります。下の一覧を確認してください。');
 			}
 		} catch (err) {
+			invalidateStructValidation();
 			toastStore.push('error', errorMessage(err));
 		} finally {
 			structValidating = false;
@@ -5370,7 +5383,7 @@
 			const result = await createTagsBatch(
 				structTagInputs,
 				false,
-				structValidationResult?.newlyWritable?.confirmation
+				newlyWritableOf(structValidationResult).confirmation
 			);
 			structValidationResult = result;
 			if (result.ok) {
@@ -5656,6 +5669,7 @@
 				csvParseResult.rows.map((r) => r.tag),
 				true
 			);
+			if (result.ok) newlyWritableOf(result);
 			csvValidationResult = result;
 			csvValidatedTagsJson = checkedJson;
 			if (result.ok) {
@@ -5664,6 +5678,7 @@
 				toastStore.push('error', 'エラーがあります。下の一覧を確認してください。');
 			}
 		} catch (err) {
+			invalidateCsvValidation();
 			toastStore.push('error', errorMessage(err));
 		} finally {
 			csvValidating = false;
@@ -5677,7 +5692,7 @@
 			const result = await createTagsBatch(
 				csvParseResult.rows.map((r) => r.tag),
 				false,
-				csvValidationResult?.newlyWritable?.confirmation
+				newlyWritableOf(csvValidationResult).confirmation
 			);
 			csvValidationResult = result;
 			if (result.ok) {
@@ -5711,6 +5726,7 @@
 		try {
 			const checkedJson = csvUpdateRowsJson;
 			const result = await updateTagsBatch(csvUpdateClassification.updateRows, true);
+			if (result.ok) newlyWritableOf(result);
 			csvUpdateValidationResult = result;
 			csvUpdateValidatedRowsJson = checkedJson;
 			if (result.ok) {
@@ -5719,6 +5735,7 @@
 				toastStore.push('error', 'エラーがあります。下の一覧を確認してください。');
 			}
 		} catch (err) {
+			invalidateCsvValidation();
 			toastStore.push('error', errorMessage(err));
 		} finally {
 			csvUpdateValidating = false;
@@ -5737,7 +5754,7 @@
 			const result = await updateTagsBatch(
 				csvUpdateClassification.updateRows,
 				false,
-				csvUpdateValidationResult?.newlyWritable?.confirmation
+				newlyWritableOf(csvUpdateValidationResult).confirmation
 			);
 			csvUpdateValidationResult = result;
 			if (result.ok) {
@@ -5813,6 +5830,12 @@
 	/** `bulkAction === 'move'` のときの移動先グループ（`<select>` の値、未選択は `''`）。 */
 	let bulkTargetGroupId = $state('');
 	let bulkApplying = $state(false);
+	/**
+	 * 1 件の追加・編集か一括の変更が、dry run から保存までの途中か。確認（`writableConfirm`）は
+	 * 1 つしか出せず、編集ペインを開いたまま一括の操作もできるので、一方の途中は他方の保存を
+	 * 始めさせない。`isDrawerBusy` は閉じる・切り替えも止めるので、一括の途中はそこへ含めない。
+	 */
+	const tagSaving = $derived(creating || saving || bulkApplying);
 	/**
 	 * 直近の `updateTagsBatch`/`deleteTagsBatch` 応答。`ok: false` のときだけ
 	 * 行エラー表示に使う。2つの応答型は `dryRun`/`tags` の有無が違うだけで
@@ -5961,7 +5984,7 @@
 			return;
 		}
 
-		if (bulkRows.length === 0 || bulkApplying) return;
+		if (bulkRows.length === 0 || tagSaving) return;
 		const opener = document.activeElement;
 		let canceled = false;
 		// 途中で選択や操作が変わっても、dry run した内容を保存する。
@@ -6148,6 +6171,7 @@
 		try {
 			const checkedJson = bulkOffsetCopyTagsJson;
 			const result = await createTagsBatch(bulkOffsetCopyTagInputs, true);
+			if (result.ok) newlyWritableOf(result);
 			bulkOffsetCopyValidationResult = result;
 			bulkOffsetCopyValidatedTagsJson = checkedJson;
 			if (result.ok) {
@@ -6156,6 +6180,7 @@
 				toastStore.push('error', 'エラーがあります。下の一覧を確認してください。');
 			}
 		} catch (err) {
+			invalidateBulkOffsetCopyValidation();
 			toastStore.push('error', errorMessage(err));
 		} finally {
 			bulkOffsetCopyValidating = false;
@@ -6174,7 +6199,7 @@
 			const result = await createTagsBatch(
 				bulkOffsetCopyTagInputs,
 				false,
-				bulkOffsetCopyValidationResult?.newlyWritable?.confirmation
+				newlyWritableOf(bulkOffsetCopyValidationResult).confirmation
 			);
 			bulkOffsetCopyValidationResult = result;
 			if (result.ok) {
@@ -7503,7 +7528,7 @@
 					<button
 						type="button"
 						onclick={() => void resolveConflictWithLocal()}
-						disabled={isDrawerBusy()}
+						disabled={isDrawerBusy() || tagSaving}
 					>
 						自分の内容で再保存
 					</button>
@@ -7533,7 +7558,7 @@
 			editSourceTag?.tagKind === DB_TAG_KIND ? editSourceTag.dataType : undefined
 		)}
 		<div class="actions">
-			<button type="submit" disabled={isDrawerBusy()}>保存</button>
+			<button type="submit" disabled={isDrawerBusy() || tagSaving}>保存</button>
 			<!--
 					T18-3a（docs/hub/banto-hub-t18-design.md「T18-3a タグ複製」）: 起動口。
 					文言は既存トースト「作成しました」/「更新しました」/「削除しました」や
@@ -8354,7 +8379,7 @@
 												<button
 													type="button"
 													data-testid="tag-bulk-apply"
-													disabled={bulkApplying || bulkTargetCount === 0}
+													disabled={tagSaving || bulkTargetCount === 0}
 													onclick={handleApplyBulk}
 												>
 													この内容で一括反映
@@ -9043,7 +9068,7 @@
 			<button
 				type="submit"
 				id="create-register-next"
-				disabled={isDrawerBusy() || groups.length === 0}
+				disabled={isDrawerBusy() || tagSaving || groups.length === 0}
 			>
 				保存して次を追加
 			</button>
@@ -9051,7 +9076,7 @@
 				type="submit"
 				id="create-register-close"
 				class="secondary"
-				disabled={isDrawerBusy() || groups.length === 0}
+				disabled={isDrawerBusy() || tagSaving || groups.length === 0}
 			>
 				保存して閉じる
 			</button>

@@ -963,7 +963,7 @@ export async function offsetTagAddresses(items: OffsetAddressItem[]): Promise<Pa
  * タグを保存する関数の `confirmation` は、利用者に見せた dry run の
  * `newlyWritable.confirmation`。サーバーが保存と同じ取引で照合する
  * （docs/hub/hub-access-simplification-design.md §5.8）。`undefined` なら照合しない。渡し忘れを
- * 型で見つけるため、省略はできない。
+ * 型で見つけるため、省略はできない。一括の 2 つは必ず dry run の後に保存するので `undefined` も受けない。
  */
 export async function createTag(input: TagInput, confirmation: string | undefined): Promise<Tag> {
 	return httpRequest<Tag>('/api/tags', {
@@ -1123,7 +1123,7 @@ export function createTagsBatch(tags: TagInput[], dryRun: true): Promise<BatchTa
 export function createTagsBatch(
 	tags: TagInput[],
 	dryRun: false,
-	confirmation: string | undefined
+	confirmation: string
 ): Promise<BatchTagsResult>;
 export async function createTagsBatch(
 	tags: TagInput[],
@@ -1196,7 +1196,7 @@ export function updateTagsBatch(
 export function updateTagsBatch(
 	rows: BatchTagUpdateRow[],
 	dryRun: false,
-	confirmation: string | undefined
+	confirmation: string
 ): Promise<BatchTagsUpdateResult>;
 export async function updateTagsBatch(
 	rows: BatchTagUpdateRow[],
