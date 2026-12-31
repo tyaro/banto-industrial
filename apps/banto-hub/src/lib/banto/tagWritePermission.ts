@@ -31,6 +31,14 @@ export function isNeverWritable({
 }
 
 /**
+ * 書込みの種類（通常・生存信号）を決める条件。編集では番地とドライバの「書けない」で
+ * 保存済みの種類を変えない（書けなくなる変更はサーバーが断る）。
+ */
+export function writeKindTraits(traits: TagWriteTraits, editing: boolean): TagWriteTraits {
+	return editing ? { ...traits, writableArea: undefined, driverWritable: undefined } : traits;
+}
+
+/**
  * 保存した後の実効の可否の見込み（グループの許可・印・種類）。新しいタグは印なし。
  * `undefined` は未確認（ほかの条件では書けるが、PLC タグの番地が未解析・解析失敗）。
  */

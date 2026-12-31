@@ -266,6 +266,62 @@ test.describe.serial('banto-hub タグ create/edit Drawer の form 化 (TAG-UX-C
 		await expect(drawer).toBeHidden();
 	});
 
+	test('2.6. edit Drawer: ドライバが書込みに対応しなくても、生存信号のタグの改名で種類を変えない', async () => {
+		const TAG_NAME = 'e2e-form-heartbeat';
+		const RENAMED = 'e2e-form-heartbeat-renamed';
+		const token = await fetchAuthToken(page.request);
+		const headers = { ...CSRF_HEADERS, Authorization: `Bearer ${token}` };
+		const tagRes = await page.request.post('/api/tags', {
+			headers,
+			data: {
+				name: TAG_NAME,
+				collectionGroupId: groupId,
+				address: '40060',
+				dataType: 'u16',
+				decimals: 0,
+				enabled: true,
+				tagKind: 'plc',
+				writeKind: 'heartbeat'
+			}
+		});
+		expect(tagRes.ok()).toBe(true);
+		const { id } = (await tagRes.json()) as { id: number };
+
+		// 組み込みのドライバはどれも書けるので、画面が読む能力だけを「書けない」に替える。
+		await page.route('**/api/drivers', async (route) => {
+			const response = await route.fetch();
+			const drivers = (await response.json()) as Array<{ capabilities: { write: boolean } }>;
+			for (const driver of drivers) driver.capabilities.write = false;
+			await route.fulfill({ response, json: drivers });
+		});
+		const driversLoaded = page.waitForResponse('**/api/drivers');
+		await page.goto('/tags');
+		await driversLoaded;
+		await page.getByPlaceholder('名前・アドレスで検索').fill(TAG_NAME);
+		await page.getByRole('gridcell', { name: TAG_NAME, exact: true }).click();
+		const drawer = page.getByRole('complementary', { name: `${TAG_NAME} を編集` });
+		await drawer.getByText('書き込み安全設定').click();
+		await expect(drawer.locator('#tag-write-kind')).toBeEnabled();
+		await expect(drawer.locator('#tag-write-kind')).toHaveValue('heartbeat');
+
+		await drawer.getByLabel('名前').fill(RENAMED);
+		const request = page.waitForRequest(
+			(r) => r.method() === 'PUT' && new URL(r.url()).pathname === `/api/tags/${id}`
+		);
+		await drawer.getByRole('button', { name: '保存', exact: true }).click();
+		expect((await request).postDataJSON()).toMatchObject({ name: RENAMED, writeKind: 'heartbeat' });
+		await expect(page.getByText('更新しました')).toBeVisible();
+
+		const tags = (await (await page.request.get('/api/tags', { headers })).json()) as Array<{
+			id: number;
+			writeKind: string;
+		}>;
+		expect(tags.find((t) => t.id === id)?.writeKind).toBe('heartbeat');
+
+		await page.unroute('**/api/drivers');
+		expect((await page.request.delete(`/api/tags/${id}`, { headers })).ok()).toBe(true);
+	});
+
 	test('3. edit Drawer: 変更後 Enter で送信され、タグが更新される', async () => {
 		await page.goto('/tags');
 		// #379 CI 対応: BantoGrid は行を仮想化しており、スイート全体のタグ件数が

@@ -272,6 +272,7 @@
 	import {
 		copyBecomesWritable,
 		isNeverWritable,
+		writeKindTraits,
 		keepsSavedWritable,
 		predictedWritable,
 		type TagWriteTraits
@@ -529,9 +530,10 @@
 		return { ...form, collectionGroupId: groupName(Number(form.collectionGroupId)) };
 	}
 
-	/** フォームの値を API の本文にする。`writableArea` は {@link formWritableArea}（編集では渡さない）。 */
-	function toInput(form: FormState, writableArea?: boolean): TagInput {
-		return tagFormToInput(form, writeTraits(form.tagKind, form.collectionGroupId, writableArea));
+	/** フォームの値を API の本文にする。`writableArea` は {@link formWritableArea}（新規だけが使う）。 */
+	function toInput(form: FormState, editing: boolean, writableArea?: boolean): TagInput {
+		const traits = writeTraits(form.tagKind, form.collectionGroupId, writableArea);
+		return tagFormToInput(form, writeKindTraits(traits, editing));
 	}
 
 	/**
@@ -1117,7 +1119,7 @@
 		createErrors = {};
 		resetCreateExprCheck();
 		try {
-			const created = await createTag(toInput(createForm, formWritableArea));
+			const created = await createTag(toInput(createForm, false, formWritableArea));
 			toastStore.push('success', '作成しました');
 			confirmCtaHref = tagsFocusHref({
 				groupId: created.collectionGroupId,
@@ -1405,6 +1407,7 @@
 				[
 					toInput(
 						form,
+						target === 'edit',
 						target === 'create' && drawerMode === 'create' ? formWritableArea : undefined
 					)
 				],
@@ -1733,7 +1736,7 @@
 		resetEditExprCheck();
 		try {
 			const updated = await updateTag(selected.id, {
-				...toInput(editForm),
+				...toInput(editForm, true),
 				expectedRevision: selected.revision
 			});
 			toastStore.push('success', '更新しました');
@@ -6098,7 +6101,6 @@
 	onDescribeClick: () => void,
 	exprCheck: ExpressionCheckFieldHandlers,
 	writableArea: boolean | undefined,
-	confirmArea: boolean | undefined,
 	savedTag?: Tag,
 	savedDbDataType?: TagDataType
 )}
@@ -6827,7 +6829,10 @@
 	{#if form.tagKind !== 'computed' && form.tagKind !== DB_TAG_KIND}
 		<!-- 計算・db のタグは書けないので、この欄自体を出さない。 -->
 		{@const neverWritable = isNeverWritable(
-			writeTraits(form.tagKind, form.collectionGroupId, writableArea)
+			writeKindTraits(
+				writeTraits(form.tagKind, form.collectionGroupId, writableArea),
+				savedTag !== undefined
+			)
 		)}
 		<details class="detail-group" bind:open={detailOpen.write}>
 			<summary>書き込み安全設定</summary>
@@ -6884,7 +6889,7 @@
 			</div>
 			<div class="confirm-row">
 				<dt>書き込み許可</dt>
-				<dd>{confirmWriteLabel(form, savedTag, confirmArea)}</dd>
+				<dd>{confirmWriteLabel(form, savedTag, writableArea)}</dd>
 			</div>
 		</dl>
 	</div>
@@ -7237,9 +7242,7 @@
 			editDescribeState,
 			() => void runDescribeGroup(editForm.collectionGroupId, 'edit'),
 			editExprFieldHandlers(),
-			// 保存済みのタグの番地は解析しない（生存信号を黙って通常に変えないため）。
-			undefined,
-			// 確認の表示だけは、番地などを変えたら解析した結果を使う。
+			// 編集では確認の表示だけが使う（書込みの種類は `writeKindTraits` が変えない）。
 			formWritableArea,
 			selected ?? undefined,
 			editSourceTag?.tagKind === DB_TAG_KIND ? editSourceTag.dataType : undefined
@@ -8682,7 +8685,6 @@
 			() => void runDescribeGroup(createForm.collectionGroupId, 'create'),
 			createExprFieldHandlers(),
 			// R2b-2d: 解析の API が返した「書き込める領域か」（`undefined` = 判定不能）。
-			formWritableArea,
 			formWritableArea
 		)}
 		<div class="actions">

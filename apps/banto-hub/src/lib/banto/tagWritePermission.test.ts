@@ -3,7 +3,8 @@ import {
 	copyBecomesWritable,
 	isNeverWritable,
 	keepsSavedWritable,
-	predictedWritable
+	predictedWritable,
+	writeKindTraits
 } from './tagWritePermission';
 import type { Tag } from './tagRegistryAdmin';
 
@@ -22,6 +23,25 @@ describe('isNeverWritable', () => {
 	it('解析の未着・失敗、接続の未選択は書けないと決めつけない', () => {
 		expect(isNeverWritable({ ...PLC, writableArea: undefined })).toBe(false);
 		expect(isNeverWritable({ tagKind: 'plc', protocol: undefined })).toBe(false);
+	});
+});
+
+describe('writeKindTraits', () => {
+	const readOnly = { ...PLC, writableArea: false, driverWritable: false };
+
+	it('新規はそのまま', () => {
+		expect(writeKindTraits(readOnly, false)).toEqual(readOnly);
+	});
+
+	it('編集は番地とドライバを見ない。計算・db・push は書けないまま', () => {
+		expect(isNeverWritable(writeKindTraits(readOnly, true))).toBe(false);
+		for (const traits of [
+			{ tagKind: 'computed', protocol: 'virtual' },
+			{ tagKind: 'db', protocol: 'postgres' },
+			{ tagKind: 'plc', protocol: 'push' }
+		] as const) {
+			expect(isNeverWritable(writeKindTraits(traits, true))).toBe(true);
+		}
 	});
 });
 
