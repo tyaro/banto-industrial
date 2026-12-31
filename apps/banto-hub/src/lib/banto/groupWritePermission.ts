@@ -16,6 +16,8 @@ export interface GroupWritePermission {
 	writable: boolean;
 	/** 保存した設定で書けるタグの全部が、稼働中の設定と一致しているか。 */
 	applied: boolean;
+	/** 保存の結果を確かめられず、サーバーがこのグループの書込みを止めているか。同じ値でも設定し直すと解ける。 */
+	held: boolean;
 	tagCount: number;
 	/** 切り替えると書けるようになる（今が許可なら、書けなくなる）タグ。 */
 	switchedTags: PermissionTag[];
@@ -47,20 +49,33 @@ function nameList(tags: PermissionTag[]): string {
 	return rest > 0 ? shown + ' ほか ' + rest + ' 件' : shown;
 }
 
-/** 切り替えの前の確認の見出し・本文・ボタン。`info` は切り替える前の内容。 */
+/**
+ * 許可を `writable` にする前の確認の見出し・本文・ボタン。`info` は変える前の内容。
+ * 今と同じ値なら、止まったグループ（`held`）の設定し直し。
+ */
 export function writePermissionConfirm(
 	groupName: string,
-	info: GroupWritePermission
+	info: GroupWritePermission,
+	writable: boolean
 ): { title: string; message: string; confirmLabel: string; danger: boolean } {
-	const on = !info.writable;
+	const again = writable === info.writable;
+	if (again && !writable) {
+		return {
+			title: '読み取り専用のまま設定し直しますか？',
+			message: '「' + groupName + '」は読み取り専用のままです。',
+			confirmLabel: '設定し直す',
+			danger: false
+		};
+	}
+	// 許可中の `switchedTags` は「外すと書けなくなる」= 設定し直すと書けるタグ。
 	const tags = info.switchedTags;
-	const change = on ? '書けるようになるタグ' : '書けなくなるタグ';
+	const change = again ? '書けるタグ' : writable ? '書けるようになるタグ' : '書けなくなるタグ';
 	const lines = [
 		tags.length === 0
 			? '「' + groupName + '」で' + change + 'はありません。'
 			: '「' + groupName + '」で' + change + ' ' + tags.length + ' 件\n' + nameList(tags)
 	];
-	if (on) {
+	if (writable) {
 		lines.push(
 			info.writeRoutes.length === 0
 				? '書込みに使える公開中の経路はありません。'
@@ -76,9 +91,13 @@ export function writePermissionConfirm(
 		}
 	}
 	return {
-		title: on ? 'ほかのアプリからの書込みを許可しますか？' : '読み取り専用にしますか？',
+		title: again
+			? 'ほかのアプリからの書込みを再開しますか？'
+			: writable
+				? 'ほかのアプリからの書込みを許可しますか？'
+				: '読み取り専用にしますか？',
 		message: lines.join('\n\n'),
-		confirmLabel: on ? '許可する' : '読み取り専用にする',
-		danger: !on
+		confirmLabel: again ? '再開する' : writable ? '許可する' : '読み取り専用にする',
+		danger: !writable
 	};
 }

@@ -584,6 +584,16 @@
 		return environmentLabel(connectionForGroupId(form.collectionGroupId)?.simulation);
 	}
 
+	/**
+	 * 編集中のタグの、いちばん新しい内容。開いた後にほかの所で番地やグループの許可が
+	 * 変わると開いた時の `tag` は古いので、一覧の値を使う（保存の直後の、まだ読み直して
+	 * いない一覧の値には戻さない）。
+	 */
+	function latestTag(tag: Tag): Tag {
+		const listed = tags.find((t) => t.id === tag.id);
+		return listed && listed.revision >= tag.revision ? listed : tag;
+	}
+
 	/** `tag` は編集中の保存済みのタグ（作成では `undefined` = 印なし）。 */
 	function confirmWriteLabel(
 		form: FormState,
@@ -591,11 +601,10 @@
 		writableArea: boolean | undefined
 	): string {
 		const group = groups.find((g) => String(g.id) === form.collectionGroupId);
-		// 開いた後にグループの許可が変わると `tag` の可否は古いので、一覧の値を使う。
-		const latest = tag && (tags.find((t) => t.id === tag.id) ?? tag);
+		const latest = tag && latestTag(tag);
 		return writePermissionLabel(
 			form.tagKind,
-			latest && keepsSavedWritable(form, tag)
+			latest && keepsSavedWritable(form, latest)
 				? latest.writable
 				: predictedWritable(
 						group,
@@ -691,6 +700,8 @@
 	 * 通し番号は `reload()` を呼ぶ `$effect` の依存にしないよう、状態にしない。
 	 */
 	let configBehind = $state(false);
+	/** `reload()` が成功した回数。書込みの許可の欄は、これが変わると読み直す。 */
+	let reloadCount = $state(0);
 	let configNoticeSeq = 0;
 
 	/**
@@ -815,6 +826,7 @@
 			connections = nextConnections;
 			tags = nextTags;
 			registryLoaded = true;
+			reloadCount += 1;
 			loadError = null;
 			configBehind = seenNotice !== configNoticeSeq;
 			// 知らせより後に始めた読み直しが済めば、「読み直す」の知らせは要らない。
@@ -1186,7 +1198,7 @@
 	const areaForm = $derived(
 		drawerMode === 'create'
 			? createForm
-			: drawerMode === 'edit' && selected && !keepsSavedWritable(editForm, selected)
+			: drawerMode === 'edit' && selected && !keepsSavedWritable(editForm, latestTag(selected))
 				? editForm
 				: null
 	);
@@ -8511,6 +8523,7 @@
 						groupId={settingsGroup.id}
 						groupName={settingsGroup.name}
 						{canWrite}
+						{reloadCount}
 						onChanged={reload}
 					/>
 				{/if}

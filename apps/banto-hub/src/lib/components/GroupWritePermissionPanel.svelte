@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onDestroy, tick, untrack } from 'svelte';
 	import { isProviderError } from '@banto/admin-core';
 	import { ConfirmDialog } from '@banto/ui';
 	import { toastStore } from '#lib/toast.svelte.js';
@@ -20,23 +20,34 @@
 		groupId,
 		groupName,
 		canWrite,
+		reloadCount,
 		onChanged
 	}: {
 		groupId: number;
 		groupName: string;
 		canWrite: boolean;
+		/** ページが一覧を読み直した回数。変わったら、この欄も読み直す。 */
+		reloadCount: number;
 		/** 保存を試みた後に呼ぶ（ページがグループとタグを読み直す）。 */
 		onChanged: () => unknown;
 	} = $props();
 	let info = $state<GroupWritePermission | null>(null);
 	let busy = $state(false);
-	/** 確認に出している内容。保存にはこの `confirmation` を使う（読み直して入れ替えない）。 */
-	let pending = $state<GroupWritePermission | null>(null);
+	/**
+	 * 確認に出している内容と、設定する値。保存には `shown` の `confirmation` を使う
+	 * （読み直して入れ替えない）。
+	 */
+	let pending = $state<{ shown: GroupWritePermission; writable: boolean } | null>(null);
 	let error = $state('');
-	/** 反映に失敗した切り替えの、設定しようとした値。`null` でなければ「もう一度設定する」を出す。 */
-	let retryWritable = $state<boolean | null>(null);
+	/** 通信中・確認中に来た読み直し。終わった後に 1 回だけ行う。 */
+	let readQueued = false;
+	/** 直前の保存が、反映の失敗（500）だったか。 */
+	let notApplied = false;
 	const lifetime = new AbortController();
-	const confirm = $derived(pending ? writePermissionConfirm(groupName, pending) : null);
+	const { signal } = lifetime;
+	const confirm = $derived(
+		pending ? writePermissionConfirm(groupName, pending.shown, pending.writable) : null
+	);
 	const blocked = $derived(!!info?.writable && info.heartbeatTags.length > 0);
 
 	function message(err: unknown, fallback: string): string {
@@ -48,99 +59,116 @@
 		return err instanceof Error ? err.message : fallback;
 	}
 
-	async function refresh() {
-		if (busy || pending) return;
+	/** 通信は 1 つずつ。`task` の後に、待たせていた読み直しを行う。 */
+	async function run(task?: () => Promise<void>) {
+		if (busy) return;
 		busy = true;
-		error = '';
 		try {
-			info = await getGroupWritePermission(groupId, lifetime.signal);
-		} catch (err) {
-			error = message(err, '書込みの許可を取得できませんでした');
+			await task?.();
+			while (readQueued && !pending && !signal.aborted) {
+				readQueued = false;
+				await read();
+			}
 		} finally {
 			busy = false;
 		}
 	}
 
-	onMount(() => {
-		void refresh();
-		return () => lifetime.abort();
-	});
-
-	/** 押したときに読み直してから、確認を出す。 */
-	async function ask() {
-		if (!info || busy || pending || !canWrite) return;
-		busy = true;
-		error = '';
-		const { signal } = lifetime;
-		const wasWritable = info.writable;
+	/** 出ているエラーの文は消さない（409 の理由などは、読み直した後も見せる）。 */
+	async function read() {
 		try {
-			const fresh = await getGroupWritePermission(groupId, signal);
-			info = fresh;
-			if (signal.aborted || !canWrite) return;
+			info = await getGroupWritePermission(groupId, signal);
+		} catch (err) {
+			info = null;
+			error ||= message(err, '書込みの許可を取得できませんでした');
+		}
+	}
+
+	function requestRead() {
+		readQueued = true;
+		if (!pending) void run();
+	}
+
+	// 開いたときと、ページが一覧を読み直したとき。
+	$effect(() => {
+		void reloadCount;
+		untrack(requestRead);
+	});
+	onDestroy(() => lifetime.abort());
+
+	function refresh() {
+		error = '';
+		requestRead();
+	}
+
+	/** 押したときに読み直してから、`decide` の返す値への確認を出す（`null` なら出さない）。 */
+	function ask(decide: (fresh: GroupWritePermission) => boolean | null) {
+		if (!info || pending || !canWrite) return;
+		void run(async () => {
+			error = '';
+			try {
+				const fresh = await getGroupWritePermission(groupId, signal);
+				info = fresh;
+				if (signal.aborted || !canWrite) return;
+				const writable = decide(fresh);
+				if (writable !== null) pending = { shown: fresh, writable };
+			} catch (err) {
+				error = message(err, '書込みの許可を取得できませんでした');
+			}
+		});
+	}
+
+	function askSwitch() {
+		const wasWritable = info?.writable;
+		ask((fresh) => {
 			if (fresh.writable !== wasWritable) {
 				error = '書込みの許可が変わりました。最新の状態を確認してください。';
-			} else if (!(fresh.writable && fresh.heartbeatTags.length > 0)) {
-				pending = fresh;
+				return null;
 			}
-		} catch (err) {
-			error = message(err, '書込みの許可を取得できませんでした');
-		} finally {
-			busy = false;
-		}
+			return fresh.writable && fresh.heartbeatTags.length > 0 ? null : !fresh.writable;
+		});
 	}
 
-	/**
-	 * 読み直して、保存値が望んだ値と同じならそのまま設定し直す（確認済みの値）。違えば
-	 * 普通の切り替えと同じ確認を出す。
-	 */
-	async function retry() {
-		const want = retryWritable;
-		if (want === null || busy || pending || !canWrite) return;
-		busy = true;
-		error = '';
-		const { signal } = lifetime;
-		let same: GroupWritePermission | null = null;
-		try {
-			const fresh = await getGroupWritePermission(groupId, signal);
-			info = fresh;
-			if (signal.aborted || !canWrite) return;
-			if (fresh.writable === want) same = fresh;
-			else if (!(fresh.writable && fresh.heartbeatTags.length > 0)) pending = fresh;
-		} catch (err) {
-			error = message(err, '書込みの許可を取得できませんでした');
-		} finally {
-			busy = false;
-		}
-		if (same) await save(same, want);
+	/** 止まったグループを、保存されている値のまま設定し直す。 */
+	function askAgain() {
+		ask((fresh) => {
+			if (fresh.held) return fresh.writable;
+			toastStore.push('info', '書込みの停止はすでに解除されています');
+			return null;
+		});
 	}
 
-	function confirmed() {
-		const shown = pending;
-		if (!shown) return;
+	function cancel() {
 		pending = null;
-		void save(shown, !shown.writable);
+		void run();
+	}
+
+	async function confirmed() {
+		if (!pending) return;
+		const { shown, writable } = pending;
+		pending = null;
+		notApplied = false;
+		await run(() => save(shown, writable));
+		// 止めている間は `held` の文を出すので、同じ意味のエラーを重ねない（解けた後に残さない）。
+		if (notApplied && info?.held) error = '';
 	}
 
 	async function save(shown: GroupWritePermission, writable: boolean) {
-		if (busy || !canWrite) return;
-		busy = true;
+		if (!canWrite) return;
 		error = '';
-		const { signal } = lifetime;
 		try {
 			info = await setGroupWritePermission(shown, writable, signal);
-			retryWritable = null;
 			if (!signal.aborted) toastStore.push('success', '書込みの許可を保存しました');
 		} catch (err) {
 			error = message(err, '書込みの許可を保存できませんでした');
-			if (err instanceof WritePermissionNotAppliedError) retryWritable = writable;
+			notApplied = err instanceof WritePermissionNotAppliedError;
 			// 競合・通信切断時は自動再送せず、保存済みの内容を取り直す。
-			if (!signal.aborted) {
-				info = await getGroupWritePermission(groupId, signal).catch(() => null);
-			}
-		} finally {
-			busy = false;
+			readQueued = true;
 		}
-		if (!signal.aborted) await onChanged();
+		if (signal.aborted) return;
+		await onChanged();
+		// ページの読み直しによる `reloadCount` の変化を先に受け、上の分と合わせて 1 回にする。
+		await tick();
 	}
 </script>
 
@@ -152,12 +180,13 @@
 		</button>
 	</header>
 	{#if error}<p role="alert">{error}</p>{/if}
-	{#if retryWritable !== null}
+	{#if info?.held}
+		<p role="alert">反映に失敗したため、このグループへの書込みを止めています。</p>
 		<button
 			type="button"
 			class="banto-btn"
 			disabled={!canWrite || busy || !!pending}
-			onclick={retry}
+			onclick={askAgain}
 		>
 			もう一度設定する
 		</button>
@@ -170,7 +199,7 @@
 						生存信号のタグ（{info.heartbeatTags.join('、')}）があるため、読み取り専用にできません。
 					</small>
 				{/if}
-				{#if !info.applied}<small>まだ反映されていない変更があります</small>{/if}
+				{#if !info.applied && !info.held}<small>まだ反映されていない変更があります</small>{/if}
 			</div>
 			<button
 				type="button"
@@ -178,7 +207,7 @@
 				aria-checked={info.writable}
 				aria-label={WRITE_PERMISSION_LABEL}
 				disabled={!canWrite || busy || !!pending || blocked}
-				onclick={ask}
+				onclick={askSwitch}
 			>
 				<span aria-hidden="true"></span>{writePermissionStateLabel(info.writable)}
 			</button>
@@ -194,6 +223,6 @@
 	danger={confirm?.danger ?? false}
 	confirmLabel={confirm?.confirmLabel ?? ''}
 	cancelLabel="キャンセル"
-	oncancel={() => (pending = null)}
+	oncancel={cancel}
 	onconfirm={confirmed}
 />

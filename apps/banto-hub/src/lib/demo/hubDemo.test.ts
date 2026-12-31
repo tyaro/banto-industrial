@@ -631,7 +631,7 @@ describe('/api/tags/:id/write の模擬（#1280 PR2）', () => {
 				});
 		const show = async () => (await call(routes, 'GET', path)).json();
 		const shown = await show();
-		expect(shown).toMatchObject({ writable: true, applied: true, heartbeatTags: [] });
+		expect(shown).toMatchObject({ writable: true, applied: true, held: false, heartbeatTags: [] });
 		expect(shown.switchedTags).toContainEqual({ id: tag.id, name: tag.name });
 		const off = { writable: false };
 		expect((await put(null, off)).status).toBe(428);

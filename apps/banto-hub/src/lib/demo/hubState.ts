@@ -180,6 +180,7 @@ export class HubRegistry {
 			groupId: id,
 			writable: group.writable,
 			applied: true,
+			held: false,
 			tagCount: tags.length,
 			switchedTags: named(
 				tags.filter((t) => this.tagWritable(t) !== this.tagWritable(t, opposite))
