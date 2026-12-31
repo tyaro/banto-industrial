@@ -16,8 +16,11 @@
 //!   番地が書ける領域でも、書込みの能力が無いドライバ（`capabilities.write` が偽。
 //!   読み取り専用の WASM など）のタグも書けない（[`WriteCapability::DriverReadOnly`]。
 //!   ドライバを替えれば書けうるので、番地そのものが読み取り専用のタグと分ける）。
-//! - グループの許可を見るのは [`effective_writable`] の 1 か所だけ。許可を切り替える口と、
-//!   印（0 は「以前の設定で読み取り専用」）を外す口は `crate::hub::group_write`、前の版の DB の値を決める移行は [`migration`]。
+//! - 種類の条件（`kind_reason`）と、設定の条件（`setting_reason`。グループの許可と印）は 1 つずつ。
+//!   [`effective_writable`] と、書けない理由（[`not_writable_reason`]。管理の口の応答の
+//!   `notWritableReason`）は、同じこの 2 つから求める。
+//! - 許可を切り替える口と、印（0 は「以前の設定で読み取り専用」）を外す口は
+//!   `crate::hub::group_write`、前の版の DB の値を決める移行は [`migration`]。
 //! - ドライバのレジストリは起動の後に変わらないので、同じ行からは同じ答えになる。
 
 use banto_collect::RegistrySnapshot;
@@ -40,6 +43,11 @@ pub(crate) enum WriteCapability {
     Unknown,
 }
 
+/// 機器の番地を読むタグか。ほかは番地に関係なく、種類だけで可否が決まる。
+fn has_plc_address(conn: &PlcConnection, tag: &Tag) -> bool {
+    tag.tag_kind == banto_tags::PLC_TAG_KIND && conn.protocol != banto_tags::PUSH_PROTOCOL
+}
+
 /// `tag` が書ける種類か。PLC タグだけ番地を 1 回解釈する。
 pub(crate) fn write_capability(
     registry: &DriverRegistry,
@@ -48,7 +56,7 @@ pub(crate) fn write_capability(
 ) -> WriteCapability {
     match tag.tag_kind.as_str() {
         banto_tags::INTERNAL_TAG_KIND => WriteCapability::Writable,
-        banto_tags::PLC_TAG_KIND if conn.protocol != banto_tags::PUSH_PROTOCOL => {
+        _ if has_plc_address(conn, tag) => {
             match crate::read_path::parse_plc_address(registry, &conn.protocol, &tag.address, tag) {
                 Ok(spec) if !spec.address.writable_area => WriteCapability::ReadOnly,
                 Ok(_)
@@ -66,20 +74,74 @@ pub(crate) fn write_capability(
     }
 }
 
-/// 実効の書込み可否。グループが許可していないか、印が無いタグは番地を解釈しない。
+/// 書けない理由。複数当たるときは、上のもの（グループの設定を変えても直らないもの）を先に返す。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum NotWritableReason {
+    /// 計算・DB・push のタグ。
+    Kind,
+    /// ドライバが読み取り専用と答えた番地。
+    Address,
+    /// ドライバに書込みの能力が無い。
+    Driver,
+    /// ドライバが無い、または番地を解釈できない。
+    Unknown,
+    /// グループが許可していない。
+    Group,
+    /// 「以前の設定で読み取り専用」の印がある。
+    ReadOnlyMark,
+}
+
+/// 種類で書けない理由。番地を 1 回解釈する。
+fn kind_reason(
+    registry: &DriverRegistry,
+    conn: &PlcConnection,
+    tag: &Tag,
+) -> Option<NotWritableReason> {
+    match write_capability(registry, conn, tag) {
+        WriteCapability::Writable => None,
+        WriteCapability::ReadOnly if has_plc_address(conn, tag) => Some(NotWritableReason::Address),
+        WriteCapability::ReadOnly => Some(NotWritableReason::Kind),
+        WriteCapability::DriverReadOnly => Some(NotWritableReason::Driver),
+        WriteCapability::Unknown => Some(NotWritableReason::Unknown),
+    }
+}
+
+/// 設定（グループの許可と印）で書けない理由。
+fn setting_reason(group: &CollectionGroup, tag: &Tag) -> Option<NotWritableReason> {
+    if !group.writable {
+        Some(NotWritableReason::Group)
+    } else if !tag.stored_writable {
+        Some(NotWritableReason::ReadOnlyMark)
+    } else {
+        None
+    }
+}
+
+/// 書けない理由。書けるなら `None`（[`effective_writable`] が真）。グループの許可によらず
+/// 番地を解釈する。
+pub(crate) fn not_writable_reason(
+    registry: &DriverRegistry,
+    conn: &PlcConnection,
+    group: &CollectionGroup,
+    tag: &Tag,
+) -> Option<NotWritableReason> {
+    kind_reason(registry, conn, tag).or_else(|| setting_reason(group, tag))
+}
+
+/// 実効の書込み可否。グループが許可していないか、印のあるタグは番地を解釈しない。
 pub(crate) fn effective_writable(
     registry: &DriverRegistry,
     conn: &PlcConnection,
     group: &CollectionGroup,
     tag: &Tag,
 ) -> bool {
-    group.writable
-        && tag.stored_writable
-        && write_capability(registry, conn, tag) == WriteCapability::Writable
+    setting_reason(group, tag).is_none() && kind_reason(registry, conn, tag).is_none()
 }
 
 /// 管理の口（REST・MCP）が返すタグ。JSON の `writable` は**実効の書込み可否**で、保存した印は
-/// `readOnlyMark`（真は「以前の設定で読み取り専用」）に分ける。
+/// `readOnlyMark`（真は「以前の設定で読み取り専用」）に分ける。書けないときは、理由を
+/// `notWritableReason` に入れる（書けるなら `null`）。
 ///
 /// 中の `Tag::stored_writable` は実効値で上書きしてあり、保存値として読むと誤る。欄を
 /// private にして、JSON にする以外の使い道を作らない。
@@ -89,10 +151,12 @@ pub(crate) struct TagResponse {
     #[serde(flatten)]
     tag: Tag,
     read_only_mark: bool,
+    not_writable_reason: Option<NotWritableReason>,
 }
 
 /// `tags` を応答にする。`connections`・`groups` は `tags` と同じ読取り（または書込みの
-/// transaction）で読んだ行を渡す。グループか接続が見つからないタグは書けない扱い。
+/// transaction）で読んだ行を渡す。グループか接続が見つからないタグは書けない扱い
+/// （理由は [`NotWritableReason::Unknown`]）。番地の解釈は 1 つのタグに 1 回。
 pub(crate) fn tag_responses(
     registry: &DriverRegistry,
     connections: &[PlcConnection],
@@ -104,14 +168,18 @@ pub(crate) fn tag_responses(
     tags.into_iter()
         .map(|mut tag| {
             let read_only_mark = !tag.stored_writable;
-            tag.stored_writable = groups.get(&tag.collection_group_id).is_some_and(|group| {
-                connections
-                    .get(&group.plc_connection_id)
-                    .is_some_and(|conn| effective_writable(registry, conn, group, &tag))
-            });
+            let owner = groups
+                .get(&tag.collection_group_id)
+                .and_then(|group| Some((connections.get(&group.plc_connection_id)?, group)));
+            let not_writable_reason = match owner {
+                Some((conn, group)) => not_writable_reason(registry, conn, group, &tag),
+                None => Some(NotWritableReason::Unknown),
+            };
+            tag.stored_writable = not_writable_reason.is_none();
             TagResponse {
                 tag,
                 read_only_mark,
+                not_writable_reason,
             }
         })
         .collect()

@@ -17,7 +17,7 @@
  * 2. **保存前の固定確認領域**（TAG-UX-B「保存前に最終外部名
  *    `{connection}.{group}.{tag}`、実機／SIM、書き込み許可を固定領域で
  *    確認できるようにする」）: {@link buildConfirmExternalName}・
- *    {@link environmentLabel}・{@link writePermissionLabel}。
+ *    {@link environmentLabel}（書き込み許可の行は `tagWritePermission.ts`）。
  *    `+page.svelte` 側は `groups`/`connections` から接続・グループ名を
  *    引いてこれらへ渡すだけの薄いラッパーを持つ（ページ側の `FormState`/
  *    `groupsFor` 等に依存させないため、ここでは素の文字列・真偽値だけを
@@ -35,7 +35,6 @@
  * ここへ切り出すことでユニットテスト対象にできる（`+page.svelte` 自体には
  * 自動テストが無い）。
  */
-import type { TagKind } from './tagRegistryAdmin';
 
 /** 「表示・スケーリング」詳細セクションに属するフィールド名。 */
 export const DISPLAY_SCALING_FIELDS = ['decimals', 'rawLo', 'rawHi', 'engLo', 'engHi'] as const;
@@ -125,18 +124,6 @@ export function buildConfirmExternalName(input: {
 export function environmentLabel(simulation: boolean | undefined): string {
 	if (simulation === undefined) return '-';
 	return simulation ? 'シミュレーション（SIM）' : '実機';
-}
-
-/**
- * 保存前確認領域の「書き込み許可」行。`writable` は `tagWritePermission.ts` の
- * `predictedWritable`（`undefined` は未確認）か、保存済みの `Tag.writable`。
- * 計算・db は、書けない理由を添える。
- */
-export function writePermissionLabel(tagKind: TagKind, writable: boolean | undefined): string {
-	if (tagKind === 'computed') return '不許可（演算タグは書き込み不可）';
-	if (tagKind === 'db') return '不許可（db タグは読み取り専用）';
-	if (writable === undefined) return '未確認';
-	return writable ? '許可' : '不許可';
 }
 
 /**

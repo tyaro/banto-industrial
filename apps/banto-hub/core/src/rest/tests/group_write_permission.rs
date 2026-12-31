@@ -1111,6 +1111,23 @@ fn edit_body(opened: &Value, comment: &str) -> Value {
         "expectedRevision": opened["revision"]})
 }
 
+/// タグの一覧の `readOnlyMark` と `notWritableReason` から数えた、グループの外せる印の
+/// タグの名前（画面の件数）。
+async fn clearable_names(env: &TestEnv, group: i64) -> Vec<Value> {
+    let (_, tags) = admin_get(&env.router, "/api/tags", &env.admin_token).await;
+    let reason = |tag: &Value| tag["notWritableReason"].as_str().map(str::to_string);
+    tags.as_array()
+        .unwrap()
+        .iter()
+        .filter(|tag| {
+            tag["collectionGroupId"] == group
+                && tag["readOnlyMark"] == true
+                && matches!(reason(tag).as_deref(), Some("group" | "readOnlyMark"))
+        })
+        .map(|tag| tag["name"].clone())
+        .collect()
+}
+
 /// 一覧に出ないタグ（番地の種類で書けない・解釈できない・印が無い・別のグループ・知らない
 /// ID）が 1 つでもあれば、空の指定と同じく 422 で、何も変えない。
 #[tokio::test]
@@ -1145,6 +1162,7 @@ async fn only_the_listed_read_only_tags_can_be_cleared() {
         .map(|tag| tag["name"].as_str().unwrap())
         .collect();
     assert_eq!(names, ["temp01", "temp02"]);
+    assert_eq!(clearable_names(&env, id).await, names);
     let rows = tag_rows(&env).await;
     let mut requests: Vec<Vec<i64>> = other.iter().map(|id| vec![temp01, *id]).collect();
     requests.extend(other.iter().map(|id| vec![*id]));
@@ -1206,10 +1224,11 @@ async fn a_change_after_the_confirmation_keeps_the_read_only_marks() {
 #[tokio::test]
 async fn a_cleared_tag_in_a_denied_group_is_writable_only_after_the_switch() {
     let env = test_env().await;
-    let (_, path) = group(&env).await;
+    let (id, path) = group(&env).await;
     let temp01 = tag_id(&env, "temp01").await;
     let (_, off) = switch(&env, &path, false).await;
     assert_eq!(off["readOnlyTags"].as_array().unwrap().len(), 2);
+    assert_eq!(clearable_names(&env, id).await, ["temp01", "temp02"]);
     let confirmation = off["confirmation"].as_str();
     let (status, body) = clear(&env, &path, &env.admin_token, confirmation, &[temp01]).await;
     assert_eq!(status, StatusCode::OK, "{body}");

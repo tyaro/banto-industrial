@@ -256,7 +256,6 @@
 		hasAnyFieldValue,
 		buildConfirmExternalName,
 		environmentLabel,
-		writePermissionLabel,
 		fieldErrorsFromList,
 		displayTagKind,
 		tagKindOptionLabel
@@ -272,10 +271,15 @@
 	import { tagFormToInput, type TagFormState as FormState } from '#lib/banto/tagFormInput.js';
 	import {
 		copyBecomesWritable,
+		READ_ONLY_MARK_LABEL,
+		hasClearableMark,
 		isNeverWritable,
+		isReadOnlyGroup,
 		writeKindTraits,
 		keepsSavedWritable,
-		predictedWritable,
+		predictedReason,
+		writableCellLabel,
+		writePermissionLabel,
 		type TagWriteTraits
 	} from '#lib/banto/tagWritePermission.js';
 	import {
@@ -603,10 +607,9 @@
 		const group = groups.find((g) => String(g.id) === form.collectionGroupId);
 		const latest = tag && latestTag(tag);
 		return writePermissionLabel(
-			form.tagKind,
 			latest && keepsSavedWritable(form, latest)
-				? latest.writable
-				: predictedWritable(
+				? latest.notWritableReason
+				: predictedReason(
 						group,
 						latest?.readOnlyMark === true,
 						writeTraits(form.tagKind, form.collectionGroupId, writableArea)
@@ -4629,18 +4632,47 @@
 	 * 「破壊的変更してよい」）。
 	 */
 
-	const filteredTags = $derived.by((): Tag[] => {
-		let list = visibleTags;
+	/** ツリーで選んだ範囲のタグ（検索の前）。 */
+	const scopedTags = $derived.by((): Tag[] => {
+		const list = visibleTags;
 		if (treeFilter.type === 'group') {
 			const groupId = treeFilter.id;
-			list = list.filter((t) => t.collectionGroupId === groupId);
+			return list.filter((t) => t.collectionGroupId === groupId);
 		} else if (treeFilter.type === 'connection') {
 			const connectionId = treeFilter.id;
 			const groupIds = new Set(
 				groups.filter((g) => g.plcConnectionId === connectionId).map((g) => g.id)
 			);
-			list = list.filter((t) => groupIds.has(t.collectionGroupId));
+			return list.filter((t) => groupIds.has(t.collectionGroupId));
 		}
+		return list;
+	});
+
+	/** 範囲の中の、「以前の設定で読み取り専用」のタグの件数（グループごと。一覧の順）。 */
+	const markedGroups = $derived.by(() => {
+		const counts = new Map<number, number>();
+		for (const { collectionGroupId: id } of scopedTags.filter(hasClearableMark)) {
+			counts.set(id, (counts.get(id) ?? 0) + 1);
+		}
+		return groups
+			.filter((g) => counts.has(g.id))
+			.map((g) => ({
+				id: g.id,
+				name: g.name,
+				connectionName: connections.find((c) => c.id === g.plcConnectionId)?.name ?? '',
+				count: counts.get(g.id) ?? 0
+			}));
+	});
+	const markedLabel = $derived(
+		`${READ_ONLY_MARK_LABEL} ${markedGroups.reduce((sum, g) => sum + g.count, 0)} 件`
+	);
+
+	function openGroupSettings(id: number): void {
+		requestView({ target: { type: 'group', id }, tab: 'settings' });
+	}
+
+	const filteredTags = $derived.by((): Tag[] => {
+		let list = scopedTags;
 		const q = searchQuery.trim().toLowerCase();
 		if (q !== '') {
 			// #1255: 旧タグモニタは外部名で検索できた。ログや SDK に出る完全な外部名
@@ -6057,8 +6089,8 @@
 				id: 'writable',
 				header: '書き込み可',
 				accessor: 'writable',
-				width: 90,
-				format: (v) => (v ? 'はい' : 'いいえ')
+				width: 250,
+				format: (_v, row) => writableCellLabel(row)
 			}
 		];
 		if (!gridEditMode) return base;
@@ -7611,6 +7643,9 @@
 					<span class="tree-selection" data-testid="tag-tree-selection">
 						{treeSelectionLabel}
 					</span>
+					{#if settingsGroup && isReadOnlyGroup(settingsGroup)}
+						<span class="read-only-badge" data-testid="tag-group-read-only">読み取り専用</span>
+					{/if}
 					<!--
 						#1255: 値の列の購読の状態（タグモニタと同じ文言。バックプレッシャ切断・
 						止まっている間は色を変える）。
@@ -7827,6 +7862,35 @@
 											bind:value={searchQuery}
 										/>
 										<span class="count">{filteredTags.length} / {visibleTags.length} 件</span>
+										{#if markedGroups.length === 1}
+											<button
+												type="button"
+												class="tool-button"
+												data-testid="tag-read-only-marks"
+												onclick={() => openGroupSettings(markedGroups[0].id)}
+											>
+												{markedLabel}
+											</button>
+										{:else if markedGroups.length > 1}
+											<Menu label={READ_ONLY_MARK_LABEL}>
+												{#snippet trigger(props)}
+													<button
+														type="button"
+														class="tool-button"
+														data-testid="tag-read-only-marks"
+														{...props}
+													>
+														{markedLabel}
+													</button>
+												{/snippet}
+												{#each markedGroups as group (group.id)}
+													<MenuItem
+														label="{group.connectionName} / {group.name}（{group.count} 件）"
+														onSelect={() => openGroupSettings(group.id)}
+													/>
+												{/each}
+											</Menu>
+										{/if}
 									</div>
 									{#if canWrite && hubStatus !== null && !gridEditAllowed}
 										<!-- T18-3e: ロックの説明バナー - `hubStatus` 取得前
@@ -8487,7 +8551,11 @@
 								>
 									{group.name}
 								</button>
-								<span class="hint">{group.periodMs}ms{group.enabled ? '' : '・無効'}</span>
+								<span class="hint">
+									{group.periodMs}ms{group.enabled ? '' : '・無効'}{isReadOnlyGroup(group)
+										? '・読み取り専用'
+										: ''}
+								</span>
 							</li>
 						{/each}
 					</ul>
@@ -9395,9 +9463,19 @@
 		white-space: nowrap;
 	}
 
+	.tool-button:hover:not(:disabled) {
+		background: color-mix(in srgb, var(--banto-primary) 8%, transparent);
+	}
+
 	.tool-button[aria-pressed='true'] {
 		background: var(--banto-bg);
 		border-color: var(--banto-primary);
+	}
+
+	.read-only-badge {
+		flex: 0 0 auto;
+		font-size: 0.75rem;
+		color: var(--banto-text-muted);
 	}
 
 	/* #1255: 値の列の購読の状態（タグモニタの状態の行と同じ見た目・文言）。 */

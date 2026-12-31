@@ -114,6 +114,70 @@ fn a_driver_without_the_write_capability_makes_a_writable_address_read_only() {
     }
 }
 
+/// 理由は、種類（種類・番地・ドライバ・不明）、グループの許可、印の順。`writable` は理由が無い
+/// ことと一致し、`effective_writable` とも食い違わない。理由が `group`・`readOnlyMark` の印の
+/// あるタグが、印を外す口の対象（書ける種類で印のあるタグ）になる。
+#[test]
+fn the_reason_puts_what_the_group_cannot_fix_first() {
+    // 書ける種類は、設定だけで決まる。
+    let drivers = crate::test_support::drivers_with_read_only_slmp();
+    for (protocol, kind, address, by_kind) in [
+        ("modbus-tcp", "plc", "40001", None),
+        ("virtual", "internal", "", None),
+        ("virtual", "computed", "", Some("kind")),
+        ("postgres", "db", "col", Some("kind")),
+        ("push", "plc", "line.temp", Some("kind")),
+        ("modbus-tcp", "plc", "30001", Some("address")),
+        ("slmp", "plc", "D100", Some("driver")),
+        ("no-driver", "plc", "D100", Some("unknown")),
+        ("modbus-tcp", "plc", "bogus", Some("unknown")),
+    ] {
+        let conn = plc_conn(1, protocol, 1);
+        for (allowed, stored, by_setting) in [
+            (true, true, None),
+            (false, true, Some("group")),
+            (true, false, Some("readOnlyMark")),
+            (false, false, Some("group")),
+        ] {
+            let case = format!("{protocol} {address:?} group={allowed} stored={stored}");
+            let (group, tag) = (group(allowed), tag(kind, address, "i16", stored));
+            let shown = tag_responses(
+                &drivers.registry,
+                std::slice::from_ref(&conn),
+                std::slice::from_ref(&group),
+                vec![tag.clone()],
+            );
+            let shown = serde_json::to_value(&shown[0]).unwrap();
+            let reason = by_kind.or(by_setting);
+            assert_eq!(shown["notWritableReason"].as_str(), reason, "{case}");
+            assert_eq!(shown["writable"], reason.is_none(), "{case}");
+            assert_eq!(
+                effective_writable(&drivers.registry, &conn, &group, &tag),
+                reason.is_none(),
+                "{case}"
+            );
+            assert_eq!(
+                shown["readOnlyMark"] == true && matches!(reason, Some("group" | "readOnlyMark")),
+                !stored && write_capability(&drivers.registry, &conn, &tag) == Writable,
+                "{case}"
+            );
+        }
+    }
+}
+
+/// グループか接続の行が無いタグも、書けない理由を持つ。
+#[test]
+fn a_tag_without_its_group_or_connection_is_unknown() {
+    let registry = test_drivers().registry;
+    for groups in [vec![], vec![group(true)]] {
+        let tags = vec![tag("internal", "", "f32", true)];
+        let shown = tag_responses(&registry, &[], &groups, tags);
+        let shown = serde_json::to_value(&shown[0]).unwrap();
+        assert_eq!(shown["writable"], false);
+        assert_eq!(shown["notWritableReason"], "unknown");
+    }
+}
+
 /// 印が失われると困るタグだけを、理由を分けて数える。印の無いタグと、どのドライバでも書けない
 /// 種類は数えない。
 #[test]

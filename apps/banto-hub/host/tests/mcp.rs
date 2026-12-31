@@ -701,7 +701,8 @@ async fn mcp_post_raw(router: &Router, bearer: &str, body: &'static [u8]) -> (St
 /// `UPDATE_MCP_TOOLS_SNAPSHOT=1 cargo test -p banto-hub-host --test mcp tools_list_snapshot`。
 /// 比較は `serde_json::Value`（オブジェクトのキー順は問わないが、配列の
 /// ツールの順は問う）、ファイルは整形した JSON。
-/// `get_tag`・`create_tag`・`update_tag` の結果の `writable` は実効の可否、`readOnlyMark` は印
+/// `get_tag`・`create_tag`・`update_tag` の結果の `writable` は実効の可否、`readOnlyMark` は印、
+/// `notWritableReason` は書けない理由
 /// （更新は印を保つ）。入力の `writable` は `null` を含めて断り、何も保存せず積まない。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tag_tools_return_the_effective_writable_and_refuse_it_as_input() {
@@ -743,24 +744,27 @@ async fn tag_tools_return_the_effective_writable_and_refuse_it_as_input() {
         assert!(!failed, "{name}: {text}");
         serde_json::from_str(&text).unwrap()
     };
-    let shown = |tag: &Value| (tag["writable"].clone(), tag["readOnlyMark"].clone());
+    let shown = |tag: &Value| {
+        ["writable", "readOnlyMark", "notWritableReason"].map(|field| tag[field].clone())
+    };
 
     let mut ids = Vec::new();
-    // (名前, 番地, グループ, 印, 実効の可否)。Modbus の 3xxxx は読み取り専用。
+    // (名前, 番地, グループ, 印, 書けない理由)。Modbus の 3xxxx は読み取り専用。
     let cases = [
-        ("off", "400001", off.id, false, false),
-        ("marked", "400002", group.id, true, false),
-        ("input", "300001", group.id, false, false),
-        ("ok", "400003", group.id, false, true),
+        ("off", "400001", off.id, false, Some("group")),
+        ("marked", "400002", group.id, true, Some("readOnlyMark")),
+        ("input", "300001", group.id, false, Some("address")),
+        ("ok", "400003", group.id, false, None),
     ];
-    for (name, address, group_id, mark, writable) in cases {
+    for (name, address, group_id, mark, reason) in cases {
         let args = json!({"name": name, "collectionGroupId": group_id, "address": address,
             "dataType": "u16"});
         let created = ok("create_tag", args).await;
         // 作成の時点では、どのタグにも印が無い。
+        let reason = reason.filter(|_| !mark);
         assert_eq!(
             shown(&created["created"]),
-            (json!(writable || mark), json!(false)),
+            [json!(reason.is_none()), json!(false), json!(reason)],
             "{name}"
         );
         ids.push(created["created"]["id"].as_i64().unwrap());
@@ -769,8 +773,8 @@ async fn tag_tools_return_the_effective_writable_and_refuse_it_as_input() {
         .execute(&app.pool)
         .await
         .unwrap();
-    for (id, (name, address, group_id, mark, writable)) in ids.iter().zip(cases) {
-        let expected = (json!(writable), json!(mark));
+    for (id, (name, address, group_id, mark, reason)) in ids.iter().zip(cases) {
+        let expected = [json!(reason.is_none()), json!(mark), json!(reason)];
         let got = ok("get_tag", json!({ "id": id })).await;
         assert_eq!(shown(&got["tag"]), expected, "get_tag {name}");
         let args = full_tag_update_args(*id, group_id, name, address, None);

@@ -86,7 +86,7 @@ const ROWS: SeedRow[] = [
 	['pump_name', 'ポンプ名', 2, '40020', 'string', null, 0]
 ];
 
-export function seedTags(): Omit<Tag, 'writable'>[] {
+export function seedTags(): Omit<Tag, 'writable' | 'notWritableReason'>[] {
 	return ROWS.map(([name, comment, group, address, dataType, unit, decimals], index) => ({
 		id: index + 1,
 		name,

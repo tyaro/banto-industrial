@@ -3,7 +3,12 @@ import {
 	copyBecomesWritable,
 	isNeverWritable,
 	keepsSavedWritable,
-	predictedWritable,
+	hasClearableMark,
+	isReadOnlyGroup,
+	predictedReason,
+	writableCellLabel,
+	writePermissionLabel,
+	type NotWritableReason,
 	writeKindTraits
 } from './tagWritePermission';
 import type { Tag } from './tagRegistryAdmin';
@@ -45,25 +50,70 @@ describe('writeKindTraits', () => {
 	});
 });
 
-describe('predictedWritable', () => {
-	it('グループの許可・印・種類の全部を満たすときだけ書ける', () => {
-		const parsed = { ...PLC, writableArea: true };
-		expect(predictedWritable({ writable: true }, false, parsed)).toBe(true);
-		expect(predictedWritable({ writable: false }, false, PLC)).toBe(false);
-		expect(predictedWritable({ writable: true }, true, PLC)).toBe(false);
-		expect(predictedWritable({ writable: true }, false, { ...PLC, tagKind: 'db' })).toBe(false);
-		expect(predictedWritable(undefined, false, PLC)).toBe(false);
+describe('predictedReason', () => {
+	const on = { writable: true };
+	const off = { writable: false };
+
+	it('書けるなら null、番地が未確認なら undefined', () => {
+		expect(predictedReason(on, false, { ...PLC, writableArea: true })).toBeNull();
+		expect(predictedReason(on, false, { tagKind: 'internal', protocol: 'virtual' })).toBeNull();
+		expect(predictedReason(on, false, { ...PLC, writableArea: undefined })).toBeUndefined();
 	});
 
-	it('番地の解析が無い PLC タグは未確認。番地なしで決まるものは偽', () => {
-		const on = { writable: true };
-		expect(predictedWritable(on, false, PLC)).toBeUndefined();
-		expect(predictedWritable({ writable: false }, false, PLC)).toBe(false);
-		expect(predictedWritable(on, true, PLC)).toBe(false);
-		expect(predictedWritable(on, false, { ...PLC, driverWritable: false })).toBe(false);
-		expect(predictedWritable(on, false, { tagKind: 'plc', protocol: 'push' })).toBe(false);
-		expect(predictedWritable(on, false, { tagKind: 'computed', protocol: 'virtual' })).toBe(false);
-		expect(predictedWritable(on, false, { tagKind: 'internal', protocol: 'virtual' })).toBe(true);
+	it('サーバーと同じ順で、最初に当たる理由を返す（種類・番地・ドライバ・グループ・印）', () => {
+		const traits = { ...PLC, writableArea: false, driverWritable: false };
+		expect(predictedReason(off, true, { ...traits, tagKind: 'computed' })).toBe('kind');
+		expect(predictedReason(off, true, { ...traits, tagKind: 'db' })).toBe('kind');
+		expect(predictedReason(off, true, { ...traits, protocol: 'push' })).toBe('kind');
+		expect(predictedReason(off, true, traits)).toBe('address');
+		expect(predictedReason(off, true, { ...traits, writableArea: true })).toBe('driver');
+		// 番地が未確認でも、ほかの理由で書けないと分かる。
+		const unknown = { ...PLC, writableArea: undefined, driverWritable: true };
+		expect(predictedReason(off, true, unknown)).toBe('group');
+		expect(predictedReason(undefined, false, unknown)).toBe('group');
+		expect(predictedReason(on, true, unknown)).toBe('readOnlyMark');
+	});
+});
+
+describe('理由の表示', () => {
+	it('一覧では、グループが理由のときだけ理由を省く', () => {
+		const cell = (notWritableReason: NotWritableReason | null) =>
+			writableCellLabel({ notWritableReason });
+		expect(cell(null)).toBe('はい');
+		expect(cell('group')).toBe('いいえ');
+		expect(cell('kind')).toBe('いいえ（計算・DB・取り込みのタグ）');
+		expect(cell('address')).toBe('いいえ（番地が読み取り専用）');
+		expect(cell('driver')).toBe('いいえ（接続の種類が書込みに未対応）');
+		expect(cell('unknown')).toBe('いいえ（番地を確認できない）');
+		expect(cell('readOnlyMark')).toBe('いいえ（以前の設定で読み取り専用）');
+	});
+
+	it('保存前の確認では、グループが理由でも出す', () => {
+		expect(writePermissionLabel(null)).toBe('許可');
+		expect(writePermissionLabel(undefined)).toBe('未確認');
+		expect(writePermissionLabel('group')).toBe('不許可（グループが読み取り専用）');
+		expect(writePermissionLabel('address')).toBe('不許可（番地が読み取り専用）');
+	});
+});
+
+describe('isReadOnlyGroup', () => {
+	it('許可していないグループ。DB Source には出さない', () => {
+		expect(isReadOnlyGroup({ writable: false, querySql: null })).toBe(true);
+		expect(isReadOnlyGroup({ writable: true, querySql: null })).toBe(false);
+		expect(isReadOnlyGroup({ writable: false, querySql: 'SELECT 1' })).toBe(false);
+	});
+});
+
+describe('hasClearableMark', () => {
+	it('印があり、理由がグループか印のタグだけ', () => {
+		const clearable = (readOnlyMark: boolean, notWritableReason: NotWritableReason | null) =>
+			hasClearableMark({ readOnlyMark, notWritableReason });
+		expect(clearable(true, 'group')).toBe(true);
+		expect(clearable(true, 'readOnlyMark')).toBe(true);
+		expect(clearable(false, 'group')).toBe(false);
+		for (const reason of ['kind', 'address', 'driver', 'unknown'] as const) {
+			expect(clearable(true, reason)).toBe(false);
+		}
 	});
 });
 

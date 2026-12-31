@@ -113,6 +113,7 @@ const tagResource: Tag = {
 	enabled: true,
 	writable: false,
 	readOnlyMark: false,
+	notWritableReason: 'group',
 	writeKind: 'normal',
 	tagKind: 'plc',
 	expression: null,

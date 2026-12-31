@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+	clearReadOnlyConfirm,
 	writePermissionConfirm,
 	writePermissionStateLabel,
 	type GroupWritePermission
@@ -118,5 +119,28 @@ describe('writePermissionConfirm', () => {
 			confirmLabel: '設定し直す',
 			danger: false
 		});
+	});
+});
+
+describe('clearReadOnlyConfirm', () => {
+	it('許可中のグループ: 書けるようになるタグ・経路・元に戻せないこと', () => {
+		const shown = info({ writable: true, readOnlyTags: tags(9), writeRoutes: ['rest'] });
+		expect(clearReadOnlyConfirm('g', shown, tags(7))).toEqual({
+			title: 'グループの設定に合わせますか？',
+			message:
+				'「g」で書けるようになるタグ 7 件\nt1、t2、t3、t4、t5 ほか 2 件\n\n' +
+				'書込みに使える公開中の経路: REST\n\nこの操作は元に戻せません。',
+			confirmLabel: '合わせる',
+			danger: true
+		});
+	});
+
+	it('許可していないグループ: 今は読み取り専用のまま', () => {
+		const { message } = clearReadOnlyConfirm('g', info({ readOnlyTags: tags(2) }), tags(1));
+		expect(message).toBe(
+			'「g」でグループの設定に合わせるタグ 1 件\nt1\n\n' +
+				'今は読み取り専用のままです。グループの書込みを許可すると、書けるようになります。\n\n' +
+				'この操作は元に戻せません。'
+		);
 	});
 });

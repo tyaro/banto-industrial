@@ -17,6 +17,7 @@ import {
 import { demoKeyRoutes } from './apiKeys';
 import type { ListParams, ListResult } from '@banto/admin-core';
 import type { PublicationSettings } from '#lib/banto/groupPublication.js';
+import type { GroupWritePermission } from '#lib/banto/groupWritePermission.js';
 import type { HeartbeatEntry } from '#lib/banto/heartbeat.js';
 import type { LocalAdminStatus } from '#lib/banto/localAdmin.js';
 import type { CollectionTimingResponse, RawStatusResponse } from '#lib/banto/hubStatus.js';
@@ -122,6 +123,25 @@ function failure(error: unknown): Response {
 		);
 	}
 	throw error;
+}
+
+/** 書込みの許可を変える口。確認した内容のヘッダが無ければ 428。 */
+function confirmedPermission(
+	change: (id: number, body: unknown, expected: string) => GroupWritePermission
+) {
+	return async (req: DemoRequest): Promise<Response> => {
+		const expected = req.headers.get('X-Banto-Expected-Write-Permission');
+		if (expected === null) {
+			return json(
+				{
+					error: 'confirmation_required',
+					message: '書込みの許可を変える前に、今の内容を確認してください。'
+				},
+				{ status: 428 }
+			);
+		}
+		return json(change(idOf(req), await req.json(), expected));
+	};
 }
 
 /** 口の本体を包み、登録の失敗を応答にする。 */
@@ -382,19 +402,16 @@ export function createHubRoutes(registry: HubRegistry = new HubRegistry()): Demo
 		{
 			method: 'PUT',
 			path: '/api/collection-groups/:id/write-permission',
-			handle: guarded(async (req) => {
-				const expected = req.headers.get('X-Banto-Expected-Write-Permission');
-				if (expected === null) {
-					return json(
-						{
-							error: 'confirmation_required',
-							message: '書込みの許可を変える前に、今の内容を確認してください。'
-						},
-						{ status: 428 }
-					);
-				}
-				return json(registry.setWritePermission(idOf(req), await req.json(), expected));
-			})
+			handle: guarded(
+				confirmedPermission((id, body, expected) => registry.setWritePermission(id, body, expected))
+			)
+		},
+		{
+			method: 'POST',
+			path: '/api/collection-groups/:id/write-permission/clear-read-only',
+			handle: guarded(
+				confirmedPermission((id, body, expected) => registry.clearReadOnly(id, body, expected))
+			)
 		},
 		{ method: 'GET', path: '/api/collection-groups', handle: () => json(registry.groups) },
 		{
