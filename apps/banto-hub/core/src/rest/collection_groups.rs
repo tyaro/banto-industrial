@@ -56,11 +56,12 @@ impl PublicationSources {
 use banto_core::BantoError;
 
 use super::{
-    commit_catalog_and_notify, default_payload_enabled, json, preflight_transaction,
-    queue_pending_registry_change, record_write, registry_before, registry_change_should_queue,
-    require_editor, storage_api_error, ApiError, AuditActor, CollectionGroup, CollectionGroupInput,
-    Deserialize, Extension, HeaderMap, IntoResponse, Json, ListParams, Path, RegistryMutationError,
-    RegistryMutationResult, Response, Serialize, State, StatusCode, TagRegistryState,
+    commit_catalog_and_notify, default_payload_enabled, expected_write_permission, json,
+    preflight_transaction, queue_pending_registry_change, record_write, registry_before,
+    registry_change_should_queue, require_editor, storage_api_error, ApiError, AuditActor,
+    CollectionGroup, CollectionGroupInput, Deserialize, Extension, HeaderMap, IntoResponse, Json,
+    ListParams, Path, RegistryMutationError, RegistryMutationResult, Response, Serialize, State,
+    StatusCode, TagRegistryState,
 };
 
 /// 未適用キューに積むグループの作成・更新の、今の形の番号（`payload.groupForm`）。
@@ -674,7 +675,7 @@ async fn change_write_permission(
         path,
     )
     .await?;
-    let Some(expected) = headers.get("x-banto-expected-write-permission") else {
+    let Some(expected) = expected_write_permission(headers) else {
         return Ok((
             StatusCode::PRECONDITION_REQUIRED,
             Json(json!({
@@ -684,8 +685,6 @@ async fn change_write_permission(
         )
             .into_response());
     };
-    // 読めない値はどの確認とも合わないので 409 になる。
-    let expected = expected.to_str().unwrap_or_default().to_string();
     // 印を外すと、タグの行も変わる。
     let changed: &'static [&'static str] = match &change {
         Change::Permission(_) => &["collection_groups"],

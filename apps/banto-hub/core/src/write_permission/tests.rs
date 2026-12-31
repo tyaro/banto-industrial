@@ -321,3 +321,99 @@ async fn a_tag_list_is_read_in_one_generation_of_tags_and_groups() {
     );
     pool.close().await;
 }
+
+/// 設計 §4.5: 新しく書けるようになるのは、新しい書けるタグと、変更の前に同じ ID で書けなかった
+/// タグだけ。1 番のグループは許可、2 番は不許可。
+#[test]
+fn only_tags_that_were_not_writable_before_are_newly_writable() {
+    let registry = test_drivers().registry;
+    let at = |id: i64, group: i64, address: &str, stored: bool| Tag {
+        id,
+        name: format!("t{id}"),
+        collection_group_id: group,
+        ..tag("plc", address, "i16", stored)
+    };
+    let snapshot = |tags: Vec<Tag>| RegistrySnapshot {
+        connections: vec![plc_conn(1, "modbus-tcp", 1)],
+        groups: vec![
+            group(true),
+            CollectionGroup {
+                id: 2,
+                name: "off".into(),
+                ..group(false)
+            },
+        ],
+        tags,
+        ..RegistrySnapshot::default()
+    };
+    let renamed = Tag {
+        name: "renamed".into(),
+        ..at(1, 1, "40001", true)
+    };
+    for (case, before, after, expected) in [
+        ("追加", None, at(1, 1, "40001", true), Some(true)),
+        (
+            "書けないグループへの追加",
+            None,
+            at(1, 2, "40001", true),
+            None,
+        ),
+        (
+            "読み取り専用の番地の追加",
+            None,
+            at(1, 1, "30001", true),
+            None,
+        ),
+        (
+            "不許可から許可のグループへの移動",
+            Some(at(1, 2, "40001", true)),
+            at(1, 1, "40001", true),
+            Some(false),
+        ),
+        (
+            "読み取り専用から書ける番地",
+            Some(at(1, 1, "30001", true)),
+            at(1, 1, "40001", true),
+            Some(false),
+        ),
+        (
+            "印のあるタグの移動",
+            Some(at(1, 2, "40001", false)),
+            at(1, 1, "40001", false),
+            None,
+        ),
+        (
+            "書けるタグの改名",
+            Some(at(1, 1, "40001", true)),
+            renamed,
+            None,
+        ),
+        (
+            "変更なし",
+            Some(at(1, 1, "40001", true)),
+            at(1, 1, "40001", true),
+            None,
+        ),
+    ] {
+        let before = snapshot(before.into_iter().collect());
+        let after = snapshot(vec![after]);
+        let newly = newly_writable_tags(&registry, &before, &after);
+        let created: Vec<bool> = newly.iter().map(|row| row.created).collect();
+        assert_eq!(created, Vec::from_iter(expected), "{case}");
+    }
+
+    // グループの許可や接続のドライバだけが変わっても、行の変わらないタグを数える。
+    let before = snapshot(vec![at(1, 2, "40001", true), at(2, 1, "40002", true)]);
+    let mut after = before.clone();
+    after.groups[1].writable = true;
+    let ids = |before: &RegistrySnapshot, after: &RegistrySnapshot| -> Vec<i64> {
+        newly_writable_tags(&registry, before, after)
+            .iter()
+            .map(|row| row.tag.id)
+            .collect()
+    };
+    assert_eq!(ids(&before, &after), [1]);
+    let mut no_driver = after.clone();
+    no_driver.connections[0].protocol = "no-driver".into();
+    assert_eq!(ids(&no_driver, &after), [1, 2]);
+}

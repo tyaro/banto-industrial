@@ -137,6 +137,7 @@ use crate::controller::{
     CollectionController, CollectionState, CollectionStatus, QuitInProgress, RunMode,
 };
 use crate::db::Db;
+use crate::hub::group_write::NewlyWritable;
 use crate::hub::{CollectorManager, TagEntry, TagMap};
 use crate::local_admin::{LocalAdminService, LocalAdminState};
 use crate::mqtt::MqttPublisher;
@@ -230,9 +231,9 @@ pub(crate) use crud::{
     RegistryQueue, LIVE_APPLY_RECOVERY_HINT,
 };
 use crud::{
-    default_payload_enabled, group_change_base, queue_pending_registry_change,
-    redact_pending_change_for_response, RegistryMutationError, RegistryMutationResult,
-    TagRegistryState,
+    default_payload_enabled, expected_write_permission, group_change_base,
+    queue_pending_registry_change, redact_pending_change_for_response, RegistryMutationError,
+    RegistryMutationResult, TagRegistryState,
 };
 pub(crate) use drivers::driver_list;
 pub(crate) use plc_connections::{
@@ -1379,6 +1380,45 @@ pub(crate) async fn preflight_transaction(
     .await
     .map_err(ApiError)?;
     Ok(snapshot)
+}
+
+/// この変更で新しく書けるようになるタグ（docs/simple-tag-setup-design.md §4.5）。変更と同じ
+/// transaction の中で呼ぶ。
+async fn newly_writable(
+    connection: &mut sqlx::SqliteConnection,
+    before: &RegistryBefore,
+    after: &RegistrySnapshot,
+) -> Result<NewlyWritable, ApiError> {
+    NewlyWritable::read(connection, &before.1, &before.0, after)
+        .await
+        .map_err(ApiError)
+}
+
+/// [`preflight_transaction`] の後に、確認の値（`expected`。無ければ見ない）が、この変更で新しく
+/// 書けるようになるタグの今の値と同じか確かめる。違えば 409。
+async fn preflight_confirmed(
+    connection: &mut sqlx::SqliteConnection,
+    before: &RegistryBefore,
+    expected: Option<&str>,
+) -> Result<RegistrySnapshot, ApiError> {
+    let snapshot = preflight_transaction(connection, before).await?;
+    if let Some(expected) = expected {
+        if newly_writable(connection, before, &snapshot)
+            .await?
+            .confirmation
+            != expected
+        {
+            return Err(write_confirmation_conflict());
+        }
+    }
+    Ok(snapshot)
+}
+
+fn write_confirmation_conflict() -> ApiError {
+    ApiError(BantoError::Conflict {
+        message: "書けるようになるタグか、公開の設定が変わりました。最新の内容を確認してからやり直してください。".into(),
+        current: None,
+    })
 }
 
 /// Production composition entry point. Registry writes update the configured

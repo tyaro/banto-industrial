@@ -30,12 +30,19 @@
 //! 「以前の設定で読み取り専用」の印（`tags.writable` が 0。§4.4）を外す操作も、同じ確認の値・
 //! 同じ反映の道を通る（[`CollectorManager::clear_read_only`]）。印を付ける操作は、この口には無い。
 //! 止めたままのグループは、許可を決め直すまで外せない。
+//!
+//! タグの追加・編集・移動で新しく書けるようになるタグの一覧と確認の値（[`NewlyWritable`]。
+//! §4.5）もここで作る。書込みを受ける経路の求め方が同じため。
 
-use super::publication::{Route, Settings};
+use super::publication::{self, Route, Settings};
 use super::CollectorManager;
 use crate::audit::{record_on_sqlite, AuditActor, AuditEntry};
 use crate::write_path::SettingRows;
-use crate::write_permission::{effective_writable, write_capability, WriteCapability};
+use crate::write_permission::{
+    effective_writable, newly_writable_tags, write_capability, WriteCapability,
+};
+use crate::write_target::TAG_EXCLUDED_FIELDS;
+use banto_broker::{canonical_json, canonical_json_without};
 use banto_collect::RegistrySnapshot;
 use banto_core::{BantoError, FieldError};
 use banto_storage::storage_error;
@@ -43,12 +50,115 @@ use banto_tags::{CollectionGroup, PlcConnection, Tag};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 /// 書込みを受ける外の経路。OPC UA と MQTT は読取りだけ。
 const WRITE_ROUTES: [Route; 3] = [Route::Rest, Route::Grpc, Route::Mcp];
+
+/// 書込みに使える公開中の経路。`stopped` はグループの公開を止めた経路か。
+fn write_routes(stopped: impl Fn(&Route) -> bool) -> Vec<Route> {
+    WRITE_ROUTES
+        .into_iter()
+        .filter(|route| !stopped(route))
+        .collect()
+}
+
+/// 変更で新しくほかのアプリから書けるようになるタグと、その確認の値（設計 §4.5）。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct NewlyWritable {
+    /// 保存のときに `x-banto-expected-write-permission` に渡す値。
+    pub(crate) confirmation: String,
+    groups: Vec<NewlyWritableGroup>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NewlyWritableGroup {
+    group_id: i64,
+    connection_name: String,
+    group_name: String,
+    tags: Vec<String>,
+    write_routes: Vec<Route>,
+}
+
+impl NewlyWritable {
+    /// 新しく書けるようになるタグが無いとき。
+    pub(crate) fn none() -> Self {
+        Self::new(Vec::new(), &[])
+    }
+
+    /// `before` は変更の前、`after` は変更を当てた後の registry。公開の停止は `conn`（変更と
+    /// 同じ取引）で読む。
+    pub(crate) async fn read(
+        conn: &mut sqlx::SqliteConnection,
+        registry: &banto_driver_api::DriverRegistry,
+        before: &RegistrySnapshot,
+        after: &RegistrySnapshot,
+    ) -> Result<Self, BantoError> {
+        let mut by_group: BTreeMap<i64, Vec<_>> = BTreeMap::new();
+        for row in newly_writable_tags(registry, before, after) {
+            by_group.entry(row.group.id).or_default().push(row);
+        }
+        if by_group.is_empty() {
+            return Ok(Self::none());
+        }
+        let stops = publication::load(conn).await?;
+        let mut groups = Vec::new();
+        let mut contents = Vec::new();
+        for (group_id, rows) in by_group {
+            let write_routes =
+                write_routes(|route| stops.get(&group_id).is_some_and(|s| s.contains(route)));
+            let owner = &rows[0];
+            // タグは、書くものと書き先を決める欄だけ（`crate::write_target` と同じ）。所属の
+            // グループも入る。新しいタグの ID は、確認と保存で同じとは限らないので入れない。
+            let mut tags: Vec<String> = rows
+                .iter()
+                .map(|row| {
+                    let mut tag = serde_json::to_value(row.tag).expect("a tag row serializes");
+                    if row.created {
+                        tag["id"] = serde_json::Value::Null;
+                    }
+                    canonical_json_without(&tag, TAG_EXCLUDED_FIELDS)
+                })
+                .collect();
+            tags.sort_unstable();
+            // 接続の設定にある秘密は参照だけで、値は無い。接続名・グループ名・周期・有効かは
+            // 書き先と無関係なので入れない（関係ない変更で断らないため）。
+            contents.push(serde_json::json!({
+                "groupId": group_id,
+                "connection": {
+                    "id": owner.connection.id,
+                    "protocol": owner.connection.protocol,
+                    "simulation": owner.connection.simulation,
+                    "settings": owner.connection.settings,
+                },
+                "writeRoutes": write_routes,
+                "tags": tags,
+            }));
+            groups.push(NewlyWritableGroup {
+                group_id,
+                connection_name: owner.connection.name.clone(),
+                group_name: owner.group.name.clone(),
+                tags: rows.iter().map(|row| row.tag.name.clone()).collect(),
+                write_routes,
+            });
+        }
+        Ok(Self::new(groups, &contents))
+    }
+
+    fn new(groups: Vec<NewlyWritableGroup>, contents: &[serde_json::Value]) -> Self {
+        let mut hash = Sha256::new();
+        hash.update(b"banto-newly-writable/v1\n");
+        hash.update(canonical_json(&serde_json::json!(contents)).as_bytes());
+        Self {
+            confirmation: hex::encode(hash.finalize()),
+            groups,
+        }
+    }
+}
 
 /// 切り替えで可否が変わるタグ、または印のあるタグ。
 #[derive(Clone, Debug, Serialize)]
@@ -327,10 +437,7 @@ impl State {
                 .map(|row| row.tag.clone())
                 .collect(),
             heartbeat_tags: self.heartbeats.clone(),
-            write_routes: WRITE_ROUTES
-                .into_iter()
-                .filter(|route| !self.stops.contains(route))
-                .collect(),
+            write_routes: write_routes(|route| self.stops.contains(route)),
             confirmation: self.confirmation(),
         }
     }
