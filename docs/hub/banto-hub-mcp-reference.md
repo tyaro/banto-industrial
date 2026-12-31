@@ -3,7 +3,7 @@
 > 2026-10-25 追記: R2b-7b #828 でドライバの接続の項目エラーは `settings.<key>`（スキーマの snake_case）になった。`push` の入れ子はその場所を返す。ホスト提供の `postgres` の旧検証は R2b-8 まで残る。R2b-7 の形による実機確認は未実施。
 
 作成日: 2026-09-05
-最終更新: 2026-11-12（接続名・グループ名の `.` の禁止を §2 に追記）。2026-10-25（R2b-7e の実装結果を追記）
+最終更新: 2026-12-31（キューに入れる前の生存信号の検査を追記）。2026-11-12（接続名・グループ名の `.` の禁止を §2 に追記）。2026-10-25（R2b-7e の実装結果を追記）
 状態: **現行**。2026-12-14 API キーの新旧方式と新規発行を §2・§6 に反映。2026-10-24（R2b-6、v0.2.0-alpha.39、[banto-hub-driver-ui-design.md](driver/banto-hub-driver-ui-design.md)）: REST の接続と設定パッケージが `settings` の形になった。2026-10-24（R2b-7a、[banto-hub-driver-r2b7-design.md](driver/banto-hub-driver-r2b7-design.md) §3）: MCP の接続ツール（`list_connections` / `create_connection` / `update_connection` / `test_connection`）も REST と同じ `{ name, protocol, enabled, simulation, settings }` の形になり、`list_drivers` を足した（破壊的。§5）。2026-10-22（R2b-2e、v0.2.0-alpha.35、[banto-hub-driver-address-design.md](driver/banto-hub-driver-address-design.md)）: §6 に「タグのアドレスの正規形と保存時の検証」を足した（`create_tag` / `update_tag` の応答の `address` は正規形、全タグを接続のドライバで検証、プロトコルの変更・グループの移動での解析し直し）。2026-10-21（[banto-hub-ingest-design.md](banto-hub-ingest-design.md) §3.1）: `create_connection` / `update_connection` の `protocol` に `push`（取り込み口）を足し、`settings`（push 専用、`stale_timeout_ms` と DB ブリッジの `bridge`）を受け渡せるようにした（§6。REST の `PlcConnectionPayload` と同じ規則で、当時は `update_connection` の省略・`null` は保存済みを保ち、`{}` でブリッジを外した。R2b-7a で丸ごと置き換えに変わった。`list_connections` の各行にも `settings`）。2026-10-21（R2a-2b、[banto-hub-ingest-design.md](banto-hub-ingest-design.md) §5）: §2 にスコープ `ingest:#{接続 id}`（`push` 接続へ値を送る。read / write / admin と直交）を足し、`create_api_key` で発行でき、`list_api_keys` の各行に `ingestTargets`（今の接続名・削除済み）を足した（§6）。送信口は R2a-2c / R2a-2d で、まだ無い。2026-10-19: §2 の「グループ名は全体で一意」を「接続内で一意」に直した（banto-tags migration 0022、オーナー決定。`create_group`/`update_group` の重複は `name` の項目エラー「この接続内では既に使用されています」）。2026-10-14（#605）: 接続ツールに `cpuType`（`Q` / `R`、省略時の作成は R、`update_connection` の省略は既存を保つ）。T19 S5（UX-41）で実装、T20 で `read_tag_now` / `write_recipe` を追加。
 2026-10-09 に #533 で `create_tag` / `update_tag` からしきい値（`thresholdH`〜`thresholdLl`）を外した（§6。値付きで送ると入力エラー、`update_tag` の必須項目からも外した）。
 2026-09-05 に実機 R08ENCPU（SLMP）でデータ面 6 ツールを検証済み、2026-09-06 に T21
@@ -247,7 +247,8 @@ MCP から banto-hub を**構成**するツール群（T21、docs/hub/banto-hub-
   投入される（REST と同じ）。**ローカル管理中（未ロックダウン）は収集中でもその場で
   commit され、収集を止めずに実行構成へ反映される**（2026-09-09 オーナー決定・#341、
   2026-09-14 実装。[tag-server-design.md](tag-server-design.md) §4.3）。収集停止中は
-  どちらの状態でも即時 commit。既存 REST の検証・commit・監査経路を共有し、抜け道を
+  どちらの状態でも即時 commit。生存信号のタグに新しく書けなくなる変更は、キューに入れる前に
+  断る（`isError`、監査には残らない）。既存 REST の検証・commit・監査経路を共有し、抜け道を
   作らない。
 - **更新（`update_*`）は全項目指定（PUT 置換）**。省略項目が既定値で黙って上書き
   されるのを防ぐため、サーバー側でも全キーの存在を検証する（欠落は `missing_fields`）。

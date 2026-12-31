@@ -156,7 +156,9 @@
 		driverFieldsOnLoad,
 		nextConnectionName,
 		validatePostgresFields,
-		type PlcConnectionFormState
+		type PlcConnectionFormState,
+		shownConnectionErrorKeys,
+		unboundErrorMessages
 	} from '#lib/banto/plcConnectionForm.js';
 	import {
 		countConnectionCascadeImpact,
@@ -1060,6 +1062,12 @@
 	}
 </script>
 
+{#snippet saveErrors()}
+	{#each unboundErrorMessages(errors, shownConnectionErrorKeys(form)) as message (message)}
+		<p class="err" role="alert">{message}</p>
+	{/each}
+{/snippet}
+
 {#snippet nameField()}
 	<label class="field">
 		名前
@@ -1659,6 +1667,8 @@
 			{/if}
 		{/if}
 
+		{@render saveErrors()}
+
 		<div class="wizard-actions">
 			{#if step > 1}
 				<button
@@ -1739,6 +1749,7 @@
 				bind:busy={clockBusy}
 			/>
 		{/if}
+		{@render saveErrors()}
 		<div class="actions">
 			<button
 				type="button"

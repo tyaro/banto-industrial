@@ -223,9 +223,11 @@ use write_control::{WRITE_CONTROL_DISABLE_OPERATION, WRITE_CONTROL_ENABLE_OPERAT
 // re-export して保つ（`crate::mcp` が使う）。
 mod crud;
 mod plc_connections;
+#[cfg(test)]
+use crud::compute_pending_base_fingerprint;
 pub(crate) use crud::{
-    commit_catalog_and_notify, compute_pending_base_fingerprint, registry_change_should_queue,
-    LIVE_APPLY_RECOVERY_HINT,
+    commit_catalog_and_notify, enqueue_registry_change, registry_change_should_queue,
+    RegistryQueue, LIVE_APPLY_RECOVERY_HINT,
 };
 use crud::{
     default_payload_enabled, group_change_base, queue_pending_registry_change,
@@ -1330,14 +1332,22 @@ fn reject_new_unwritable_heartbeats(
     before: &RegistryBefore,
     after: &RegistrySnapshot,
 ) -> Result<(), ApiError> {
-    let names = crate::write_permission::new_unwritable_heartbeats(&before.1, &before.0, after);
-    if names.is_empty() {
-        return Ok(());
+    match new_unwritable_heartbeats_message(before, after) {
+        Some(message) => Err(preflight_api_error(message)),
+        None => Ok(()),
     }
-    Err(preflight_api_error(format!(
+}
+
+/// [`reject_new_unwritable_heartbeats`] の理由の文。断らないなら `None`。
+fn new_unwritable_heartbeats_message(
+    before: &RegistryBefore,
+    after: &RegistrySnapshot,
+) -> Option<String> {
+    let names = crate::write_permission::new_unwritable_heartbeats(&before.1, &before.0, after);
+    (!names.is_empty()).then(|| format!(
         "生存信号のタグ（{}）に書き込めなくなるため、保存できません。書込みを許可しているグループの、書き込める番地に置いてください（書込みに対応していないドライバの接続には置けません）。「以前の設定で読み取り専用」のタグは生存信号にできません。",
         names.join("、")
-    )))
+    ))
 }
 
 // T21 S1-b（docs/hub/banto-hub-t21-design.md §5）: `pub(crate)` so

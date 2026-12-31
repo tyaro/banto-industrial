@@ -117,8 +117,8 @@ pub(super) struct TagRegistryState {
 /// REST（[`TagRegistryState`] 経由）と MCP（`crate::mcp::McpState` 経由）の
 /// 両方から呼べるよう、全体の状態ではなく実際に読む2つだけを受け取る
 /// （[`compute_pending_base_fingerprint`] と同じ理由・同じ規律）。二重実装を
-/// 避けるのは**判定条件**であり、queue への保存処理自体は REST/MCP で
-/// それぞれの応答形式に合わせて別実装のままである。
+/// 避けるのは判定条件と queue への保存（[`enqueue_registry_change`]）で、応答と監査は
+/// REST/MCP がそれぞれの形で行う。
 pub(crate) fn registry_change_should_queue(
     controller: &CollectionController,
     local_admin: &LocalAdminState,
@@ -183,18 +183,7 @@ pub(super) fn redact_pending_change_for_response(pending: PendingChange) -> Pend
 /// `expectedRevision` optimistic-lock mechanism — see
 /// `TagUpdateError::RevisionConflict` — adding a second guard here would be
 /// redundant).
-///
-/// T21 S1-b（docs/hub/banto-hub-t21-design.md §5）: made `pub(crate)` and takes
-/// the two services it actually reads directly (`&PlcConnectionService`/
-/// `&CollectionGroupService`) instead of the full `TagRegistryState` - this
-/// crate's private, admin-REST-only god-struct that also carries `AuthState`
-/// (which needs a live login-verification closure and cannot be cheaply
-/// fabricated from `crate::mcp`, whose API-key auth never touches it). The
-/// body and the two behaviors it implements (`plc_connections.*` /
-/// `collection_groups.*`) are otherwise unchanged - this is the minimal
-/// decoupling needed so [`crate::mcp`]'s config tools can call the exact same
-/// fingerprint logic REST uses, rather than re-implementing it.
-pub(crate) async fn compute_pending_base_fingerprint(
+pub(super) async fn compute_pending_base_fingerprint(
     plc_connections: &PlcConnectionService,
     collection_groups: &CollectionGroupService,
     source: &str,
@@ -238,6 +227,45 @@ pub(super) fn group_change_base(row: &banto_tags::CollectionGroup) -> serde_json
     base
 }
 
+/// 反映待ちに積む・当てるのに要るサービス。REST と MCP が自分の状態から作る。
+pub(crate) struct RegistryQueue<'a> {
+    pub(crate) manager: &'a CollectorManager,
+    pub(crate) plc_connections: &'a PlcConnectionService,
+    pub(crate) collection_groups: &'a CollectionGroupService,
+    pub(crate) tags: &'a TagService,
+    pub(crate) pending_changes: &'a PendingChangesService,
+}
+
+/// 接続・グループ・タグの変更を反映待ちに積む**唯一の口**（REST・MCP）: 元の行の控え・積む前の
+/// 検査（[`super::pending_changes::check_before_queue`]）・保存。断ったら何も積まない。
+/// `requested_by` は（利用者名、ロール）。
+pub(crate) async fn enqueue_registry_change(
+    queue: &RegistryQueue<'_>,
+    source: &str,
+    payload: &serde_json::Value,
+    requested_by: Option<(&str, &str)>,
+) -> Result<PendingChange, ApiError> {
+    let base_fingerprint = compute_pending_base_fingerprint(
+        queue.plc_connections,
+        queue.collection_groups,
+        source,
+        payload,
+    )
+    .await;
+    super::pending_changes::check_before_queue(queue, source, payload).await?;
+    Ok(queue
+        .pending_changes
+        .create_pending(
+            source,
+            payload,
+            queue.manager.configured_revision() as i64,
+            base_fingerprint.as_deref(),
+            requested_by.map(|(username, _)| username),
+            requested_by.map(|(_, role)| role),
+        )
+        .await?)
+}
+
 pub(super) async fn queue_pending_registry_change(
     state: &TagRegistryState,
     headers: &HeaderMap,
@@ -246,24 +274,21 @@ pub(super) async fn queue_pending_registry_change(
     status: CollectionStatus,
 ) -> RegistryMutationResult<Response> {
     let identity = actor_for_token(headers, &state.auth);
-    let base_fingerprint = compute_pending_base_fingerprint(
-        &state.plc_connections,
-        &state.collection_groups,
+    let pending = enqueue_registry_change(
+        &RegistryQueue {
+            manager: &state.manager,
+            plc_connections: &state.plc_connections,
+            collection_groups: &state.collection_groups,
+            tags: &state.tags,
+            pending_changes: &state.pending_changes,
+        },
         source,
         &payload,
+        identity
+            .as_ref()
+            .map(|v| (v.username.as_str(), v.role.as_str())),
     )
-    .await;
-    let pending = state
-        .pending_changes
-        .create_pending(
-            source,
-            &payload,
-            state.manager.configured_revision() as i64,
-            base_fingerprint.as_deref(),
-            identity.as_ref().map(|v| v.username.as_str()),
-            identity.as_ref().map(|v| v.role.as_str()),
-        )
-        .await?;
+    .await?;
 
     Ok((
         StatusCode::ACCEPTED,

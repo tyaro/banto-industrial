@@ -100,16 +100,15 @@ use crate::db::Db;
 use crate::hub::CollectorManager;
 use crate::local_admin::{LocalAdminService, LocalAdminState};
 use crate::mqtt::MqttPublisher;
-use crate::pending_changes::PendingChangesService;
+use crate::pending_changes::{PendingChange, PendingChangesService};
 use crate::rest::{
-    api_key_rejection_response, bearer_token, commit_catalog_and_notify,
-    compute_pending_base_fingerprint, compute_status, parse_requested_value, preflight_transaction,
-    queued_group_change, queued_tag_change, registry_before, run_plc_connection_test,
-    unauthorized_response, validate_grpc_settings_body, validate_mqtt_settings_request,
-    validate_store_settings_request, CollectionGroupPayload, CreateApiKeyRequest, GrpcSettingsBody,
-    IssuedApiKeyResponse, MqttSettingsRequest, MqttSettingsResponse, PlcConnectionPayload,
-    PlcConnectionTestPayload, StoreSettingsRequest, StoreSettingsResponse, TagPayload,
-    TagSpaceState,
+    api_key_rejection_response, bearer_token, commit_catalog_and_notify, compute_status,
+    enqueue_registry_change, parse_requested_value, preflight_transaction, queued_group_change,
+    queued_tag_change, registry_before, run_plc_connection_test, unauthorized_response,
+    validate_grpc_settings_body, validate_mqtt_settings_request, validate_store_settings_request,
+    CollectionGroupPayload, CreateApiKeyRequest, GrpcSettingsBody, IssuedApiKeyResponse,
+    MqttSettingsRequest, MqttSettingsResponse, PlcConnectionPayload, PlcConnectionTestPayload,
+    RegistryQueue, StoreSettingsRequest, StoreSettingsResponse, TagPayload, TagSpaceState,
 };
 use crate::sink::{SinkGroupInput, SinkGroupService, SinkStatusStore};
 
@@ -175,9 +174,7 @@ struct McpState {
     /// `PlcConnectionService::with_registry`、設計 §4.2）で構築（REST の
     /// `tag_registry_router`と同じ生成方法）。
     plc_connections: PlcConnectionService,
-    /// [`compute_pending_base_fingerprint`]が要求する2引数目 - 構成ツールは
-    /// 今スライスでは接続のみ扱うが、この関数の署名（REST と共有）は
-    /// group ソースの分岐も持つため必要。
+    /// グループ CRUD と、反映待ちに積む処理（[`RegistryQueue`]）用。
     collection_groups: CollectionGroupService,
     /// T21 S1-d（docs/hub/banto-hub-t21-design.md §4・§5）: タグ CRUD 用。
     /// `TagService::new(manager.pool())`で構築（REST の
@@ -1805,7 +1802,7 @@ fn write_recipe_advisory(entries: &[(String, Value)]) -> String {
 // pending queue）は `crate::rest` の `plc_connections_create`/
 // `plc_connections_delete`（admin REST）が使うヘルパー
 // （[`preflight_transaction`]/[`commit_catalog_and_notify`]/
-// [`compute_pending_base_fingerprint`]）をそのまま呼ぶ - 二重実装しない
+// [`enqueue_registry_change`]）をそのまま呼ぶ - 二重実装しない
 // （このモジュール doc comment「§3.7」節と同じ規律）。監査だけは MCP 固有
 // （`origin:"mcp"`・actor は API キー名）- REST の `record_write`
 // （`crate::rest`）と同じ形の `AuditEntry` を [`audit_config_action`] が
@@ -1874,6 +1871,33 @@ async fn audit_config_action(
         detail,
     )
     .await;
+}
+
+/// 構成の変更を反映待ちに積む（[`enqueue_registry_change`]、REST と同じ）。断ったときの形は、
+/// 即時の保存で断ったときと同じ。監査は積めた後に呼び出し元が行う。
+async fn queue_config_change(
+    state: &McpState,
+    ctx: &ApiKeyContext,
+    source: &str,
+    payload: &Value,
+) -> Result<PendingChange, Value> {
+    enqueue_registry_change(
+        &RegistryQueue {
+            manager: &state.manager,
+            plc_connections: &state.plc_connections,
+            collection_groups: &state.collection_groups,
+            tags: &state.tags,
+            pending_changes: &state.pending_changes,
+        },
+        source,
+        payload,
+        Some((ctx.actor_label().as_str(), "api_key")),
+    )
+    .await
+    .map_err(|err| match &err.0 {
+        banto_core::BantoError::Validation { .. } => banto_error_tool_error(&err.0),
+        other => tool_error(format!("未適用キューへの保存に失敗しました: {other}")),
+    })
 }
 
 // --- 7. list_connections -----------------------------------------------------
@@ -1964,8 +1988,8 @@ async fn tool_read_plc_clock(
 // --- 8. create_connection ----------------------------------------------------
 
 /// `crate::rest::plc_connections_create`（admin REST）と全く同じ mutation
-/// フロー - ロックダウン済みで収集中なら [`compute_pending_base_fingerprint`] →
-/// `state.pending_changes.create_pending` で pending queue に保存し、それ以外は
+/// フロー - ロックダウン済みで収集中なら [`queue_config_change`] で pending queue に
+/// 保存し、それ以外は
 /// `state.plc_connections.create_tx` → [`preflight_transaction`] →
 /// `tx.commit` → [`commit_catalog_and_notify`] を1トランザクションで実行する
 /// （順序も REST と同一）。REST との違いは監査の宛先だけ
@@ -1995,32 +2019,11 @@ async fn tool_create_connection(
             Err(err) => return Ok(banto_error_tool_error(&err)),
         };
         let payload = json!({ "input": form });
-        let base_fingerprint = compute_pending_base_fingerprint(
-            &state.plc_connections,
-            &state.collection_groups,
-            "plc_connections.create",
-            &payload,
-        )
-        .await;
-        let pending = match state
-            .pending_changes
-            .create_pending(
-                "plc_connections.create",
-                &payload,
-                state.manager.configured_revision() as i64,
-                base_fingerprint.as_deref(),
-                Some(ctx.actor_label().as_str()),
-                Some("api_key"),
-            )
-            .await
-        {
-            Ok(pending) => pending,
-            Err(err) => {
-                return Ok(tool_error(format!(
-                    "未適用キューへの保存に失敗しました: {err}"
-                )));
-            }
-        };
+        let pending =
+            match queue_config_change(state, ctx, "plc_connections.create", &payload).await {
+                Ok(pending) => pending,
+                Err(err) => return Ok(err),
+            };
         audit_config_action(
             state,
             ctx,
@@ -2138,32 +2141,11 @@ async fn tool_delete_connection(
         .is_some()
     {
         let payload = json!({ "id": id });
-        let base_fingerprint = compute_pending_base_fingerprint(
-            &state.plc_connections,
-            &state.collection_groups,
-            "plc_connections.delete",
-            &payload,
-        )
-        .await;
-        let pending = match state
-            .pending_changes
-            .create_pending(
-                "plc_connections.delete",
-                &payload,
-                state.manager.configured_revision() as i64,
-                base_fingerprint.as_deref(),
-                Some(ctx.actor_label().as_str()),
-                Some("api_key"),
-            )
-            .await
-        {
-            Ok(pending) => pending,
-            Err(err) => {
-                return Ok(tool_error(format!(
-                    "未適用キューへの保存に失敗しました: {err}"
-                )));
-            }
-        };
+        let pending =
+            match queue_config_change(state, ctx, "plc_connections.delete", &payload).await {
+                Ok(pending) => pending,
+                Err(err) => return Ok(err),
+            };
         audit_config_action(
             state,
             ctx,
@@ -2349,32 +2331,11 @@ async fn tool_update_connection(
             Err(err) => return Ok(banto_error_tool_error(&err)),
         };
         let payload = json!({ "id": id, "input": form });
-        let base_fingerprint = compute_pending_base_fingerprint(
-            &state.plc_connections,
-            &state.collection_groups,
-            "plc_connections.update",
-            &payload,
-        )
-        .await;
-        let pending = match state
-            .pending_changes
-            .create_pending(
-                "plc_connections.update",
-                &payload,
-                state.manager.configured_revision() as i64,
-                base_fingerprint.as_deref(),
-                Some(ctx.actor_label().as_str()),
-                Some("api_key"),
-            )
-            .await
-        {
-            Ok(pending) => pending,
-            Err(err) => {
-                return Ok(tool_error(format!(
-                    "未適用キューへの保存に失敗しました: {err}"
-                )));
-            }
-        };
+        let pending =
+            match queue_config_change(state, ctx, "plc_connections.update", &payload).await {
+                Ok(pending) => pending,
+                Err(err) => return Ok(err),
+            };
         audit_config_action(
             state,
             ctx,
@@ -2566,32 +2527,11 @@ async fn tool_create_group(
         .is_some()
     {
         let payload = queued_group_change(None, &input);
-        let base_fingerprint = compute_pending_base_fingerprint(
-            &state.plc_connections,
-            &state.collection_groups,
-            "collection_groups.create",
-            &payload,
-        )
-        .await;
-        let pending = match state
-            .pending_changes
-            .create_pending(
-                "collection_groups.create",
-                &payload,
-                state.manager.configured_revision() as i64,
-                base_fingerprint.as_deref(),
-                Some(ctx.actor_label().as_str()),
-                Some("api_key"),
-            )
-            .await
-        {
-            Ok(pending) => pending,
-            Err(err) => {
-                return Ok(tool_error(format!(
-                    "未適用キューへの保存に失敗しました: {err}"
-                )));
-            }
-        };
+        let pending =
+            match queue_config_change(state, ctx, "collection_groups.create", &payload).await {
+                Ok(pending) => pending,
+                Err(err) => return Ok(err),
+            };
         audit_config_action(
             state,
             ctx,
@@ -2698,32 +2638,11 @@ async fn tool_update_group(
         .is_some()
     {
         let payload = queued_group_change(Some(id), &input);
-        let base_fingerprint = compute_pending_base_fingerprint(
-            &state.plc_connections,
-            &state.collection_groups,
-            "collection_groups.update",
-            &payload,
-        )
-        .await;
-        let pending = match state
-            .pending_changes
-            .create_pending(
-                "collection_groups.update",
-                &payload,
-                state.manager.configured_revision() as i64,
-                base_fingerprint.as_deref(),
-                Some(ctx.actor_label().as_str()),
-                Some("api_key"),
-            )
-            .await
-        {
-            Ok(pending) => pending,
-            Err(err) => {
-                return Ok(tool_error(format!(
-                    "未適用キューへの保存に失敗しました: {err}"
-                )));
-            }
-        };
+        let pending =
+            match queue_config_change(state, ctx, "collection_groups.update", &payload).await {
+                Ok(pending) => pending,
+                Err(err) => return Ok(err),
+            };
         audit_config_action(
             state,
             ctx,
@@ -2829,32 +2748,11 @@ async fn tool_delete_group(
         .is_some()
     {
         let payload = json!({ "id": id });
-        let base_fingerprint = compute_pending_base_fingerprint(
-            &state.plc_connections,
-            &state.collection_groups,
-            "collection_groups.delete",
-            &payload,
-        )
-        .await;
-        let pending = match state
-            .pending_changes
-            .create_pending(
-                "collection_groups.delete",
-                &payload,
-                state.manager.configured_revision() as i64,
-                base_fingerprint.as_deref(),
-                Some(ctx.actor_label().as_str()),
-                Some("api_key"),
-            )
-            .await
-        {
-            Ok(pending) => pending,
-            Err(err) => {
-                return Ok(tool_error(format!(
-                    "未適用キューへの保存に失敗しました: {err}"
-                )));
-            }
-        };
+        let pending =
+            match queue_config_change(state, ctx, "collection_groups.delete", &payload).await {
+                Ok(pending) => pending,
+                Err(err) => return Ok(err),
+            };
         audit_config_action(
             state,
             ctx,
@@ -2999,31 +2897,9 @@ async fn tool_create_tag(
         .is_some()
     {
         let payload = queued_tag_change(json!({ "input": input }));
-        let base_fingerprint = compute_pending_base_fingerprint(
-            &state.plc_connections,
-            &state.collection_groups,
-            "tags.create",
-            &payload,
-        )
-        .await;
-        let pending = match state
-            .pending_changes
-            .create_pending(
-                "tags.create",
-                &payload,
-                state.manager.configured_revision() as i64,
-                base_fingerprint.as_deref(),
-                Some(ctx.actor_label().as_str()),
-                Some("api_key"),
-            )
-            .await
-        {
+        let pending = match queue_config_change(state, ctx, "tags.create", &payload).await {
             Ok(pending) => pending,
-            Err(err) => {
-                return Ok(tool_error(format!(
-                    "未適用キューへの保存に失敗しました: {err}"
-                )));
-            }
+            Err(err) => return Ok(err),
         };
         audit_config_action(
             state,
@@ -3131,31 +3007,9 @@ async fn tool_update_tag(
         .is_some()
     {
         let payload = queued_tag_change(json!({ "id": id, "input": input }));
-        let base_fingerprint = compute_pending_base_fingerprint(
-            &state.plc_connections,
-            &state.collection_groups,
-            "tags.update",
-            &payload,
-        )
-        .await;
-        let pending = match state
-            .pending_changes
-            .create_pending(
-                "tags.update",
-                &payload,
-                state.manager.configured_revision() as i64,
-                base_fingerprint.as_deref(),
-                Some(ctx.actor_label().as_str()),
-                Some("api_key"),
-            )
-            .await
-        {
+        let pending = match queue_config_change(state, ctx, "tags.update", &payload).await {
             Ok(pending) => pending,
-            Err(err) => {
-                return Ok(tool_error(format!(
-                    "未適用キューへの保存に失敗しました: {err}"
-                )));
-            }
+            Err(err) => return Ok(err),
         };
         audit_config_action(
             state,
@@ -3306,31 +3160,9 @@ async fn tool_delete_tag(
         .is_some()
     {
         let payload = json!({ "id": id });
-        let base_fingerprint = compute_pending_base_fingerprint(
-            &state.plc_connections,
-            &state.collection_groups,
-            "tags.delete",
-            &payload,
-        )
-        .await;
-        let pending = match state
-            .pending_changes
-            .create_pending(
-                "tags.delete",
-                &payload,
-                state.manager.configured_revision() as i64,
-                base_fingerprint.as_deref(),
-                Some(ctx.actor_label().as_str()),
-                Some("api_key"),
-            )
-            .await
-        {
+        let pending = match queue_config_change(state, ctx, "tags.delete", &payload).await {
             Ok(pending) => pending,
-            Err(err) => {
-                return Ok(tool_error(format!(
-                    "未適用キューへの保存に失敗しました: {err}"
-                )));
-            }
+            Err(err) => return Ok(err),
         };
         audit_config_action(
             state,
@@ -3396,7 +3228,7 @@ async fn tool_delete_tag(
 // `set_collection`/`set_write_control`はレジストリ mutation ではなく
 // `CollectionController`/`WriteControl`というライブ状態を直接切り替える
 // ランタイム制御 - ここまでの接続/グループ/タグ系ツールと違い、
-// pending queue（`compute_pending_base_fingerprint`/`create_pending`）も
+// pending queue（`enqueue_registry_change`）も
 // `preflight_transaction`/`commit_catalog_and_notify`も一切通らない（それらは
 // レジストリの内容が変わる mutation 専用の経路）。REST の
 // `crate::rest::collection_start`/`collection_stop`/`write_control_set`と
@@ -3554,7 +3386,7 @@ async fn audit_write_control_outcome(
 // `set_grpc_settings`/`set_mqtt_settings`/`set_retention`は
 // `crate::settings::SettingsService`のキーバリュー設定を直接読み書きする -
 // 接続/グループ/タグ系ツールと違いレジストリ mutation ではないため、
-// pending queue（`compute_pending_base_fingerprint`/`create_pending`）も
+// pending queue（`enqueue_registry_change`）も
 // `preflight_transaction`/`commit_catalog_and_notify`も一切通らない
 // （[`tool_set_collection`]のdoc comment「T21 S2-a」節と同じ理由）。
 // REST の `crate::rest::grpc_settings_put`/`mqtt_settings_put`/
@@ -4067,7 +3899,7 @@ async fn tool_lock_down(
 // と同じゲート（admin スコープ必須）・同じ監査（[`audit_config_action`]、
 // resource は`"sink_groups"`）だが、**pending queue には載らない**
 // （`crate::rest::sink_groups_router`のdoc comment参照 - sink group は PLC
-// 収集パイプラインに一切関わらないため常に即時適用。`compute_pending_base_fingerprint`
+// 収集パイプラインに一切関わらないため常に即時適用。`enqueue_registry_change`
 // も`commit_catalog_and_notify`も呼ばない - 変更後は
 // `state.events.send(ServerEvent::ResourceChanged { resource: "sink_groups"
 // })`を送るだけで、REST の`sink_groups_router`と全く同じ伝搬経路を使う）。
