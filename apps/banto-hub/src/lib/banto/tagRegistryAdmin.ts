@@ -31,6 +31,7 @@ import {
 	type RetainedDeletion
 } from './groupPublication';
 import type { GroupWritePermission } from './groupWritePermission';
+import type { NewlyWritable } from './newlyWritable';
 import type { NotWritableReason } from './tagWritePermission';
 import { CSRF_HEADER } from './setup';
 import { deferredDelete } from './deferredDelete.svelte';
@@ -958,8 +959,28 @@ export async function offsetTagAddresses(items: OffsetAddressItem[]): Promise<Pa
 	return response.items;
 }
 
-export async function createTag(input: TagInput): Promise<Tag> {
-	return httpRequest<Tag>('/api/tags', { method: 'POST', body: input });
+/**
+ * タグを保存する関数の `confirmation` は、利用者に見せた dry run の
+ * `newlyWritable.confirmation`。サーバーが保存と同じ取引で照合する
+ * （docs/hub/hub-access-simplification-design.md §5.8）。`undefined` なら照合しない。渡し忘れを
+ * 型で見つけるため、省略はできない。一括の 2 つは必ず dry run の後に保存するので `undefined` も受けない。
+ */
+export async function createTag(input: TagInput, confirmation: string | undefined): Promise<Tag> {
+	return httpRequest<Tag>('/api/tags', {
+		method: 'POST',
+		body: input,
+		expectedWritePermission: confirmation
+	});
+}
+
+/**
+ * タグの保存が、確認の値の食い違い（409 の `kind: "conflict"`）で断られたときのサーバーの文。
+ * ほかの失敗は `null`。タグの版の食い違いは形が違い、{@link TagRevisionConflictError} になる。
+ */
+export function tagSaveConflictMessage(error: unknown): string | null {
+	return error instanceof ProviderError && error.body.kind === 'conflict'
+		? error.body.message
+		: null;
 }
 
 /**
@@ -995,12 +1016,22 @@ function mapTagUpdateErrorBody(body: unknown, status: number): Error | undefined
 	return new TagRevisionConflictError(message, tag as Tag);
 }
 
-export async function updateTag(id: number, input: TagInput): Promise<Tag> {
+/** `confirmation` は {@link createTag} と同じ。 */
+export async function updateTag(
+	id: number,
+	input: TagInput,
+	confirmation: string | undefined
+): Promise<Tag> {
 	return httpRequest<Tag>(`/api/tags/${id}`, {
 		method: 'PUT',
 		body: input,
+		expectedWritePermission: confirmation,
 		mapErrorBody: mapTagUpdateErrorBody
 	});
+}
+
+export async function getTag(id: number): Promise<Tag> {
+	return httpRequest<Tag>(`/api/tags/${id}`, { method: 'GET' });
 }
 
 /** {@link getTagPresence} の 1 件ごとの期限（ミリ秒）。 */
@@ -1077,6 +1108,8 @@ export interface BatchTagsResult {
 	errors: BatchTagRowError[];
 	/** `ok && !dryRun` のときだけ存在(実際に作成されたタグ)。 */
 	tags?: Tag[];
+	/** `ok && dryRun` のときだけ存在。 */
+	newlyWritable?: NewlyWritable;
 }
 
 /**
@@ -1084,11 +1117,23 @@ export interface BatchTagsResult {
  * が展開した `TagInput[]`）と、将来の T11-2 CSV インポートが共有する。
  * `dryRun: true` は検証のみで DB 無変更（プレビュー確認後に
  * `dryRun: false` で本適用する2段階フロー — 設計「dry-run 必須」）。
+ * 保存のときは `confirmation`（{@link createTag} と同じ）を渡す。
  */
-export async function createTagsBatch(tags: TagInput[], dryRun: boolean): Promise<BatchTagsResult> {
+export function createTagsBatch(tags: TagInput[], dryRun: true): Promise<BatchTagsResult>;
+export function createTagsBatch(
+	tags: TagInput[],
+	dryRun: false,
+	confirmation: string
+): Promise<BatchTagsResult>;
+export async function createTagsBatch(
+	tags: TagInput[],
+	dryRun: boolean,
+	confirmation?: string
+): Promise<BatchTagsResult> {
 	return httpRequest<BatchTagsResult>('/api/tags/batch', {
 		method: 'POST',
-		body: { tags, dryRun }
+		body: { tags, dryRun },
+		expectedWritePermission: confirmation
 	});
 }
 
@@ -1133,21 +1178,35 @@ export interface BatchTagsUpdateResult {
 	errors: BatchTagUpdateRowError[];
 	/** `ok && !dryRun` のときだけ存在(実際に更新されたタグ)。 */
 	tags?: Tag[];
+	/** `ok && dryRun` のときだけ存在。 */
+	newlyWritable?: NewlyWritable;
 }
 
 /**
  * T18-3b の一括更新 API。`createTagsBatch`（T11-1、新規作成）の更新版 -
  * 稼働中は 202 でキュー投入される（`httpRequest` が既存どおり
  * {@link QueuedWhileRunningError} を投げる）ので、呼び出し元は他の
- * 書き込み系呼び出しと同じ catch で扱える。
+ * 書き込み系呼び出しと同じ catch で扱える。保存のときは `confirmation`
+ * （{@link createTag} と同じ）を渡す。
  */
+export function updateTagsBatch(
+	rows: BatchTagUpdateRow[],
+	dryRun: true
+): Promise<BatchTagsUpdateResult>;
+export function updateTagsBatch(
+	rows: BatchTagUpdateRow[],
+	dryRun: false,
+	confirmation: string
+): Promise<BatchTagsUpdateResult>;
 export async function updateTagsBatch(
 	rows: BatchTagUpdateRow[],
-	dryRun: boolean
+	dryRun: boolean,
+	confirmation?: string
 ): Promise<BatchTagsUpdateResult> {
 	return httpRequest<BatchTagsUpdateResult>('/api/tags/batch-update', {
 		method: 'POST',
-		body: { tags: rows, dryRun }
+		body: { tags: rows, dryRun },
+		expectedWritePermission: confirmation
 	});
 }
 

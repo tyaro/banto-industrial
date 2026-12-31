@@ -58,7 +58,11 @@ import {
 	testSavedPlcConnection,
 	updatePlcConnection,
 	createTag,
+	createTagsBatch,
+	updateTag,
 	updateTagsBatch,
+	tagSaveConflictMessage,
+	isTagRevisionConflictError,
 	listTagsPaged,
 	listTagGroupCounts,
 	parseTagAddresses,
@@ -195,7 +199,7 @@ describe('httpRequest の 202 (queued while running) 処理', () => {
 
 	it('createTag も同様に QueuedWhileRunningError で reject する', async () => {
 		mockFetchOnce({ status: 202, ok: true, body: queuedBody });
-		await expect(createTag(tagInput)).rejects.toSatisfy((err: unknown) => {
+		await expect(createTag(tagInput, undefined)).rejects.toSatisfy((err: unknown) => {
 			expect(isQueuedWhileRunningError(err)).toBe(true);
 			return true;
 		});
@@ -204,7 +208,7 @@ describe('httpRequest の 202 (queued while running) 処理', () => {
 	it('T18-3b: updateTagsBatch も同様に QueuedWhileRunningError で reject する', async () => {
 		mockFetchOnce({ status: 202, ok: true, body: queuedBody });
 		const rows: BatchTagUpdateRow[] = [{ id: 1, expectedRevision: 1, ...tagInput }];
-		await expect(updateTagsBatch(rows, false)).rejects.toSatisfy((err: unknown) => {
+		await expect(updateTagsBatch(rows, false, 'abc')).rejects.toSatisfy((err: unknown) => {
 			expect(isQueuedWhileRunningError(err)).toBe(true);
 			return true;
 		});
@@ -228,7 +232,7 @@ describe('httpRequest の通常成功パス（200/201）は 202 分岐追加の�
 
 	it('createTag は 200 で実体の Tag を resolve する', async () => {
 		mockFetchOnce({ status: 200, ok: true, body: tagResource });
-		const result = await createTag(tagInput);
+		const result = await createTag(tagInput, undefined);
 		expect(result).toEqual(tagResource);
 	});
 
@@ -242,7 +246,7 @@ describe('httpRequest の通常成功パス（200/201）は 202 分岐追加の�
 		};
 		mockFetchOnce({ status: 200, ok: true, body: batchResult });
 		const rows: BatchTagUpdateRow[] = [{ id: 1, expectedRevision: 1, ...tagInput }];
-		const result = await updateTagsBatch(rows, false);
+		const result = await updateTagsBatch(rows, false, 'abc');
 		expect(result).toEqual(batchResult);
 	});
 });
@@ -297,7 +301,7 @@ describe('T19 S2-c2（UX-40、docs/hub/banto-hub-t19-design.md §3.10）: httpRe
 
 	it('POST（変更系）では fetch の前に flush() を呼ぶ（createTag）', async () => {
 		mockFetchOnce({ status: 200, ok: true, body: tagResource });
-		await createTag(tagInput);
+		await createTag(tagInput, undefined);
 		expect(deferredDeleteFlush).toHaveBeenCalledTimes(1);
 	});
 
@@ -337,12 +341,12 @@ describe('#341 レビュー対応2: httpRequest の 500 live_reconfigure_failed 
 
 	it('タグ作成: サーバーの message をそのまま見せる（「500 Internal Server Error」にしない）', async () => {
 		mockFetchOnce({ status: 500, ok: false, body: liveApplyFailedBody });
-		await expect(createTag(tagInput)).rejects.toThrow(/変更は保存しました/);
+		await expect(createTag(tagInput, undefined)).rejects.toThrow(/変更は保存しました/);
 	});
 
 	it('タグ作成: 再反映の案内が文言に残る（保存済みなので同じ操作をやり直させない）', async () => {
 		mockFetchOnce({ status: 500, ok: false, body: liveApplyFailedBody });
-		await expect(createTag(tagInput)).rejects.toThrow(/POST \/api\/collection\/reapply/);
+		await expect(createTag(tagInput, undefined)).rejects.toThrow(/POST \/api\/collection\/reapply/);
 	});
 
 	it('接続更新（PUT）でも同じ扱いになる', async () => {
@@ -363,12 +367,12 @@ describe('#341 レビュー対応2: httpRequest の 500 live_reconfigure_failed 
 				enabled: false
 			}
 		];
-		await expect(updateTagsBatch(rows, false)).rejects.toThrow(/変更は保存しました/);
+		await expect(updateTagsBatch(rows, false, 'abc')).rejects.toThrow(/変更は保存しました/);
 	});
 
 	it('無関係な 500 は従来どおりの汎用エラーのまま（回帰ガード）', async () => {
 		mockFetchOnce({ status: 500, ok: false, body: { kind: 'storage', message: 'disk full' } });
-		await expect(createTag(tagInput)).rejects.toThrow(/disk full/);
+		await expect(createTag(tagInput, undefined)).rejects.toThrow(/disk full/);
 	});
 });
 
@@ -412,5 +416,55 @@ describe('PostgreSQL connection tests (#1010)', () => {
 			'/api/plc-connections/12/test',
 			expect.objectContaining({ method: 'POST' })
 		);
+	});
+});
+
+describe('タグの保存に付ける確認の値（docs/hub/hub-access-simplification-design.md §5.8）', () => {
+	const row: BatchTagUpdateRow = { ...tagInput, id: 1 };
+	const singles: [string, (confirmation: string | undefined) => Promise<unknown>][] = [
+		['createTag', (c) => createTag(tagInput, c)],
+		['updateTag', (c) => updateTag(1, tagInput, c)]
+	];
+	const saves: [string, (confirmation: string) => Promise<unknown>][] = [
+		...singles,
+		['createTagsBatch', (c) => createTagsBatch([tagInput], false, c)],
+		['updateTagsBatch', (c) => updateTagsBatch([row], false, c)]
+	];
+	const sentHeader = () =>
+		(vi.mocked(fetch).mock.calls[0][1]!.headers as Record<string, string>)[
+			'X-Banto-Expected-Write-Permission'
+		];
+
+	it.each(saves)('%s は渡された値をヘッダで送る', async (_, save) => {
+		mockFetchOnce({ status: 200, ok: true, body: {} });
+		await save('abc');
+		expect(sentHeader()).toBe('abc');
+	});
+
+	it.each(singles)('%s は値が無ければヘッダを付けない', async (_, save) => {
+		mockFetchOnce({ status: 200, ok: true, body: {} });
+		await save(undefined);
+		expect(sentHeader()).toBeUndefined();
+	});
+
+	it.each(saves)('%s の 409（conflict）はサーバーの文を取り出せる', async (_, save) => {
+		mockFetchOnce({ status: 409, ok: false, body: { kind: 'conflict', message: '変わりました' } });
+		const err = await save('abc').catch((e: unknown) => e);
+		expect(tagSaveConflictMessage(err)).toBe('変わりました');
+		expect(isTagRevisionConflictError(err)).toBe(false);
+	});
+
+	it('タグの版の食い違い・ほかの失敗とは区別する', async () => {
+		mockFetchOnce({
+			status: 409,
+			ok: false,
+			body: { error: 'tag_revision_conflict', message: '先に更新', tag: tagResource }
+		});
+		const revision = await updateTag(1, tagInput, 'abc').catch((e: unknown) => e);
+		expect(isTagRevisionConflictError(revision)).toBe(true);
+		expect(tagSaveConflictMessage(revision)).toBeNull();
+		mockFetchOnce({ status: 422, ok: false, body: { kind: 'validation', field_errors: [] } });
+		const invalid = await createTag(tagInput, 'abc').catch((e: unknown) => e);
+		expect(tagSaveConflictMessage(invalid)).toBeNull();
 	});
 });

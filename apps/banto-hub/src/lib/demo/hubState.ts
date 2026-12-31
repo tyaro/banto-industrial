@@ -24,7 +24,8 @@ import {
 	type GroupPublication,
 	type PublicationSettings
 } from '#lib/banto/groupPublication.js';
-import type { GroupWritePermission } from '#lib/banto/groupWritePermission.js';
+import type { GroupWritePermission, WriteRoute } from '#lib/banto/groupWritePermission.js';
+import type { NewlyWritable } from '#lib/banto/newlyWritable.js';
 import { hasClearableMark, type NotWritableReason } from '#lib/banto/tagWritePermission.js';
 import { demoDrivers } from './hubDrivers';
 import { seedConnections, seedGroups, seedTags } from './hubSeed';
@@ -170,6 +171,12 @@ export class HubRegistry {
 		return this.publication(id);
 	}
 
+	/** 書込みに使える公開中の経路。 */
+	#writeRoutes(groupId: number): WriteRoute[] {
+		const configured = this.#publication.get(groupId);
+		return (['rest', 'grpc', 'mcp'] as const).filter((route) => configured?.[route] ?? true);
+	}
+
 	writePermission(id: number): GroupWritePermission {
 		const group = this.group(id);
 		if (!group) throw new DemoNotFoundError('collection-groups', id);
@@ -188,7 +195,7 @@ export class HubRegistry {
 			),
 			readOnlyTags: named(tags.map((t) => this.tagView(t)).filter(hasClearableMark)),
 			heartbeatTags: tags.filter((t) => t.writeKind === 'heartbeat').map((t) => t.name),
-			writeRoutes: (['rest', 'grpc', 'mcp'] as const).filter((route) => configured[route]),
+			writeRoutes: this.#writeRoutes(id),
 			// ヘッダに載せるので ASCII にする。
 			confirmation: encodeURIComponent(JSON.stringify([group, configured, tags]))
 		};
@@ -396,6 +403,66 @@ export class HubRegistry {
 		if (!dryRun) this.#changed();
 	}
 
+	/**
+	 * タグを `after` にすると新しく書けるようになるタグ（本物の `newly_writable_tags`）: 新しい
+	 * タグ、書けなかったタグ、書込みに使える経路が増えるグループへ移ったタグ。
+	 */
+	#newlyWritable(after: StoredTag[]): NewlyWritable {
+		const old = new Map(this.tags.map((t) => [t.id, t]));
+		const routes = new Map(this.groups.map((g) => [g.id, this.#writeRoutes(g.id)]));
+		const gainsRoute = (from: number, to: number) =>
+			(routes.get(to) ?? []).some((route) => !routes.get(from)?.includes(route));
+		const added = after.filter((tag) => {
+			const before = old.get(tag.id);
+			if (before === tag || !this.tagWritable(tag)) return false;
+			return (
+				!before ||
+				!this.tagWritable(before) ||
+				gainsRoute(before.collectionGroupId, tag.collectionGroupId)
+			);
+		});
+		const groups = this.groups.flatMap((group) => {
+			const tags = added.filter((t) => t.collectionGroupId === group.id);
+			if (tags.length === 0) return [];
+			return [
+				{
+					groupId: group.id,
+					connectionName: this.connection(group.plcConnectionId)?.name ?? '',
+					groupName: group.name,
+					tags: tags.map((t) => t.name),
+					writeRoutes: routes.get(group.id) ?? []
+				}
+			];
+		});
+		const targets = added.map((t) => [
+			old.has(t.id) ? t.id : null,
+			t.collectionGroupId,
+			t.name,
+			t.address,
+			t.dataType
+		]);
+		const contents = groups.map((g) => [g.groupId, g.writeRoutes]);
+		// ヘッダに載せるので ASCII にする。
+		return { confirmation: encodeURIComponent(JSON.stringify([contents, targets])), groups };
+	}
+
+	/**
+	 * タグの保存。確認の値（`expected`。無ければ見ない）が合わなければ断る。`dryRun` は保存せず、
+	 * 新しく書けるようになるタグを返す。
+	 */
+	#saveTags(after: StoredTag[], dryRun: boolean, expected: string | null): NewlyWritable {
+		const newlyWritable = this.#newlyWritable(after);
+		this.#apply({ tags: after }, true);
+		if (dryRun) return newlyWritable;
+		if (expected !== null && expected !== newlyWritable.confirmation) {
+			throw new DemoConflictError(
+				'書けるようになるタグか、公開の設定が変わりました。最新の内容を確認してからやり直してください。'
+			);
+		}
+		this.#apply({ tags: after });
+		return newlyWritable;
+	}
+
 	createGroup(input: CollectionGroupInput): CollectionGroup {
 		this.#validateGroup(input, null);
 		const created: CollectionGroup = {
@@ -526,18 +593,18 @@ export class HubRegistry {
 		};
 	}
 
-	createTag(input: TagInput): Tag {
+	createTag(input: TagInput, expected: string | null = null): Tag {
 		const rejected = writableFieldErrors(input);
 		if (rejected.length > 0) throw new DemoValidationError(rejected);
 		const errors = this.validateTag(input, null);
 		if (errors.length > 0) throw new DemoValidationError(errors);
 		const created = this.#buildTag(this.#nextTagId, input, 1);
-		this.#apply({ tags: [...this.tags, created] });
+		this.#saveTags([...this.tags, created], false, expected);
 		this.#nextTagId += 1;
 		return this.tagView(created);
 	}
 
-	updateTag(id: number, input: TagInput): Tag {
+	updateTag(id: number, input: TagInput, expected: string | null = null): Tag {
 		const current = this.tag(id);
 		if (!current) throw new DemoNotFoundError('tags', id);
 		const rejected = writableFieldErrors(input);
@@ -548,7 +615,8 @@ export class HubRegistry {
 		const errors = this.validateTag(input, id);
 		if (errors.length > 0) throw new DemoValidationError(errors);
 		const updated = this.#buildTag(id, input, current.revision + 1, current);
-		this.#apply({ tags: this.tags.map((t) => (t.id === id ? updated : t)) });
+		const after = this.tags.map((t) => (t.id === id ? updated : t));
+		this.#saveTags(after, false, expected);
 		return this.tagView(updated);
 	}
 
@@ -559,7 +627,7 @@ export class HubRegistry {
 	}
 
 	/** 一括の作成。エラーがあれば 1 本も作らない。`dryRun` は検証だけ。 */
-	createTagsBatch(inputs: TagInput[], dryRun: boolean) {
+	createTagsBatch(inputs: TagInput[], dryRun: boolean, expected: string | null = null) {
 		const rejected = inputs.flatMap((input, index) => {
 			const fieldErrors = writableFieldErrors(input);
 			return fieldErrors.length > 0 ? [{ index, fieldErrors }] : [];
@@ -574,8 +642,8 @@ export class HubRegistry {
 			else pending.push(this.#buildTag(nextId++, input, 1));
 		});
 		if (errors.length > 0) return { ok: false, dryRun, count: inputs.length, errors };
-		this.#apply({ tags: [...this.tags, ...pending] }, dryRun);
-		if (dryRun) return { ok: true, dryRun, count: inputs.length, errors };
+		const newlyWritable = this.#saveTags([...this.tags, ...pending], dryRun, expected);
+		if (dryRun) return { ok: true, dryRun, count: inputs.length, errors, newlyWritable };
 		this.#nextTagId = nextId;
 		return {
 			ok: true,
@@ -586,7 +654,11 @@ export class HubRegistry {
 		};
 	}
 
-	updateTagsBatch(rows: (TagInput & { id: number })[], dryRun: boolean) {
+	updateTagsBatch(
+		rows: (TagInput & { id: number })[],
+		dryRun: boolean,
+		expected: string | null = null
+	) {
 		const rejected = rows.flatMap((row, index) => {
 			const fieldErrors = writableFieldErrors(row);
 			return fieldErrors.length > 0 ? [{ index, id: row.id, fieldErrors }] : [];
@@ -637,8 +709,9 @@ export class HubRegistry {
 		}
 		if (errors.length > 0) return { ok: false, dryRun, count: rows.length, errors };
 		const byId = new Map(updates.map((t) => [t.id, t]));
-		this.#apply({ tags: this.tags.map((t) => byId.get(t.id) ?? t) }, dryRun);
-		if (dryRun) return { ok: true, dryRun, count: rows.length, errors };
+		const after = this.tags.map((t) => byId.get(t.id) ?? t);
+		const newlyWritable = this.#saveTags(after, dryRun, expected);
+		if (dryRun) return { ok: true, dryRun, count: rows.length, errors, newlyWritable };
 		return {
 			ok: true,
 			dryRun,

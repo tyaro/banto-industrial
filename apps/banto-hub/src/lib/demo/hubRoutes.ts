@@ -442,9 +442,10 @@ export function createHubRoutes(registry: HubRegistry = new HubRegistry()): Demo
 		{
 			method: 'POST',
 			path: '/api/tags',
-			handle: guarded(async (req) =>
-				json(registry.createTag(await req.json<TagInput>()), { status: 201 })
-			)
+			handle: guarded(async (req) => {
+				const expected = req.headers.get('X-Banto-Expected-Write-Permission');
+				return json(registry.createTag(await req.json<TagInput>(), expected), { status: 201 });
+			})
 		},
 		{
 			method: 'POST',
@@ -492,7 +493,8 @@ export function createHubRoutes(registry: HubRegistry = new HubRegistry()): Demo
 			path: '/api/tags/batch',
 			handle: guarded(async (req) => {
 				const body = await req.json<{ tags: TagInput[]; dryRun: boolean }>();
-				return json(registry.createTagsBatch(body.tags, body.dryRun === true));
+				const expected = req.headers.get('X-Banto-Expected-Write-Permission');
+				return json(registry.createTagsBatch(body.tags, body.dryRun === true, expected));
 			})
 		},
 		{
@@ -500,7 +502,8 @@ export function createHubRoutes(registry: HubRegistry = new HubRegistry()): Demo
 			path: '/api/tags/batch-update',
 			handle: guarded(async (req) => {
 				const body = await req.json<{ tags: (TagInput & { id: number })[]; dryRun: boolean }>();
-				return json(registry.updateTagsBatch(body.tags, body.dryRun === true));
+				const expected = req.headers.get('X-Banto-Expected-Write-Permission');
+				return json(registry.updateTagsBatch(body.tags, body.dryRun === true, expected));
 			})
 		},
 		{
@@ -551,9 +554,10 @@ export function createHubRoutes(registry: HubRegistry = new HubRegistry()): Demo
 		{
 			method: 'PUT',
 			path: '/api/tags/:id',
-			handle: guarded(async (req) =>
-				json(registry.updateTag(idOf(req), await req.json<TagInput>()))
-			)
+			handle: guarded(async (req) => {
+				const expected = req.headers.get('X-Banto-Expected-Write-Permission');
+				return json(registry.updateTag(idOf(req), await req.json<TagInput>(), expected));
+			})
 		},
 		{
 			method: 'DELETE',

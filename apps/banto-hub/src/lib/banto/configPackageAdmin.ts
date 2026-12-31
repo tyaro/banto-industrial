@@ -724,13 +724,14 @@ async function applyConfigPackageInner(
 		const tagKey = configPackageTagKey(tag.plcConnectionName, tag.collectionGroupName, tag.name);
 		const existing = tagByKey.get(tagKey);
 		if (existing) {
-			const updated = await updateTag(existing.id, {
-				...input,
-				expectedRevision: existing.revision
-			});
+			const updated = await updateTag(
+				existing.id,
+				{ ...input, expectedRevision: existing.revision },
+				undefined
+			);
 			tagByKey.set(tagKey, updated);
 		} else {
-			const created = await createTag(input);
+			const created = await createTag(input, undefined);
 			tagByKey.set(tagKey, created);
 		}
 	}

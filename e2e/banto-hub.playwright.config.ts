@@ -106,6 +106,8 @@ const LOCAL_ADMIN_ACCOUNT_SPECS = ['**/banto-hub-lockdown-by-account.spec.ts'];
  */
 const LOCKED_DOWN_SPECS = [
 	'**/banto-hub-status-pending-apply-cancel.spec.ts',
+	// タグの保存のうち、反映待ちに積むもの（ロックダウン済み・収集中）。
+	'**/banto-hub-tags-save-queued.spec.ts',
 	'**/banto-hub-settings-guard.spec.ts',
 	// #441: セッションで開いたストリーム（`/api/v1/stream`）の失効は
 	// ロックダウン済みでしか起きない。
