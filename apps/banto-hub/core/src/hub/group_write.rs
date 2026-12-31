@@ -91,26 +91,29 @@ impl NewlyWritable {
     }
 
     /// `before` は変更の前、`after` は変更を当てた後の registry。公開の停止は `conn`（変更と
-    /// 同じ取引）で読む。
+    /// 同じ取引）で 1 回読み、前後の両方に使う（タグの変更では変わらない）。
     pub(crate) async fn read(
         conn: &mut sqlx::SqliteConnection,
         registry: &banto_driver_api::DriverRegistry,
         before: &RegistrySnapshot,
         after: &RegistrySnapshot,
     ) -> Result<Self, BantoError> {
+        let stops = publication::load(conn).await?;
+        let routes = |group_id: i64| {
+            write_routes(|route| stops.get(&group_id).is_some_and(|s| s.contains(route)))
+        };
+        let gains_route = |old: i64, new: i64| {
+            let old = routes(old);
+            routes(new).iter().any(|route| !old.contains(route))
+        };
         let mut by_group: BTreeMap<i64, Vec<_>> = BTreeMap::new();
-        for row in newly_writable_tags(registry, before, after) {
+        for row in newly_writable_tags(registry, before, after, gains_route) {
             by_group.entry(row.group.id).or_default().push(row);
         }
-        if by_group.is_empty() {
-            return Ok(Self::none());
-        }
-        let stops = publication::load(conn).await?;
         let mut groups = Vec::new();
         let mut contents = Vec::new();
         for (group_id, rows) in by_group {
-            let write_routes =
-                write_routes(|route| stops.get(&group_id).is_some_and(|s| s.contains(route)));
+            let write_routes = routes(group_id);
             let owner = &rows[0];
             // タグは、書くものと書き先を決める欄だけ（`crate::write_target` と同じ）。所属の
             // グループも入る。新しいタグの ID は、確認と保存で同じとは限らないので入れない。

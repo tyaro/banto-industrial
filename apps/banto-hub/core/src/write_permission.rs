@@ -302,7 +302,7 @@ fn unwritable_heartbeats(
         .collect()
 }
 
-/// 変更で新しく書けるようになるタグと、変更の後の持ち主。
+/// 変更で新しくほかのアプリから書けるようになるタグと、変更の後の持ち主。
 pub(crate) struct NewlyWritableTag<'a> {
     pub(crate) connection: &'a PlcConnection,
     pub(crate) group: &'a CollectionGroup,
@@ -311,13 +311,18 @@ pub(crate) struct NewlyWritableTag<'a> {
     pub(crate) created: bool,
 }
 
-/// 変更の後に実効で書けるタグのうち、変更の前に（同じ ID で）書けなかったものと、新しいタグ
-/// （設計 §4.5）。`after` のタグの順（ID の順）。行・グループ・接続が前後で同じタグは番地を
-/// 解釈しない。
+/// 変更の後に実効で書けるタグのうち、新しいタグ、変更の前に（同じ ID で）書けなかったもの、
+/// 書込みに使える公開中の経路が増えるグループへ移ったもの（設計 §4.5）。前から書けるタグでも、
+/// 公開を止めたグループから公開中のグループへ移せば、新しくほかのアプリから書ける。
+///
+/// `gains_route` は、前のグループの ID と後のグループの ID から、前に無い経路が後にあるかを
+/// 答える。グループが変わったタグにだけ尋ねる。結果は `after` のタグの順（ID の順）。
+/// 行・グループ・接続が前後で同じタグは番地を解釈しない。
 pub(crate) fn newly_writable_tags<'a>(
     registry: &DriverRegistry,
     before: &RegistrySnapshot,
     after: &'a RegistrySnapshot,
+    gains_route: impl Fn(i64, i64) -> bool,
 ) -> Vec<NewlyWritableTag<'a>> {
     let old_owners = group_owners(before);
     let owners = group_owners(after);
@@ -346,12 +351,18 @@ pub(crate) fn newly_writable_tags<'a>(
                         .is_some_and(|owner| writable(*owner, old))
                 })
             };
-            (writable(owner, tag) && !was_writable()).then_some(NewlyWritableTag {
-                connection: owner.0,
-                group: owner.1,
-                tag,
-                created: old.is_none(),
-            })
+            let moved_to_new_route = old.is_some_and(|old| {
+                old.collection_group_id != tag.collection_group_id
+                    && gains_route(old.collection_group_id, tag.collection_group_id)
+            });
+            (writable(owner, tag) && (moved_to_new_route || !was_writable())).then_some(
+                NewlyWritableTag {
+                    connection: owner.0,
+                    group: owner.1,
+                    tag,
+                    created: old.is_none(),
+                },
+            )
         })
         .collect()
 }

@@ -237,6 +237,99 @@ async fn acceptance_15_a_save_after_a_relevant_change_is_a_conflict() {
     }
 }
 
+/// `group` の `routes`（JSON の配列）の公開を止める。
+async fn stop_routes(env: &TestEnv, group: &str, routes: &str) {
+    sql(
+        env,
+        &format!(
+            "INSERT INTO hub_group_publication (group_id, route)
+             SELECT g.id, r.value FROM collection_groups g, json_each('{routes}') r
+             WHERE g.name = '{group}'"
+        ),
+    )
+    .await;
+}
+
+/// `slow` を許可して公開を全部止める。`mover` は前から実効で書けるが、外からは書けない。
+async fn allowed_but_unpublished_slow() -> Fixture {
+    let fx = Fixture::new().await;
+    sql(
+        &fx.env,
+        "UPDATE collection_groups SET writable = 1 WHERE name = 'slow'",
+    )
+    .await;
+    let all = r#"["opcua", "rest", "grpc", "mcp", "mqtt"]"#;
+    stop_routes(&fx.env, "slow", all).await;
+    fx
+}
+
+/// 公開を全部止めた許可済みのグループから公開中のグループへの移動は、前から書けるタグでも数える。
+#[tokio::test]
+async fn a_move_of_a_writable_tag_to_a_published_group_is_listed() {
+    let fx = allowed_but_unpublished_slow().await;
+    stop_routes(&fx.env, "fast", r#"["grpc", "mcp"]"#).await;
+    let row = fx.row("batch-update", fx.fast, "40030");
+    let shown = fx.confirm("batch-update", &[row]).await;
+    assert_eq!(
+        shown["groups"],
+        json!([{"groupId": fx.fast, "connectionName": "line1", "groupName": "fast",
+            "tags": ["mover"], "writeRoutes": ["rest"]}])
+    );
+}
+
+/// 経路の増えない移動は数えず、確認の後に移動先の経路が増えたら 409 で何も保存しない。
+#[tokio::test]
+async fn a_route_opened_after_confirming_a_move_is_a_conflict() {
+    let fx = allowed_but_unpublished_slow().await;
+    let env = &fx.env;
+    for port in ["update", "batch-update"] {
+        stop_routes(env, "fast", r#"["rest", "grpc", "mcp"]"#).await;
+        let row = fx.row(port, fx.fast, "40030");
+        let shown = fx.confirm(port, std::slice::from_ref(&row)).await;
+        assert_eq!(shown["groups"], json!([]), "{port}");
+        sql(
+            env,
+            "DELETE FROM hub_group_publication
+             WHERE group_id = (SELECT id FROM collection_groups WHERE name = 'fast')",
+        )
+        .await;
+        let before = tag_rows(env).await;
+        let (status, body) = fx.save(port, confirmation(&shown), row).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{port}: {body}");
+        assert_eq!(body["kind"], "conflict", "{port}: {body}");
+        assert_eq!(tag_rows(env).await, before, "{port}");
+    }
+}
+
+/// 複数のグループが混ざる一括追加の確認の値は、行の順によらない。同じ件数で 1 行を別のタグに
+/// 入れ替えると変わる。
+#[tokio::test]
+async fn the_confirmation_depends_on_the_tags_and_not_on_the_row_order() {
+    let fx = Fixture::new().await;
+    sql(
+        &fx.env,
+        "UPDATE collection_groups SET writable = 1 WHERE name = 'mid'",
+    )
+    .await;
+    let row = |name: &str, group: i64, address: &str| payload(name, group, address, "normal");
+    let mut rows = vec![
+        row("a", fx.fast, "40040"),
+        row("b", fx.mid, "40041"),
+        row("c", fx.fast, "40042"),
+        row("d", fx.mid, "40043"),
+    ];
+    let shown = fx.confirm("batch", &rows).await;
+    assert_eq!(shown["groups"].as_array().unwrap().len(), 2, "{shown}");
+    for order in [[3, 2, 1, 0], [2, 0, 3, 1]] {
+        let reordered = order.map(|i: usize| rows[i].clone());
+        let again = fx.confirm("batch", &reordered).await;
+        assert_eq!(again["confirmation"], shown["confirmation"], "{order:?}");
+    }
+    rows[2] = row("e", fx.fast, "40042");
+    let swapped = fx.confirm("batch", &rows).await;
+    assert_ne!(swapped["confirmation"], shown["confirmation"]);
+}
+
 /// 確認の後に無関係な所（別のグループのタグ、接続名・グループ名・周期・説明）が変わっても
 /// 保存できる。ヘッダが無ければ、書けるタグが増えても今までどおり保存する。
 #[tokio::test]

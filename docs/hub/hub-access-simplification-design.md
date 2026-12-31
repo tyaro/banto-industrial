@@ -272,7 +272,7 @@ CREATE TABLE hub_group_publication (
 
 ### 5.8 タグの変更で書けるようになるタグの確認
 
-タグの追加・編集・移動・CSV で、新しくほかのアプリから書けるようになるタグを、保存の前に確かめる（[設計](../simple-tag-setup-design.md#45-変更した後の構成で確かめる)）。
+タグの追加・編集・移動・CSV で、新しくほかのアプリから書けるようになるタグを、保存の前に確かめる（[設計](../simple-tag-setup-design.md#45-変更した後の構成で確かめる)）。新しい書けるタグと書けなかったタグのほか、前から書けるタグも、書込みに使える公開中の経路が増えるグループへ移すときは入る。
 
 - `POST /api/tags/batch`・`POST /api/tags/batch-update` の `dryRun: true` が成功すると（`ok: true`）、応答に `newlyWritable` が付く。何も保存しない。1 件の追加（`POST /api/tags`）・編集（`PUT /api/tags/{id}`）も、同じ内容の 1 行の dry-run で確かめる。
 

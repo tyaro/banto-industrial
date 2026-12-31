@@ -1382,7 +1382,7 @@ pub(crate) async fn preflight_transaction(
     Ok(snapshot)
 }
 
-/// この変更で新しく書けるようになるタグ（docs/simple-tag-setup-design.md §4.5）。変更と同じ
+/// この変更で新しくほかのアプリから書けるようになるタグ（docs/simple-tag-setup-design.md §4.5）。変更と同じ
 /// transaction の中で呼ぶ。
 async fn newly_writable(
     connection: &mut sqlx::SqliteConnection,
