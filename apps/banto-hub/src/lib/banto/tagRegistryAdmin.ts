@@ -348,7 +348,7 @@ export const DB_TAG_ALLOWED_DATA_TYPES: readonly TagDataType[] = [
  * - `plc` (default/existing): value from the collection task, `address`
  *   required, `expression` forbidden.
  * - `computed`: value from evaluating `expression` (banto-expr); `address`
- *   forbidden, `expression` required, `writable` forced false server-side
+ *   forbidden, `expression` required, never writable
  *   (write attempts always 403 — "値は式が決める").
  * - `internal`: value from client writes, held entirely in the tag space
  *   (never sent to a PLC); `address`/`expression` both forbidden, `retain`
@@ -358,9 +358,7 @@ export const DB_TAG_ALLOWED_DATA_TYPES: readonly TagDataType[] = [
  *   **result column name** (not a PLC address, `^[A-Za-z_][A-Za-z0-9_]*$`,
  *   ≤ {@link MAX_DB_COLUMN_NAME_LEN} chars, compared verbatim), `expression`
  *   forbidden, `dataType !== 'string'` (v1 is numeric/bool/timestamp only),
- *   `writable` normalized to `false` server-side (not an error, unlike
- *   `computed` — mirrors `banto_tags::tag::validate_tag_input`'s `DB_TAG_KIND`
- *   arm).
+ *   never writable.
  *
  * Placement is enforced server-side (`banto_tags::tag::validate_tag_kind_placement`):
  * `computed` only under the `calc` connection, `internal` only under `mem`,
@@ -416,7 +414,7 @@ export function isValidDbColumnAddress(address: string): boolean {
  */
 export type StringEncoding = 'utf8' | 'shift_jis';
 
-/** #1502 段 1a: 書込みの種類。`heartbeat`（生存信号）は `writable` のタグだけ。 */
+/** #1502 段 1a: 書込みの種類。`heartbeat`（生存信号）は書けるタグだけ。 */
 export type TagWriteKind = 'normal' | 'heartbeat';
 
 export const TAG_KIND_OPTIONS: { value: TagKind; label: string }[] = [
@@ -452,9 +450,14 @@ export interface Tag {
 	unit: string | null;
 	decimals: number;
 	enabled: boolean;
-	/** Per-tag write opt-in (T2-3, docs/hub/tag-server-design.md §6 item 1). */
+	/**
+	 * 実効の書込み可否（グループの許可・印・番地などの種類。サーバーが求める。
+	 * docs/simple-tag-setup-design.md §4.3）。入力ではない。
+	 */
 	writable: boolean;
-	/** #1502 段 1a: 書込みの種類。`heartbeat` は `writable` のタグだけ（サーバーが 422）。 */
+	/** 「以前の設定で読み取り専用」の印。真ならグループが許可していても書けない。 */
+	readOnlyMark: boolean;
+	/** #1502 段 1a: 書込みの種類。`heartbeat` は書けるタグだけ（サーバーが 422）。 */
 	writeKind: TagWriteKind;
 	/** T6-2: tag species — see {@link TagKind}. */
 	tagKind: TagKind;
@@ -495,8 +498,6 @@ export interface TagInput {
 	unit?: string | null;
 	decimals: number;
 	enabled: boolean;
-	/** 保存する書込みの印。送らない。サーバーが断るようになったら消す（デモの模擬だけが使う）。 */
-	writable?: boolean;
 	/** #1502 段 1a: `#[serde(default)]`（= `'normal'`）on the backend。 */
 	writeKind?: TagWriteKind;
 	/** T6-2: `#[serde(default)]` (= `"plc"`) on the backend. */

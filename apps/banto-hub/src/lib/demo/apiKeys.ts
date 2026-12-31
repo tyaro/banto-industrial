@@ -46,7 +46,7 @@ function preview(
 			entry.additionalTagCount++;
 			groups.set(group.id, entry);
 		}
-		if (tag.writable && !scopes.includes('write:' + externalName))
+		if (registry.tagWritable(tag) && !scopes.includes('write:' + externalName))
 			writeTags.push({ tagId: tag.id, externalName, routes });
 	}
 	const legacyReadOnlyKeys = [...keys.values()]

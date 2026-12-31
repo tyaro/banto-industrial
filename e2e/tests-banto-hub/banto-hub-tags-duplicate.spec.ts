@@ -11,12 +11,14 @@
  * リトライで `beforeAll` が再走したときのための冪等掃除を持つ
  * （`banto-hub-tags-revision.spec.ts` の `cleanupExistingFixtures` と同型）。
  */
-import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
+import { expect, test, type APIRequestContext, type Locator, type Page } from '@playwright/test';
 import { CSRF_HEADERS, fetchAuthToken, injectAuthToken } from './banto-hub-auth';
 
 const RUN_ID = Date.now();
 const CONNECTION_NAME = `e2e-dup-plc-${RUN_ID}`;
 const GROUP_NAME = `e2e-dup-group-${RUN_ID}`;
+const CLOSED_GROUP_NAME = `e2e-dup-closed-${RUN_ID}`;
+const CLOSED_TAG_NAME = `e2e-dup-closed-src-${RUN_ID}`;
 const SOURCE_TAG_NAME = `e2e-dup-src-${RUN_ID}`;
 const DUPLICATE_TAG_NAME = `${SOURCE_TAG_NAME}_copy`;
 const SOURCE_ADDRESS = '40001';
@@ -33,6 +35,7 @@ interface TagResponse {
 	address: string;
 	unit: string | null;
 	collectionGroupId: number;
+	writable: boolean;
 }
 
 /**
@@ -49,8 +52,9 @@ async function cleanupExistingFixtures(
 	const groupsRes = await request.get('/api/collection-groups', { headers });
 	if (groupsRes.ok()) {
 		const groups = (await groupsRes.json()) as Array<{ id: number; name: string }>;
-		const existingGroup = groups.find((g) => g.name === GROUP_NAME);
-		if (existingGroup) {
+		for (const existingGroup of groups.filter((g) =>
+			[GROUP_NAME, CLOSED_GROUP_NAME].includes(g.name)
+		)) {
 			const tagsRes = await request.get('/api/tags', { headers });
 			if (tagsRes.ok()) {
 				const tags = (await tagsRes.json()) as Array<{ id: number; collectionGroupId: number }>;
@@ -191,5 +195,75 @@ test.describe.serial('banto-hub タグ複製 (T18-3a)', () => {
 		expect(source?.unit).toBe(SOURCE_UNIT);
 		// 複製元と同名のタグは依然1件だけ（複製で名前が衝突していない）。
 		expect(tags.filter((t) => t.name === SOURCE_TAG_NAME)).toHaveLength(1);
+		// 書込みを許可しているグループの、書ける番地への写しは書ける。
+		expect(duplicated[0].writable).toBe(true);
+	});
+
+	/** 一覧から `sourceName` を開いて複製し、名前・番地を入れた状態の新規作成ペインを返す。 */
+	async function openDuplicate(sourceName: string, name: string, address: string) {
+		await page.goto('/tags');
+		await page.getByPlaceholder('名前・アドレスで検索').fill(sourceName);
+		await page.getByRole('gridcell', { name: sourceName, exact: true }).click();
+		await page
+			.getByRole('complementary', { name: `${sourceName} を編集` })
+			.getByTestId('tag-duplicate-button')
+			.click();
+		const create = page.getByRole('complementary', { name: '新規作成' });
+		await create.getByLabel('名前').fill(name);
+		await create.getByLabel('アドレス').fill(address);
+		return create;
+	}
+
+	async function saveAndReadWritable(create: Locator, name: string): Promise<boolean | undefined> {
+		await create.getByRole('button', { name: '保存して閉じる' }).click();
+		await expect(create).toBeHidden();
+		const tagsRes = await page.request.get('/api/tags', { headers: authedHeaders });
+		expect(tagsRes.ok()).toBe(true);
+		return ((await tagsRes.json()) as TagResponse[]).find((t) => t.name === name)?.writable;
+	}
+
+	test('3. 読み取り専用の番地へ複製したタグは書けない', async () => {
+		const name = `${SOURCE_TAG_NAME}_ro`;
+		const create = await openDuplicate(SOURCE_TAG_NAME, name, '30001');
+		await expect(create.getByTestId('tag-duplicate-becomes-writable')).toHaveCount(0);
+		expect(await saveAndReadWritable(create, name)).toBe(false);
+	});
+
+	test('4. 書込みを許可していないグループから、許可のあるグループへの複製は書ける', async () => {
+		const groupsRes = await page.request.get('/api/collection-groups', { headers: authedHeaders });
+		const connectionId = (
+			(await groupsRes.json()) as Array<{ id: number; plcConnectionId: number }>
+		).find((g) => g.id === groupId)!.plcConnectionId;
+		const closedRes = await page.request.post('/api/collection-groups', {
+			headers: authedHeaders,
+			data: {
+				name: CLOSED_GROUP_NAME,
+				plcConnectionId: connectionId,
+				periodMs: 1000,
+				enabled: true,
+				writable: false
+			}
+		});
+		expect(closedRes.ok()).toBe(true);
+		const tagRes = await page.request.post('/api/tags', {
+			headers: authedHeaders,
+			data: {
+				name: CLOSED_TAG_NAME,
+				collectionGroupId: ((await closedRes.json()) as { id: number }).id,
+				address: '40021',
+				dataType: 'i16',
+				decimals: 0,
+				enabled: true,
+				tagKind: 'plc'
+			}
+		});
+		expect(tagRes.ok()).toBe(true);
+		expect(((await tagRes.json()) as TagResponse).writable).toBe(false);
+
+		const name = `${CLOSED_TAG_NAME}_copy`;
+		const create = await openDuplicate(CLOSED_TAG_NAME, name, '40031');
+		await create.locator('#tag-group').selectOption(String(groupId));
+		await expect(create.getByTestId('tag-duplicate-becomes-writable')).toBeVisible();
+		expect(await saveAndReadWritable(create, name)).toBe(true);
 	});
 });

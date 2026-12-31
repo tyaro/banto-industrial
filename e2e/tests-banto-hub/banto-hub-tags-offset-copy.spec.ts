@@ -20,6 +20,8 @@ import { CSRF_HEADERS, fetchAuthToken, groupNodeByName, injectAuthToken } from '
 
 const CONNECTION_NAME = 'e2e-offsetcopy-plc';
 const GROUP_NAME = 'e2e-offsetcopy-group';
+const CLOSED_GROUP_NAME = 'e2e-offsetcopy-closed';
+const CLOSED_TAG = 'closed01';
 /** デバイス名由来タグ（名前がそのアドレスのデバイス表記そのもの）。 */
 const DEVICE_NAME_TAG = 'D3000';
 /** 意味のある構造体名タグ（末尾に数字を付ける命名ルールの対象）。 */
@@ -30,12 +32,14 @@ interface TagResponse {
 	name: string;
 	collectionGroupId: number;
 	address: string;
+	writable: boolean;
 }
 
 test.describe.serial('banto-hub オフセットコピー DOM (T20 ②b)', () => {
 	let page: Page;
 	let authedHeaders: Record<string, string>;
 	let groupId: number;
+	let connectionId: number;
 
 	test.beforeAll(async ({ browser }) => {
 		page = await browser.newPage();
@@ -60,6 +64,7 @@ test.describe.serial('banto-hub オフセットコピー DOM (T20 ②b)', () => 
 		});
 		expect(connectionRes.ok()).toBe(true);
 		const connection = (await connectionRes.json()) as { id: number };
+		connectionId = connection.id;
 
 		const groupRes = await page.request.post('/api/collection-groups', {
 			headers: authedHeaders,
@@ -173,6 +178,9 @@ test.describe.serial('banto-hub オフセットコピー DOM (T20 ②b)', () => 
 				(t) => t.name === 'temp02' && t.collectionGroupId === groupId && t.address === 'D3101'
 			)
 		).toBe(true);
+		for (const name of ['D3100', 'temp02']) {
+			expect(tags.find((t) => t.name === name)?.writable).toBe(true);
+		}
 
 		// 一覧（グリッド）にも反映されていること（D3100 も名前=アドレスなので `.first()`）。
 		await expect(page.getByRole('gridcell', { name: 'D3100', exact: true }).first()).toBeVisible();
@@ -209,5 +217,49 @@ test.describe.serial('banto-hub オフセットコピー DOM (T20 ②b)', () => 
 		const tagsBefore = await fetchTags();
 		const before3100 = tagsBefore.filter((t) => t.name === 'D3100').length;
 		expect(before3100).toBe(1);
+	});
+
+	test('書込みを許可していないグループのタグのコピーは書けない', async () => {
+		const groupRes = await page.request.post('/api/collection-groups', {
+			headers: authedHeaders,
+			data: {
+				name: CLOSED_GROUP_NAME,
+				plcConnectionId: connectionId,
+				periodMs: 1000,
+				enabled: true,
+				writable: false
+			}
+		});
+		expect(groupRes.ok()).toBe(true);
+		const tagRes = await page.request.post('/api/tags', {
+			headers: authedHeaders,
+			data: {
+				name: CLOSED_TAG,
+				collectionGroupId: ((await groupRes.json()) as { id: number }).id,
+				address: 'D3200',
+				dataType: 'i16',
+				decimals: 0,
+				enabled: true,
+				tagKind: 'plc'
+			}
+		});
+		expect(tagRes.ok()).toBe(true);
+
+		await page.goto('/tags');
+		await groupNodeByName(page, CLOSED_GROUP_NAME).click();
+		const toggle = page.getByTestId('tag-selection-mode-toggle');
+		if ((await toggle.textContent())?.includes('複数選択を終了') !== true) {
+			await toggle.click();
+		}
+		await page.getByRole('gridcell', { name: CLOSED_TAG, exact: true }).click();
+		await page.getByTestId('tag-bulk-offset-copy-open').click();
+		await page.getByTestId('tag-bulk-offset-copy-words').fill('100');
+		await expect(page.getByTestId('tag-bulk-offset-copy-becomes-writable')).toHaveCount(0);
+		await page.getByTestId('tag-bulk-offset-copy-validate').click();
+		await expect(page.getByText('オフセットコピーの検証OK: 1件登録できます')).toBeVisible();
+		await page.getByTestId('tag-bulk-offset-copy-apply').click();
+		await expect(page.getByText('オフセットコピーで1件のタグを複製しました')).toBeVisible();
+
+		expect((await fetchTags()).find((t) => t.address === 'D3300')?.writable).toBe(false);
 	});
 });

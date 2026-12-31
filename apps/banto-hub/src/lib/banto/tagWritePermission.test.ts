@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { copyBecomesWritable, isNeverWritable, provisionalWritable } from './tagWritePermission';
+import { copyBecomesWritable, isNeverWritable, predictedWritable } from './tagWritePermission';
 
 const PLC = { tagKind: 'plc', protocol: 'slmp' } as const;
 
@@ -19,38 +19,28 @@ describe('isNeverWritable', () => {
 	});
 });
 
-describe('provisionalWritable', () => {
-	it('グループの許可・印・種類がそろったときだけ真', () => {
-		expect(provisionalWritable({ writable: true }, { writable: true }, PLC)).toBe(true);
-		expect(provisionalWritable({ writable: false }, { writable: true }, PLC)).toBe(false);
-		expect(provisionalWritable({ writable: true }, { writable: false }, PLC)).toBe(false);
-		expect(
-			provisionalWritable({ writable: true }, { writable: true }, { ...PLC, tagKind: 'db' })
-		).toBe(false);
-	});
-
-	it('これから作るタグには印が無い。グループが未選択なら偽', () => {
-		expect(provisionalWritable({ writable: true }, undefined, PLC)).toBe(true);
-		expect(provisionalWritable(undefined, undefined, PLC)).toBe(false);
+describe('predictedWritable', () => {
+	it('グループの許可・印・種類の全部を満たすときだけ書ける', () => {
+		expect(predictedWritable({ writable: true }, false, PLC)).toBe(true);
+		expect(predictedWritable({ writable: false }, false, PLC)).toBe(false);
+		expect(predictedWritable({ writable: true }, true, PLC)).toBe(false);
+		expect(predictedWritable({ writable: true }, false, { ...PLC, tagKind: 'db' })).toBe(false);
+		expect(predictedWritable(undefined, false, PLC)).toBe(false);
 	});
 });
 
 describe('copyBecomesWritable', () => {
 	const on = { writable: true };
 	const off = { writable: false };
-	const copy = { group: on, traits: PLC };
 
-	it('書けない元（印、または許可の無いグループ）から書けるタグができるときだけ真', () => {
-		expect(copyBecomesWritable({ group: on, tag: off, traits: PLC }, copy)).toBe(true);
-		expect(copyBecomesWritable({ group: off, tag: on, traits: PLC }, copy)).toBe(true);
-		expect(copyBecomesWritable({ group: on, tag: on, traits: PLC }, copy)).toBe(false);
+	it('書けない元から書けるタグができるときだけ真', () => {
+		expect(copyBecomesWritable(off, on, PLC)).toBe(true);
+		expect(copyBecomesWritable(on, on, PLC)).toBe(false);
 	});
 
 	it('新しいタグが書けないなら偽', () => {
-		const source = { group: on, tag: off, traits: PLC };
-		expect(copyBecomesWritable(source, { group: off, traits: PLC })).toBe(false);
-		expect(
-			copyBecomesWritable(source, { group: on, traits: { ...PLC, writableArea: false } })
-		).toBe(false);
+		expect(copyBecomesWritable(off, off, PLC)).toBe(false);
+		expect(copyBecomesWritable(off, on, { ...PLC, writableArea: false })).toBe(false);
+		expect(copyBecomesWritable(off, on, { ...PLC, driverWritable: false })).toBe(false);
 	});
 });

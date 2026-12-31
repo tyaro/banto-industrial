@@ -272,7 +272,8 @@
 	import {
 		copyBecomesWritable,
 		isNeverWritable,
-		provisionalWritable
+		predictedWritable,
+		type TagWriteTraits
 	} from '#lib/banto/tagWritePermission.js';
 	import {
 		effectiveWriteKind,
@@ -587,18 +588,29 @@
 		writableArea: boolean | undefined
 	): string {
 		const group = groups.find((g) => String(g.id) === form.collectionGroupId);
-		const protocol = connectionForGroupId(form.collectionGroupId)?.protocol;
 		return writePermissionLabel(
 			form.tagKind,
-			provisionalWritable(group, tag, { tagKind: form.tagKind, protocol, writableArea })
+			predictedWritable(
+				group,
+				tag?.readOnlyMark === true,
+				writeTraits(form.tagKind, form.collectionGroupId, writableArea)
+			)
 		);
 	}
 
-	/** 一覧の「書き込み可」の列。 */
-	function rowWritable(row: Tag): boolean {
-		const group = groups.find((g) => g.id === row.collectionGroupId);
-		const protocol = connectionForGroupId(String(row.collectionGroupId))?.protocol;
-		return provisionalWritable(group, row, { tagKind: row.tagKind, protocol });
+	/** まだ保存していない形の、書込みの可否の見込みに使う種類。 */
+	function writeTraits(
+		tagKind: TagKind,
+		collectionGroupId: string,
+		writableArea: boolean | undefined
+	): TagWriteTraits {
+		const protocol = connectionForGroupId(collectionGroupId)?.protocol;
+		return {
+			tagKind,
+			protocol,
+			writableArea,
+			driverWritable: driverFor(protocol)?.capabilities.write
+		};
 	}
 
 	/** `source` の写し（複製・オフセットコピー）で、書けるタグが新しくできるか。 */
@@ -606,24 +618,10 @@
 		source: Tag,
 		copy: { collectionGroupId: string; tagKind: TagKind; writableArea: boolean | undefined }
 	): boolean {
-		const sourceGroupId = String(source.collectionGroupId);
 		return copyBecomesWritable(
-			{
-				group: groups.find((g) => String(g.id) === sourceGroupId),
-				tag: source,
-				traits: {
-					tagKind: source.tagKind,
-					protocol: connectionForGroupId(sourceGroupId)?.protocol
-				}
-			},
-			{
-				group: groups.find((g) => String(g.id) === copy.collectionGroupId),
-				traits: {
-					tagKind: copy.tagKind,
-					protocol: connectionForGroupId(copy.collectionGroupId)?.protocol,
-					writableArea: copy.writableArea
-				}
-			}
+			source,
+			groups.find((g) => String(g.id) === copy.collectionGroupId),
+			writeTraits(copy.tagKind, copy.collectionGroupId, copy.writableArea)
 		);
 	}
 
@@ -1061,6 +1059,8 @@
 	const duplicateBecomesWritable = $derived(
 		drawerMode === 'create' &&
 			duplicateSource !== null &&
+			// 番地を入れる前は、写しの可否がまだ決まらない。
+			(createForm.tagKind !== 'plc' || createForm.address.trim() !== '') &&
 			becomesWritableByCopy(duplicateSource, {
 				collectionGroupId: createForm.collectionGroupId,
 				tagKind: createForm.tagKind,
@@ -6007,7 +6007,7 @@
 			{
 				id: 'writable',
 				header: '書き込み可',
-				accessor: rowWritable,
+				accessor: 'writable',
 				width: 90,
 				format: (v) => (v ? 'はい' : 'いいえ')
 			}
