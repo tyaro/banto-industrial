@@ -54,7 +54,9 @@
 //! 立てる - トレイ以外の終了経路（Windows サービスの停止）でも、終了処理中に
 //! REST から開始されて止めたはずの収集が動き出すことは無い。
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use banto_collect::RegistrySnapshot;
@@ -199,7 +201,10 @@ pub struct CollectionController {
     /// ライフサイクル遷移（start/stop/set_mode）のときは従来どおり
     /// no-op のまま - そちらは「同じことを二重にやらない」ための冪等契約
     /// そのもので、待って実行すると start→start が2回走ってしまう。
-    live_apply_in_progress: AtomicBool,
+    ///
+    /// 停止を保持して保存する間（[`Self::try_hold_stopped_with_waiters`]）も同じに扱う。
+    /// 重なりうる（待っている live apply と、保持している側）ので、数で持つ。
+    live_apply_in_progress: AtomicUsize,
     run_seq: AtomicU64,
     status_tx: watch::Sender<RuntimeStatus>,
     /// 次の [`Self::commit_catalog_and_apply_live`] が snapshot を読んだ後、
@@ -258,7 +263,7 @@ impl CollectionController {
                 shutting_down: false,
             }),
             transition: AsyncMutex::new(()),
-            live_apply_in_progress: AtomicBool::new(false),
+            live_apply_in_progress: AtomicUsize::new(0),
             run_seq: AtomicU64::new(0),
             status_tx,
             #[cfg(test)]
@@ -365,6 +370,22 @@ impl CollectionController {
     pub(crate) fn try_hold_stopped(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
         let guard = self.transition.try_lock().ok()?;
         (self.status().state == CollectionState::Stopped).then_some(guard)
+    }
+
+    /// [`Self::try_hold_stopped`] と同じ保持で、その間に来た開始・モードの変更を黙って捨てずに
+    /// 待たせる（放した後の状態で実行する）。
+    pub(crate) fn try_hold_stopped_with_waiters(&self) -> Option<StoppedHold<'_>> {
+        let waitable = LiveApplyFlagGuard::new(&self.live_apply_in_progress);
+        Some(StoppedHold {
+            _transition: self.try_hold_stopped()?,
+            _waitable: waitable,
+        })
+    }
+
+    /// 開始などが待つ保持（live apply・停止の保持）があるか。
+    #[cfg(test)]
+    pub(crate) fn has_waitable_hold_for_test(&self) -> bool {
+        self.live_apply_in_progress.load(Ordering::SeqCst) > 0
     }
 
     /// Return the current state without waiting for an in-flight transition.
@@ -504,8 +525,7 @@ impl CollectionController {
         // 済む。副作用は「ロック取得を待っている間に来た要求が、先行する別の
         // ライフサイクル遷移の完了まで余計に待つことがある」だけで、無害
         // （待った後にその時点の状態で判断するため、二重実行にはならない）。
-        self.live_apply_in_progress.store(true, Ordering::SeqCst);
-        let _reset = LiveApplyFlagGuard(&self.live_apply_in_progress);
+        let _reset = LiveApplyFlagGuard::new(&self.live_apply_in_progress);
         let _guard = self.transition.lock().await;
         // ロックを取った**後**に読み直す（上の「古い snapshot の窓」）。
         if self.bundle_pending() {
@@ -561,7 +581,7 @@ impl CollectionController {
     async fn acquire_transition(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
         match self.transition.try_lock() {
             Ok(guard) => Some(guard),
-            Err(_) if self.live_apply_in_progress.load(Ordering::SeqCst) => {
+            Err(_) if self.live_apply_in_progress.load(Ordering::SeqCst) > 0 => {
                 Some(self.transition.lock().await)
             }
             Err(_) => None,
@@ -787,12 +807,26 @@ impl CollectionController {
 /// [`CollectionController::live_apply_in_progress`] を必ず下ろすための
 /// RAII ガード（live apply がどの早期 return / パニックで抜けても、
 /// 「live apply 中」と誤認されたままにならないようにする）。
-struct LiveApplyFlagGuard<'a>(&'a AtomicBool);
+struct LiveApplyFlagGuard<'a>(&'a AtomicUsize);
+
+impl<'a> LiveApplyFlagGuard<'a> {
+    fn new(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count)
+    }
+}
 
 impl Drop for LiveApplyFlagGuard<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
+}
+
+/// [`CollectionController::try_hold_stopped_with_waiters`] の保持。欄は宣言の順に落ちるので、
+/// ロックを放してから数を戻す（[`CollectionController::commit_catalog_and_apply_live`] と同じ順）。
+pub(crate) struct StoppedHold<'a> {
+    _transition: tokio::sync::MutexGuard<'a, ()>,
+    _waitable: LiveApplyFlagGuard<'a>,
 }
 
 impl ControllerState {
@@ -1015,9 +1049,7 @@ mod tests {
         // そもそも競合にならずテストの意味が無い）。
         assert!(
             wait_until(Duration::from_secs(5), || async {
-                controller
-                    .live_apply_in_progress
-                    .load(std::sync::atomic::Ordering::SeqCst)
+                controller.has_waitable_hold_for_test()
             })
             .await,
             "live apply が transition ロックを取るはず"
@@ -1244,9 +1276,7 @@ mod tests {
     async fn a_start_waiting_for_a_live_apply_is_refused_after_begin_quit() {
         let (_dir, controller) = controller_env().await;
         let transition = controller.transition.lock().await;
-        controller
-            .live_apply_in_progress
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let waitable = LiveApplyFlagGuard::new(&controller.live_apply_in_progress);
         let starting = {
             let controller = controller.clone();
             tokio::spawn(async move { controller.start(RunMode::Configured).await })
@@ -1257,9 +1287,7 @@ mod tests {
 
         let at_quit = controller.begin_quit_confirm();
         assert!(!busy(&at_quit));
-        controller
-            .live_apply_in_progress
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+        drop(waitable);
         drop(transition);
 
         assert_eq!(starting.await.expect("join"), Err(QuitInProgress));

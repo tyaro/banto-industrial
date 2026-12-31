@@ -6,13 +6,14 @@
 use super::plc_connections::responses_from_rows;
 use super::{
     commit_catalog_and_notify, expected_write_permission, newly_writable, preflight_transaction,
-    registry_before, registry_change_should_queue, require_editor, shutting_down_response,
-    storage_api_error, write_confirmation_conflict, ApiError, AuditActor, CollectionGroupPayload,
+    registry_before, require_editor, shutting_down_response, storage_api_error,
+    write_confirmation_conflict, ApiError, AuditActor, CollectionGroupPayload, CollectionState,
     HeaderMap, IntoResponse, Json, PlcConnectionPayload, PlcConnectionResponse,
     RegistryMutationError, RegistryMutationResult, Response, State, StatusCode, TagPayload,
     TagRegistryState,
 };
 use crate::audit::{record_on_sqlite, AuditEntry};
+use crate::controller::StoppedHold;
 use crate::hub::group_write::NewlyWritable;
 use crate::write_permission::{
     blocked_read_only_tags, tag_responses, BlockedReadOnlyTag, TagResponse,
@@ -171,8 +172,8 @@ struct ImportResponse {
 /// `POST /api/config-package/registry`。権限は接続・グループ・タグの編集と同じ。
 ///
 /// 保存（`dryRun: false`）には、dry run の `newlyWritable.confirmation` をヘッダ
-/// `x-banto-expected-write-permission` で必ず付ける（無ければ 428、違えば 409）。ロックダウン済みで
-/// 収集中なら、反映待ちに積まずに 409 で断る（dry run は通す）。
+/// `x-banto-expected-write-permission` で必ず付ける（無ければ 428、違えば 409）。ロックダウン済みなら
+/// 収集の停止を確定まで保持し、保持できなければ反映待ちに積まずに 409 で断る（dry run は通す）。
 pub(super) async fn config_package_import(
     State(state): State<TagRegistryState>,
     Extension(actor): Extension<AuditActor>,
@@ -191,17 +192,6 @@ pub(super) async fn config_package_import(
     let expected = if body.dry_run {
         None
     } else {
-        if registry_change_should_queue(&state.controller, &state.local_admin).is_some() {
-            return Ok((
-                StatusCode::CONFLICT,
-                Json(json!({
-                    "error": "collection_running",
-                    "message": "ロックダウン済みで収集中のため、構成パッケージを取り込めません。\
-                                収集を停止してから、もう一度取り込んでください。",
-                })),
-            )
-                .into_response());
-        }
         let Some(expected) = expected_write_permission(&headers) else {
             return Ok((
                 StatusCode::PRECONDITION_REQUIRED,
@@ -216,24 +206,53 @@ pub(super) async fn config_package_import(
     };
     // 大きい取り込みの途中で相手が切断しても、確定した後の反映・通知まで終える。
     let detached = state.manager.detached().clone();
-    let Some(task) = detached.spawn(async move { import(&state, &actor, body, expected).await })
-    else {
+    let Some(task) = detached.spawn(async move {
+        let stopped = if expected.is_some() && state.local_admin.is_locked_down() {
+            let Some(hold) = state.controller.try_hold_stopped_with_waiters() else {
+                return Ok(not_stopped(state.controller.status().state));
+            };
+            Some(hold)
+        } else {
+            None
+        };
+        let reply = import(&state, &actor, body, expected, stopped).await?;
+        Ok(Json(reply).into_response())
+    }) else {
         return Ok(shutting_down_response());
     };
-    let reply = task.await.map_err(|err| {
+    task.await.map_err(|err| {
         ApiError(BantoError::Other(format!(
             "構成パッケージの取り込みのタスク: {err}"
         )))
-    })??;
-    Ok(Json(reply).into_response())
+    })?
 }
 
-/// `expected` は保存のときの確認の値。`None` なら dry run。
+/// 収集の停止を保持できなかったときの 409。何も変えていない。
+fn not_stopped(state: CollectionState) -> Response {
+    let (error, message) = if state == CollectionState::Stopped {
+        (
+            "collection_busy",
+            "ほかの設定の変更か、収集の開始・停止の途中のため、構成パッケージを取り込めません。\
+             少し待ってから、もう一度取り込んでください。",
+        )
+    } else {
+        (
+            "collection_running",
+            "ロックダウン済みで収集中のため、構成パッケージを取り込めません。\
+             収集を停止してから、もう一度取り込んでください。",
+        )
+    };
+    let body = json!({ "error": error, "message": message });
+    (StatusCode::CONFLICT, Json(body)).into_response()
+}
+
+/// `expected` は保存のときの確認の値。`None` なら dry run。`stopped` は commit まで持つ。
 async fn import(
     state: &TagRegistryState,
     actor: &AuditActor,
     body: ImportRequest,
     expected: Option<String>,
+    stopped: Option<StoppedHold<'_>>,
 ) -> RegistryMutationResult<ImportResponse> {
     // 読み取りを挟む書き込みなので BEGIN IMMEDIATE（checklist §5）。
     let mut tx = state
@@ -292,6 +311,8 @@ async fn import(
         }
     };
     tx.commit().await.map_err(storage_api_error)?;
+    // 反映は同じロックを取り直すので、先に放す。間に開始が入っても、開始は DB を読み直す。
+    drop(stopped);
     commit_catalog_and_notify(&state.controller, &state.events, RESOURCE)
         .await
         .map_err(RegistryMutationError::LiveApplyFailed)?;
@@ -374,6 +395,8 @@ struct Import<'a> {
     known: HashMap<Key, Option<i64>>,
     /// 今あるタグの（グループの ID、名前）→ ID。
     old_tags: HashMap<(i64, &'a str), i64>,
+    /// 今ある接続のうち、秘密の行を持つものの ID → `protocol`。
+    secret_protocols: HashMap<i64, &'a str>,
     counts: Counts,
     errors: Vec<ItemError>,
 }
@@ -401,6 +424,12 @@ impl<'a> Import<'a> {
                 .tags
                 .iter()
                 .map(|t| ((t.collection_group_id, t.name.as_str()), t.id))
+                .collect(),
+            secret_protocols: before
+                .connections
+                .iter()
+                .filter(|c| before.secrets.iter().any(|row| row.connection_id == c.id))
+                .map(|c| (c.id, c.protocol.as_str()))
                 .collect(),
             counts: Counts::default(),
             errors: Vec::new(),
@@ -522,6 +551,19 @@ impl<'a> Import<'a> {
             let error = field_error("protocol", "仮想の接続は取り込めません");
             return Ok(Err(vec![error]));
         }
+        let old = self.known.get(key).copied().flatten();
+        // 種類が変わると、保存済みの秘密の行が消える。
+        if old
+            .and_then(|id| self.secret_protocols.get(&id))
+            .is_some_and(|protocol| *protocol != input.protocol)
+        {
+            let error = field_error(
+                "protocol",
+                "接続の種類が変わると保存済みのパスワードなどが消えるため、取り込めません。\
+                 先にその接続の設定で種類を変えてください",
+            );
+            return Ok(Err(vec![error]));
+        }
         // 値によらず断る: 省略は「保存済みを保つ」、`null` と空は「消す」なので、欄があると今ある
         // 秘密を変えうる。
         let service = &self.state.plc_connections;
@@ -557,7 +599,6 @@ impl<'a> Import<'a> {
             };
             resolve_bridge(&mut input, id);
         }
-        let old = self.known.get(key).copied().flatten();
         let result = match (input.into_input(&secret_keys), old) {
             (Err(err), _) => Err(err),
             (Ok(input), Some(id)) => service.update_settings_tx(tx, id, input).await,

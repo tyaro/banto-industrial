@@ -90,6 +90,8 @@ pub(super) struct TestEnv {
     /// 失敗注入、`crate::hub` 参照）を endpoint 越しのテストから
     /// 呼ぶために持つ。
     pub(super) manager: Arc<CollectorManager>,
+    /// router が使っているものと同じ。
+    pub(super) controller: Arc<CollectionController>,
     /// router と同じ書込み監査(拒否の行は `write_pending` で書き出してから読む)。
     pub(super) write_audit: crate::write_audit::WriteAuditService,
     pub(super) _dir: tempfile::TempDir,
@@ -246,14 +248,18 @@ async fn test_env_on_pool(
     }
 
     let local = local_admin.state();
-    let router = api_router(
+    // `api_router` と同じ組み立てで、controller だけをここで作って返す。
+    let controller = Arc::new(CollectionController::new(manager.clone()));
+    let router = api_router_with_controller_mode(
         users,
         audit,
         plc_connections,
         collection_groups,
         tags,
+        PendingChangesService::new(pool.clone()),
         api_keys.clone(),
         manager.clone(),
+        controller.clone(),
         auth,
         local_admin,
         tx,
@@ -261,6 +267,7 @@ async fn test_env_on_pool(
         write_audit.clone(),
         mqtt,
         grpc_server,
+        true,
         crate::profile_paths::DEFAULT_PROFILE_ID.to_string(),
     );
     TestEnv {
@@ -271,6 +278,7 @@ async fn test_env_on_pool(
         api_keys,
         pool,
         manager,
+        controller,
         write_audit,
         _dir: dir,
     }

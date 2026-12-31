@@ -5,6 +5,7 @@ use super::common::*;
 use super::group_write_permission::{
     drivers_with_read_only_twin, payload, queued_count, send, start, switch, tag_id, two_groups,
 };
+use crate::controller::{CollectionState, RunMode};
 use axum::http::{Request as HttpRequest, StatusCode};
 use banto_collect::RegistrySnapshot;
 use serde_json::{json, Value};
@@ -867,4 +868,138 @@ async fn only_the_package_import_accepts_a_body_over_two_mib() {
         saved["counts"]["tags"],
         json!({"created": 8000, "updated": 0})
     );
+}
+
+fn line_package() -> Value {
+    package(
+        json!([modbus("fresh")]),
+        json!([group("fresh", "g", true)]),
+        json!([tag("fresh", "g", "t", "40001")]),
+    )
+}
+
+/// 保存が停止を保持している間の開始は、確定まで終わらず、取り込んだ構成で動く。DB の書込みロックを
+/// 別に持って保存を取引の手前で止め、1 スレッドで順に進めるので、時間に頼らない。
+#[tokio::test]
+async fn a_start_during_the_save_waits_and_runs_the_imported_configuration() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = test_env_on_file_db(&dir.path().join("hub.sqlite3")).await;
+    let package = line_package();
+    let shown = confirm(&env, &package).await;
+    let before = state(&env).await;
+
+    let writer = env.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let mut saving = std::pin::pin!(save(&env, &shown, &package));
+    while !env.controller.has_waitable_hold_for_test() {
+        assert!(futures_util::poll!(saving.as_mut()).is_pending());
+        tokio::task::yield_now().await;
+    }
+    let mut starting = std::pin::pin!(env.controller.start(RunMode::Configured));
+    assert!(futures_util::poll!(starting.as_mut()).is_pending());
+    assert_eq!(env.controller.status().state, CollectionState::Stopped);
+    assert_eq!(state(&env).await, before);
+    writer.rollback().await.unwrap();
+
+    let started = async {
+        let status = starting.await.unwrap();
+        // 開始そのものが読んだ構成（保存の後の反映は、まだ進めていない）。
+        (status, env.manager.diagnostic_registry_snapshot().1)
+    };
+    let (_, (status, running)) = tokio::join!(saving, started);
+    assert_eq!(status.state, CollectionState::Running);
+    assert_eq!(status.run_id, Some(1));
+    let names: Vec<_> = running.tags.iter().map(|t| t.name.as_str()).collect();
+    assert_eq!(names, ["t"]);
+    assert!(env.manager.tag_map().get("fresh.g.t").is_some());
+    assert_eq!(env.controller.status().state, CollectionState::Running);
+    env.manager.shutdown().await;
+}
+
+/// 停止を保持できなければ、理由を分けた 409 で断り、設定も監査も変えない。
+#[tokio::test]
+async fn a_save_is_refused_while_the_stopped_state_cannot_be_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = test_env_on_file_db(&dir.path().join("hub.sqlite3")).await;
+    let package = line_package();
+    let shown = confirm(&env, &package).await;
+    let before = state(&env).await;
+    let refused = async |error: &str| {
+        let (status, body) = call(&env, false, confirmation(&shown), &package).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"], error, "{body}");
+        assert_eq!(state(&env).await, before, "{error}");
+    };
+
+    let other = env.controller.try_hold_stopped().unwrap();
+    refused("collection_busy").await;
+    drop(other);
+
+    let mut starting = std::pin::pin!(env.controller.start(RunMode::Configured));
+    assert!(futures_util::poll!(starting.as_mut()).is_pending());
+    assert_eq!(env.controller.status().state, CollectionState::Starting);
+    refused("collection_running").await;
+    assert_eq!(starting.await.unwrap().state, CollectionState::Running);
+    refused("collection_running").await;
+
+    assert_eq!(env.controller.stop().await.state, CollectionState::Stopped);
+    save(&env, &shown, &package).await;
+    env.manager.shutdown().await;
+}
+
+/// ロックダウンしていなければ、収集中でも保存し、止めずに反映する。
+#[tokio::test]
+async fn an_unlocked_hub_saves_while_collecting() {
+    let env = test_env_unlocked().await;
+    env.controller.start(RunMode::Configured).await.unwrap();
+    let package = line_package();
+    let shown = confirm(&env, &package).await;
+    save(&env, &shown, &package).await;
+    let status = env.controller.status();
+    assert_eq!(
+        (status.state, status.run_id),
+        (CollectionState::Running, Some(1))
+    );
+    let running = env.manager.diagnostic_registry_snapshot().1;
+    assert_eq!(running.tags.len(), 1);
+    env.manager.shutdown().await;
+}
+
+/// 秘密を持つ接続の種類は変えられない（保存済みの秘密が消えるため）。持たない接続は変えられる。
+#[tokio::test]
+async fn a_protocol_change_that_would_erase_a_secret_is_refused() {
+    let env = test_env().await;
+    let mut pg = postgres("pg");
+    pg["settings"]["password"] = json!(PASSWORD);
+    let (status, pg) = admin_post(&env.router, "/api/plc-connections", &env.admin_token, pg).await;
+    assert_eq!(status, StatusCode::OK, "{pg}");
+    let pg_id = pg["id"].as_i64().unwrap();
+    let plain = package(json!([postgres("plain")]), json!([]), json!([]));
+    let shown = confirm(&env, &plain).await;
+    save(&env, &shown, &plain).await;
+
+    let before = state(&env).await;
+    let change = package(json!([modbus("plain"), modbus("pg")]), json!([]), json!([]));
+    for (dry_run, expected) in [(true, None), (false, Some("unused"))] {
+        let (status, body) = call(&env, dry_run, expected, &change).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["ok"], false, "{body}");
+        let errors = body["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 1, "{body}");
+        assert_eq!(errors[0]["kind"], "plcConnection", "{body}");
+        assert_eq!(errors[0]["index"], 1, "{body}");
+        assert_eq!(errors[0]["plcConnectionName"], "pg", "{body}");
+        assert_eq!(errors[0]["fieldErrors"][0]["field"], "protocol", "{body}");
+        assert_eq!(state(&env).await, before);
+        assert_eq!(
+            stored_password(&env.pool, pg_id).await.as_deref(),
+            Some(PASSWORD)
+        );
+    }
+
+    let change = package(json!([modbus("plain")]), json!([]), json!([]));
+    let shown = confirm(&env, &change).await;
+    save(&env, &shown, &change).await;
+    let rows = RegistrySnapshot::load(&env.pool).await.unwrap();
+    let plain = rows.connections.iter().find(|c| c.name == "plain").unwrap();
+    assert_eq!(plain.protocol, "modbus-tcp");
 }
