@@ -94,6 +94,10 @@
 		type CollectionGroupFormState
 	} from '#lib/banto/collectionGroupForm.js';
 	import {
+		WRITE_PERMISSION_LABEL,
+		writePermissionStateLabel
+	} from '#lib/banto/groupWritePermission.js';
+	import {
 		countGroupCascadeImpact,
 		formatGroupDeleteConfirmMessage
 	} from '#lib/banto/registryCascadeImpact.js';
@@ -593,29 +597,21 @@
 			有効
 		</label>
 		<!--
-			グループの書込みの許可（`CollectionGroup.writable`）。作成でだけ選べる。編集では今の値を
-			見せるだけ（更新の口は受け付けない。切り替えの画面は docs/simple-tag-setup-design.md §7 の
-			段 2 で作る）。
+			グループの書込みの許可（`CollectionGroup.writable`）。ここは作成でだけ選ぶ。作成した後は
+			タグページの「設定」の `GroupWritePermissionPanel` が専用の口で切り替える。
 		-->
 		{#if selectedIsDbSource}
 			<span class="hint wide">DB Source のタグは読み取り専用です。</span>
-		{:else}
+		{:else if isCreate}
 			<label class="field checkbox wide">
 				<input
 					type="checkbox"
 					bind:checked={form.writable}
 					onchange={() => (writableEdited = true)}
-					disabled={readOnly || !isCreate}
 				/>
-				このグループのタグへの書き込みを許可
+				{WRITE_PERMISSION_LABEL}
 			</label>
-			<span class="hint wide">
-				{#if isCreate}
-					オフにすると、このグループのタグはどれも書き込めません。
-				{:else}
-					作成した後の変更は、この画面ではできません。
-				{/if}
-			</span>
+			<span class="hint wide">オフにすると、このグループのタグはどれも書き込めません。</span>
 		{/if}
 	</div>
 {/snippet}
@@ -638,9 +634,7 @@
 		<dd>
 			{selectedIsDbSource
 				? '適用されません（DB Source のタグは読み取り専用）'
-				: form.writable
-					? '許可'
-					: '許可しない'}
+				: writePermissionStateLabel(form.writable)}
 		</dd>
 	</dl>
 {/snippet}

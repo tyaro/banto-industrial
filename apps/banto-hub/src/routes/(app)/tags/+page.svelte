@@ -133,6 +133,7 @@
 	import TreeContextMenu from '#lib/components/TreeContextMenu.svelte';
 	import ConnectionDrawer from '#lib/components/ConnectionDrawer.svelte';
 	import GroupPublicationPanel from '#lib/components/GroupPublicationPanel.svelte';
+	import GroupWritePermissionPanel from '#lib/components/GroupWritePermissionPanel.svelte';
 	import CollectionGroupDrawer from '#lib/components/CollectionGroupDrawer.svelte';
 	import type { ConnectionTreeNodeData } from '#lib/components/connectionTreeTypes.js';
 	import {
@@ -590,13 +591,15 @@
 		writableArea: boolean | undefined
 	): string {
 		const group = groups.find((g) => String(g.id) === form.collectionGroupId);
+		// 開いた後にグループの許可が変わると `tag` の可否は古いので、一覧の値を使う。
+		const latest = tag && (tags.find((t) => t.id === tag.id) ?? tag);
 		return writePermissionLabel(
 			form.tagKind,
-			tag && keepsSavedWritable(form, tag)
-				? tag.writable
+			latest && keepsSavedWritable(form, tag)
+				? latest.writable
 				: predictedWritable(
 						group,
-						tag?.readOnlyMark === true,
+						latest?.readOnlyMark === true,
 						writeTraits(form.tagKind, form.collectionGroupId, writableArea)
 					)
 		);
@@ -814,6 +817,8 @@
 			registryLoaded = true;
 			loadError = null;
 			configBehind = seenNotice !== configNoticeSeq;
+			// 知らせより後に始めた読み直しが済めば、「読み直す」の知らせは要らない。
+			if (!configBehind) externalConfigChanged = false;
 			// T18-3b: 再取得で消えた（削除された等の）タグの選択を掃除する -
 			// 存在しない id を選択集合に残すと、一括操作の対象件数表示や
 			// summarizeBulkChange の計算が古い/存在しない行を含んでしまう。
@@ -3674,9 +3679,11 @@
 	// API でタグ・接続が変わったら閲覧者の画面に出す。ただし登録の画面は編集の途中を
 	// 持つので、読み直しで下書きの前提（`groups`・`connections`）を差し替えない:
 	// - 続けて来た知らせ・このページの操作の直後の知らせは 500ms の debounce で 1 回にする。
+	// - 知らせより後に始めた `reload()`（このページの操作の後の読み直しなど）が済んでいれば、
+	//   何もしない。
 	// - 編集の途中でなければ黙って `reload()`。途中なら読み直さず、ツールバーに
-	//   「読み直す」を出す（押すか、途中でなくなった後の黙った読み直しで消す）。
-	// - `reload()` の最中に来た知らせは、debounce の間を置いて予約し直す（終わってから読み直す）。
+	//   「読み直す」を出す（知らせより後に始めた `reload()` が成功すれば消える）。
+	// - `reload()` の最中に来た知らせは、debounce の間を置いて予約し直す（終わってから決める）。
 	const CONFIG_CHANGED_DEBOUNCE_MS = 500;
 	let configChangedTimer: ReturnType<typeof setTimeout> | null = null;
 	let externalConfigChanged = $state(false);
@@ -3695,14 +3702,15 @@
 
 	async function applyConfigChanged(): Promise<void> {
 		configChangedTimer = null;
-		if (isEditingInProgress()) {
-			externalConfigChanged = true;
-			return;
-		}
 		if (loading) {
 			// `reload()` の最中（このページの操作の後の読み直しなど、どこから呼ばれたものでも）。
-			// 走っている読み直しが知らせより前の内容を読んだかもしれないので、少し後にもう 1 回。
+			// 一覧が最新になるかは終わるまで分からないので、少し後にもう 1 回。
 			scheduleConfigChangedReload();
+			return;
+		}
+		if (!configBehind) return;
+		if (isEditingInProgress()) {
+			externalConfigChanged = true;
 			return;
 		}
 		// 応答を待つ間に編集が始まったら、結果を当てずに「読み直す」の知らせへ戻す
@@ -3711,8 +3719,7 @@
 		const applied = await reload({
 			skipApplyIf: () => (skipped = isEditingInProgress())
 		});
-		if (applied) externalConfigChanged = false;
-		else if (skipped) externalConfigChanged = true;
+		if (!applied && skipped) externalConfigChanged = true;
 	}
 
 	function noteConfigChanged(): void {
@@ -3943,6 +3950,12 @@
 		const id = treeFilter.id;
 		return groups.find((g) => g.id === id) ?? null;
 	});
+	/** DB Source（postgres）の接続のグループか（タグはいつも読み取り専用）。 */
+	function isDbSourceGroup(group: CollectionGroup): boolean {
+		const connection = connections.find((c) => c.id === group.plcConnectionId);
+		return connection !== undefined && isDbSourceConnection(connection);
+	}
+
 	/** 接続先の「設定」に出す、配下の収集グループ。 */
 	const settingsChildGroups = $derived.by((): CollectionGroup[] => {
 		const connection = settingsConnection;
@@ -8493,6 +8506,14 @@
 				onDeleted={handleGroupDrawerDeleted}
 			/>
 			{#key settingsGroup.id}
+				{#if !isDbSourceGroup(settingsGroup)}
+					<GroupWritePermissionPanel
+						groupId={settingsGroup.id}
+						groupName={settingsGroup.name}
+						{canWrite}
+						onChanged={reload}
+					/>
+				{/if}
 				<GroupPublicationPanel
 					groupId={settingsGroup.id}
 					groupName={settingsGroup.name}

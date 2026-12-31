@@ -11,6 +11,7 @@
 		type PublicationRoute,
 		type GroupPublication
 	} from '#lib/banto/groupPublication.js';
+	import './switchPanel.css';
 
 	let { groupId, groupName, canWrite }: { groupId: number; groupName: string; canWrite: boolean } =
 		$props();
@@ -78,7 +79,7 @@
 	}
 </script>
 
-<section aria-label="外部公開" aria-busy={busy}>
+<section class="switch-panel" aria-label="外部公開" aria-busy={busy}>
 	<header>
 		<h4>外部公開</h4>
 		<button type="button" class="banto-btn" disabled={busy || !!pending} onclick={refresh}>
@@ -97,7 +98,7 @@
 			{@const enabled = info.configured[route]}
 			{@const state = routeState(route, info)}
 			{@const waiting = route === 'mqtt' && info.mqttRetainedDeletionCount > 0}
-			<div class="route">
+			<div class="switch-row">
 				<div>
 					<strong>{routeLabels[route]}</strong>
 					{#if state}<small>{state}</small>{/if}
@@ -142,81 +143,3 @@
 		if (pending) void change(pending, true);
 	}}
 />
-
-<style>
-	section {
-		border: 1px solid var(--banto-border);
-		border-radius: var(--banto-radius);
-		background: var(--banto-surface);
-		padding: 1rem;
-	}
-	header,
-	.route {
-		display: flex;
-		align-items: center;
-		justify-content: space-between;
-		gap: 1rem;
-	}
-	h4,
-	p {
-		margin: 0;
-	}
-	p,
-	small {
-		display: block;
-		color: var(--banto-text-muted);
-		font-size: 0.85rem;
-		line-height: 1.55;
-		margin: 0.25rem 0;
-	}
-	p[role='alert'] {
-		color: var(--banto-danger);
-	}
-	.route {
-		padding: 0.65rem 0;
-		border-top: 1px solid var(--banto-border);
-		font-size: 0.925rem;
-	}
-	.route:first-of-type {
-		margin-top: 0.75rem;
-	}
-	.route:last-child {
-		padding-bottom: 0;
-	}
-	button[role='switch'] {
-		background: transparent;
-		border: none;
-		display: flex;
-		align-items: center;
-		gap: 0.5rem;
-		min-width: 7rem;
-		min-height: 2rem;
-		font: inherit;
-		color: inherit;
-		cursor: pointer;
-	}
-	button[role='switch']:disabled {
-		cursor: default;
-	}
-	span {
-		display: flex;
-		align-items: center;
-		width: 2.25rem;
-		height: 1.3rem;
-		padding: 3px;
-		border-radius: 1rem;
-		box-sizing: border-box;
-		background: var(--banto-text-muted);
-	}
-	span::before {
-		content: '';
-		height: 100%;
-		aspect-ratio: 1;
-		background: white;
-		border-radius: 50%;
-	}
-	[aria-checked='true'] span {
-		justify-content: flex-end;
-		background: var(--banto-primary);
-	}
-</style>

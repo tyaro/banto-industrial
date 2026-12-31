@@ -30,6 +30,7 @@ import {
 	type PublicationRoute,
 	type RetainedDeletion
 } from './groupPublication';
+import type { GroupWritePermission } from './groupWritePermission';
 import { CSRF_HEADER } from './setup';
 import { deferredDelete } from './deferredDelete.svelte';
 import {
@@ -562,6 +563,7 @@ interface HttpInit {
 	body?: unknown;
 	expectNoContent?: boolean;
 	expectedPublication?: string;
+	expectedWritePermission?: string;
 	/**
 	 * `true` なら変更系のメソッド（POST）でも、タグ削除の取り消し猶予を打ち切らない
 	 * （`deferredDelete.flush()` を呼ばない）。副作用の無い読み取りの POST
@@ -605,6 +607,9 @@ async function httpRequest<T>(path: string, init: HttpInit): Promise<T> {
 	const hasBody = init.body !== undefined;
 	const headers: Record<string, string> = { ...CSRF_HEADER };
 	if (init.expectedPublication) headers['X-Banto-Expected-Publication'] = init.expectedPublication;
+	if (init.expectedWritePermission) {
+		headers['X-Banto-Expected-Write-Permission'] = init.expectedWritePermission;
+	}
 	if (hasBody) headers['Content-Type'] = 'application/json';
 	const token = currentToken();
 	if (token) headers.Authorization = `Bearer ${token}`;
@@ -1347,6 +1352,47 @@ export function toggleGroupPublication(
 		signal,
 		expectedPublication: publicationExpectation(info)
 	});
+}
+
+export function getGroupWritePermission(id: number, signal: AbortSignal) {
+	return httpRequest<GroupWritePermission>('/api/collection-groups/' + id + '/write-permission', {
+		method: 'GET',
+		signal
+	});
+}
+
+/** 428・500（`write_permission_not_applied`）は `{error, message}` の形なので、文をそのまま出す。 */
+function mapWritePermissionError(body: unknown): Error | undefined {
+	const { error, message } = (body ?? {}) as { error?: unknown; message?: unknown };
+	if (error !== 'confirmation_required' && error !== 'write_permission_not_applied') return;
+	if (typeof message !== 'string') return;
+	if (error === 'write_permission_not_applied') return new WritePermissionNotAppliedError(message);
+	return new ProviderError({ kind: 'other', message });
+}
+
+/** 保存の結果を確かめられず、サーバーがそのグループの書込みを止めた。もう一度設定すると解ける。 */
+export class WritePermissionNotAppliedError extends ProviderError {
+	constructor(message: string) {
+		super({ kind: 'other', message });
+	}
+}
+
+/** `info` は確認に出した内容。その `confirmation` を付けて保存する。 */
+export function setGroupWritePermission(
+	info: GroupWritePermission,
+	writable: boolean,
+	signal: AbortSignal
+) {
+	return httpRequest<GroupWritePermission>(
+		'/api/collection-groups/' + info.groupId + '/write-permission',
+		{
+			method: 'PUT',
+			body: { writable },
+			signal,
+			expectedWritePermission: info.confirmation,
+			mapErrorBody: mapWritePermissionError
+		}
+	);
 }
 
 export function listRetainedDeletions(afterId: number, limit: number) {

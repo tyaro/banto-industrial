@@ -607,6 +607,55 @@ describe('/api/tags/:id/write の模擬（#1280 PR2）', () => {
 		expect(res.status).toBe(422);
 	});
 
+	it('書込みの許可の口: 確認の値で照合し、ヘッダ無しは 428、生存信号があると外せない', async () => {
+		const registry = new HubRegistry();
+		const routes = createHubRoutes(registry);
+		const tag = registry.tags.find((t) => t.dataType === 'u16')!;
+		const id = tag.collectionGroupId;
+		const path = `/api/collection-groups/${id}/write-permission`;
+		const put = (expected: string | null, body: unknown) =>
+			routes
+				.find(
+					(r) => r.method === 'PUT' && r.path === '/api/collection-groups/:id/write-permission'
+				)!
+				.handle({
+					method: 'PUT',
+					url: new URL(`http://demo.test${path}`),
+					params: { id: String(id) },
+					headers: new Headers(
+						expected === null ? {} : { 'X-Banto-Expected-Write-Permission': expected }
+					),
+					signal: new AbortController().signal,
+					text: async () => '',
+					json: async () => body as never
+				});
+		const show = async () => (await call(routes, 'GET', path)).json();
+		const shown = await show();
+		expect(shown).toMatchObject({ writable: true, applied: true, heartbeatTags: [] });
+		expect(shown.switchedTags).toContainEqual({ id: tag.id, name: tag.name });
+		const off = { writable: false };
+		expect((await put(null, off)).status).toBe(428);
+		expect((await put(shown.confirmation, { writable: false, rest: true })).status).toBe(422);
+		registry.createTag({ ...NEW_TAG, collectionGroupId: id });
+		expect((await put(shown.confirmation, off)).status).toBe(409);
+		expect(registry.group(id)!.writable).toBe(true);
+
+		const saved = await (await put((await show()).confirmation, off)).json();
+		expect(saved).toMatchObject({ writable: false });
+		expect(registry.tagViews().find((t) => t.id === tag.id)!.writable).toBe(false);
+		await put(saved.confirmation, { writable: true });
+		expect(registry.tagViews().find((t) => t.id === tag.id)!.writable).toBe(true);
+
+		tag.readOnlyMark = true;
+		expect((await show()).readOnlyTags).toEqual([{ id: tag.id, name: tag.name }]);
+		tag.readOnlyMark = false;
+		tag.writeKind = 'heartbeat';
+		const blocked = await show();
+		expect(blocked.heartbeatTags).toEqual([tag.name]);
+		expect((await put(blocked.confirmation, off)).status).toBe(422);
+		expect(registry.group(id)!.writable).toBe(true);
+	});
+
 	it('書き込み不可のタグは理由を返し、書き込めるタグは ok で現在値に反映する', async () => {
 		const registry = new HubRegistry();
 		const routes = createHubRoutes(registry);

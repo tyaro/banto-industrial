@@ -374,6 +374,28 @@ export function createHubRoutes(registry: HubRegistry = new HubRegistry()): Demo
 				)
 			)
 		},
+		{
+			method: 'GET',
+			path: '/api/collection-groups/:id/write-permission',
+			handle: guarded((req) => json(registry.writePermission(idOf(req))))
+		},
+		{
+			method: 'PUT',
+			path: '/api/collection-groups/:id/write-permission',
+			handle: guarded(async (req) => {
+				const expected = req.headers.get('X-Banto-Expected-Write-Permission');
+				if (expected === null) {
+					return json(
+						{
+							error: 'confirmation_required',
+							message: '書込みの許可を変える前に、今の内容を確認してください。'
+						},
+						{ status: 428 }
+					);
+				}
+				return json(registry.setWritePermission(idOf(req), await req.json(), expected));
+			})
+		},
 		{ method: 'GET', path: '/api/collection-groups', handle: () => json(registry.groups) },
 		{
 			method: 'POST',
