@@ -18,7 +18,7 @@ fn two() -> Value {
 #[tokio::test]
 async fn the_shape_is_checked_before_scopes() {
     let env = test_env().await;
-    seed_scope_fixture(&env.router, &env.admin_token).await;
+    seed_scope_fixture(&env).await;
     // スコープの無いキーでも、形の誤りは 403 でなく 422。
     let (_, key) = legacy_api_key(&env.pool, "reader", &["read"]).await;
     let key = key["key"].as_str().unwrap();
@@ -65,7 +65,7 @@ async fn the_shape_is_checked_before_scopes() {
 #[tokio::test]
 async fn keys_need_write_for_every_item_and_read_for_the_condition() {
     let env = test_env().await;
-    seed_scope_fixture(&env.router, &env.admin_token).await;
+    seed_scope_fixture(&env).await;
     let (status, reply) = admin_post(
         &env.router,
         PATH,
@@ -120,7 +120,7 @@ async fn keys_need_write_for_every_item_and_read_for_the_condition() {
 #[tokio::test]
 async fn a_new_request_is_503_once_the_shutdown_started() {
     let env = test_env().await;
-    seed_scope_fixture(&env.router, &env.admin_token).await;
+    seed_scope_fixture(&env).await;
     let (_, open) = issue_api_key(&env.router, &env.admin_token, "open", &[]).await;
     let send = || {
         admin_post(

@@ -18,7 +18,7 @@ use super::{
     PlcConnectionPayload, PlcConnectionResponse, PlcConnectionService, Query, Response, Role,
     Router, Serialize, ServerEvent, SessionRoleGuard, State, StatusCode, TagBatchUpdatePayload,
     TagInput, TagPayload, TagService, TagUpdateError, LIVE_APPLY_RECOVERY_HINT,
-    OLD_GROUP_CHANGE_MESSAGE, QUEUED_GROUP_FORM,
+    OLD_QUEUED_CHANGE_MESSAGE, QUEUED_GROUP_FORM, QUEUED_TAG_FORM,
 };
 
 #[derive(Clone)]
@@ -167,8 +167,9 @@ enum PendingApplyError {
     Conflict {
         resource: &'static str,
     },
-    /// 前の版の形のグループの変更（[`QUEUED_GROUP_FORM`]）。何も適用しない。
-    OldGroupForm,
+    /// 前の版の形のグループ・タグの変更（[`QUEUED_GROUP_FORM`]・[`QUEUED_TAG_FORM`]）。
+    /// 何も適用しない。
+    OldForm,
 }
 
 impl From<ApiError> for PendingApplyError {
@@ -234,7 +235,7 @@ impl PendingApplyError {
                 )
             }
             Self::Conflict { resource } => pending_apply_conflict_message(resource),
-            Self::OldGroupForm => OLD_GROUP_CHANGE_MESSAGE.to_string(),
+            Self::OldForm => OLD_QUEUED_CHANGE_MESSAGE.to_string(),
         }
     }
 }
@@ -262,11 +263,11 @@ impl IntoResponse for PendingApplyError {
                 })),
             )
                 .into_response(),
-            Self::OldGroupForm => (
+            Self::OldForm => (
                 StatusCode::CONFLICT,
                 Json(json!({
                     "error": "pending_apply_old_form",
-                    "message": OLD_GROUP_CHANGE_MESSAGE,
+                    "message": OLD_QUEUED_CHANGE_MESSAGE,
                 })),
             )
                 .into_response(),
@@ -469,7 +470,12 @@ async fn execute_pending_apply(
         "collection_groups.create" | "collection_groups.update"
             if pending.payload.get("groupForm") != Some(&json!(QUEUED_GROUP_FORM)) =>
         {
-            return Err(PendingApplyError::OldGroupForm);
+            return Err(PendingApplyError::OldForm);
+        }
+        "tags.create" | "tags.update" | "tags.batch_create" | "tags.batch_update"
+            if pending.payload.get("tagForm") != Some(&json!(QUEUED_TAG_FORM)) =>
+        {
+            return Err(PendingApplyError::OldForm);
         }
         "collection_groups.create" => {
             let body: PendingChangeWithInput<CollectionGroupPayload> =
@@ -827,7 +833,7 @@ async fn pending_changes_apply(
             // 409 + conflict body を返す。`failure_reason` は既に
             // `mark_failed` で DB へ記録済みなので、`GET
             // /api/pending-changes/{id}` から後追いで確認できる。
-            err @ (PendingApplyError::Conflict { .. } | PendingApplyError::OldGroupForm) => {
+            err @ (PendingApplyError::Conflict { .. } | PendingApplyError::OldForm) => {
                 err.into_response()
             }
             // #341: 上の分岐で早期 return 済み。

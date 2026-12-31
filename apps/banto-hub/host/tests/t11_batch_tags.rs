@@ -1407,7 +1407,7 @@ async fn batch_delete_pending_apply_after_stop_actually_deletes_the_rows() {
 /// まま、dry run でも同じ）。`null` は通る（#533 より前の画面は空欄を `null` で
 /// 送っていた）。タグの応答にしきい値の項目は無い。
 ///
-/// 反証（2026-10-09 実施）: `TagPayload::threshold_field_errors` が常に空を返す
+/// 反証（2026-10-09 実施）: `TagPayload::unaccepted_field_errors` が常に空を返す
 /// ようにすると、最初の単票作成が 200 になって落ちる。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tag_routes_reject_thresholds_with_values() {

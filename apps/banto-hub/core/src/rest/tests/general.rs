@@ -67,10 +67,10 @@ async fn write_kind_round_trips_over_rest_and_heartbeat_needs_a_writable_tag() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{group:?}");
-    let payload = |name: &str, writable: bool, write_kind: Option<&str>| {
+    let payload = |name: &str, address: &str, write_kind: Option<&str>| {
         let mut value = json!({
-            "name": name, "collectionGroupId": group["id"], "address": "40001",
-            "dataType": "i16", "writable": writable,
+            "name": name, "collectionGroupId": group["id"], "address": address,
+            "dataType": "i16",
         });
         if let Some(kind) = write_kind {
             value["writeKind"] = json!(kind);
@@ -79,7 +79,7 @@ async fn write_kind_round_trips_over_rest_and_heartbeat_needs_a_writable_tag() {
     };
 
     let (status, plain) =
-        admin_post(router, "/api/tags", token, payload("plain", true, None)).await;
+        admin_post(router, "/api/tags", token, payload("plain", "40001", None)).await;
     assert_eq!(status, StatusCode::OK, "{plain:?}");
     assert_eq!(plain["writeKind"], "normal", "{plain:?}");
 
@@ -87,7 +87,7 @@ async fn write_kind_round_trips_over_rest_and_heartbeat_needs_a_writable_tag() {
         router,
         "/api/tags",
         token,
-        payload("beat", true, Some("heartbeat")),
+        payload("beat", "40001", Some("heartbeat")),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{beat:?}");
@@ -97,28 +97,34 @@ async fn write_kind_round_trips_over_rest_and_heartbeat_needs_a_writable_tag() {
         router,
         "/api/tags",
         token,
-        payload("ro-beat", false, Some("heartbeat")),
+        payload("ro-beat", "30001", Some("heartbeat")),
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body:?}");
-    assert_eq!(body["field_errors"][0]["field"], "writeKind", "{body:?}");
+    assert_eq!(
+        body["field_errors"][0]["field"], "configuration",
+        "{body:?}"
+    );
 
     let beat_id = beat["id"].as_i64().unwrap();
     let (status, body) = admin_put(
         router,
         &format!("/api/tags/{beat_id}"),
         token,
-        payload("beat", false, Some("heartbeat")),
+        payload("beat", "30001", Some("heartbeat")),
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body:?}");
-    assert_eq!(body["field_errors"][0]["field"], "writeKind", "{body:?}");
+    assert_eq!(
+        body["field_errors"][0]["field"], "configuration",
+        "{body:?}"
+    );
 
     let (status, body) = admin_put(
         router,
         &format!("/api/tags/{beat_id}"),
         token,
-        payload("beat", true, Some("pulse")),
+        payload("beat", "40001", Some("pulse")),
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body:?}");
@@ -128,7 +134,7 @@ async fn write_kind_round_trips_over_rest_and_heartbeat_needs_a_writable_tag() {
         router,
         &format!("/api/tags/{beat_id}"),
         token,
-        payload("beat", true, Some("normal")),
+        payload("beat", "40001", Some("normal")),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{updated:?}");
@@ -147,7 +153,7 @@ async fn write_kind_round_trips_over_rest_and_heartbeat_needs_a_writable_tag() {
 
 /// #1502 段 1a: 更新で `writeKind` を省略したら保存済みの値を保つ（単票・一括）。
 /// 画面・CSV はまだ送らないので、省略で `normal` に戻ると生存信号が黙って外れる。
-/// 検証は埋めた後の結果に当たる（`writable: false` だけ送れば 422・`writeKind`）。
+/// 検証は埋めた後の結果に当たる（書けない番地へ変えるだけでも 422）。
 #[tokio::test]
 async fn an_update_without_write_kind_keeps_the_stored_heartbeat() {
     let env = test_env().await;
@@ -166,10 +172,10 @@ async fn an_update_without_write_kind_keeps_the_stored_heartbeat() {
         json!({ "name": "hb-keep", "plcConnectionId": conn["id"], "periodMs": 1000 }),
     )
     .await;
-    let body = |name: &str, writable: bool| {
+    let body = |name: &str, address: &str| {
         json!({
-            "name": name, "collectionGroupId": group["id"], "address": "40001",
-            "dataType": "i16", "writable": writable,
+            "name": name, "collectionGroupId": group["id"], "address": address,
+            "dataType": "i16",
         })
     };
     let (status, beat) = admin_post(
@@ -178,7 +184,7 @@ async fn an_update_without_write_kind_keeps_the_stored_heartbeat() {
         token,
         json!({
             "name": "beat", "collectionGroupId": group["id"], "address": "40001",
-            "dataType": "i16", "writable": true, "writeKind": "heartbeat",
+            "dataType": "i16", "writeKind": "heartbeat",
         }),
     )
     .await;
@@ -186,14 +192,14 @@ async fn an_update_without_write_kind_keeps_the_stored_heartbeat() {
     let id = beat["id"].as_i64().unwrap();
 
     // 単票: 別の項目だけ変えて writeKind を省略 -> heartbeat のまま。
-    let mut renamed = body("beat2", true);
+    let mut renamed = body("beat2", "40001");
     renamed["comment"] = json!("renamed");
     let (status, updated) = admin_put(router, &format!("/api/tags/{id}"), token, renamed).await;
     assert_eq!(status, StatusCode::OK, "{updated:?}");
     assert_eq!(updated["writeKind"], "heartbeat", "{updated:?}");
 
     // 一括更新: 同じく省略 -> heartbeat のまま。
-    let mut row = body("beat3", true);
+    let mut row = body("beat3", "40001");
     row["id"] = json!(id);
     let (status, batch) = admin_post(
         router,
@@ -207,20 +213,20 @@ async fn an_update_without_write_kind_keeps_the_stored_heartbeat() {
     assert_eq!(listed[0]["name"], "beat3", "{listed:?}");
     assert_eq!(listed[0]["writeKind"], "heartbeat", "{listed:?}");
 
-    // writable: false だけ送る（writeKind 省略）-> 保つ値が heartbeat なので 422・writeKind。
+    // 書けない番地へ変えるだけ（writeKind 省略）-> 保つ値が heartbeat なので 422。
     let (status, refused) = admin_put(
         router,
         &format!("/api/tags/{id}"),
         token,
-        body("beat3", false),
+        body("beat3", "30001"),
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused:?}");
     assert_eq!(
-        refused["field_errors"][0]["field"], "writeKind",
+        refused["field_errors"][0]["field"], "configuration",
         "{refused:?}"
     );
-    let mut row = body("beat3", false);
+    let mut row = body("beat3", "30001");
     row["id"] = json!(id);
     let (status, refused) = admin_post(
         router,
@@ -229,15 +235,17 @@ async fn an_update_without_write_kind_keeps_the_stored_heartbeat() {
         json!({ "tags": [row] }),
     )
     .await;
-    // 一括は 200 + `ok: false` で行ごとのエラーを返す。
-    assert_eq!(status, StatusCode::OK, "{refused:?}");
-    assert_eq!(refused["ok"], false, "{refused:?}");
-    assert!(refused.to_string().contains("writeKind"), "{refused:?}");
+    // 構成の検査は行ごとではなく、要求の全体を 422 で断る。
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused:?}");
+    assert_eq!(
+        refused["field_errors"][0]["field"], "configuration",
+        "{refused:?}"
+    );
     let (_, listed) = admin_get(router, "/api/tags", token).await;
     assert_eq!(listed[0]["writeKind"], "heartbeat", "{listed:?}");
 
     // 明示の normal は置き換える。
-    let mut explicit = body("beat3", true);
+    let mut explicit = body("beat3", "40001");
     explicit["writeKind"] = json!("normal");
     let (status, updated) = admin_put(router, &format!("/api/tags/{id}"), token, explicit).await;
     assert_eq!(status, StatusCode::OK, "{updated:?}");

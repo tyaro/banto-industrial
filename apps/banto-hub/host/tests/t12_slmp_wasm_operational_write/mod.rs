@@ -1158,7 +1158,7 @@ async fn new_guest_registry_rest_broker_and_diagnostics_reject_v() {
     let payload = |name: &str, address: &str, data_type: &str| {
         serde_json::json!({
             "name": name, "collectionGroupId": group.id, "address": address,
-            "dataType": data_type, "enabled": true, "writable": false
+            "dataType": data_type, "enabled": true
         })
     };
     let (status, body) = super::admin_write(
@@ -4887,27 +4887,17 @@ async fn unit_buffer_tags_register_collect_and_read_now(r: bool) {
             false,
         ));
     }
-    let payload = |name: &str, address: &str, data_type: &str, length: Option<i64>, writable| {
+    let payload = |name: &str, address: &str, data_type: &str, length: Option<i64>| {
         let mut body = serde_json::json!({
             "name": name, "collectionGroupId": group.id, "address": address,
-            "dataType": data_type, "enabled": true, "writable": writable
+            "dataType": data_type, "enabled": true
         });
         if let Some(length) = length {
             body["stringLength"] = serde_json::json!(length);
         }
         body
     };
-    // Registration over REST. A writable U\G tag is refused: read-only area.
-    let (status, body) = super::admin_write(
-        &app.router,
-        "POST",
-        "/api/tags",
-        &app.admin_token,
-        payload("w", "U3\\G10", "u16", None, true),
-    )
-    .await;
-    assert_eq!(status, super::StatusCode::UNPROCESSABLE_ENTITY, "{body:?}");
-    assert!(body.to_string().contains("読み取り専用"), "{body:?}");
+    // Registration over REST. A U\G tag is not writable: read-only area.
     let mut ids = Vec::new();
     for (name, address, data_type, length, ..) in &tags {
         let (status, body) = super::admin_write(
@@ -4915,11 +4905,14 @@ async fn unit_buffer_tags_register_collect_and_read_now(r: bool) {
             "POST",
             "/api/tags",
             &app.admin_token,
-            payload(name, address, data_type, *length, false),
+            payload(name, address, data_type, *length),
         )
         .await;
         assert_eq!(status, super::StatusCode::OK, "{address}: {body:?}");
         assert_eq!(body["address"], *address, "{body:?}");
+        if address.starts_with('U') {
+            assert_eq!(body["writable"], false, "{body:?}");
+        }
         ids.push(body["id"].as_i64().unwrap());
     }
     // The address facts the registration screen's overlap check uses.
@@ -6266,7 +6259,7 @@ async fn label_app(
     for (name, address, data_type, length, writable) in tags {
         let mut body = serde_json::json!({
             "name": name, "collectionGroupId": group.id, "address": address,
-            "dataType": data_type, "enabled": true, "writable": writable
+            "dataType": data_type, "enabled": true
         });
         if let Some(length) = length {
             body["stringLength"] = serde_json::json!(length);
@@ -6275,7 +6268,16 @@ async fn label_app(
             super::admin_write(&app.router, "POST", "/api/tags", &app.admin_token, body).await;
         assert_eq!(status, super::StatusCode::OK, "{address}: {body:?}");
         // The label is saved exactly as the guest's canonical text.
-        ids.push(body["id"].as_i64().unwrap());
+        let id = body["id"].as_i64().unwrap();
+        if !writable {
+            // 印は入力できないので DB で付ける（開始が catalog に読み直す）。
+            sqlx::query("UPDATE tags SET writable = 0 WHERE id = ?")
+                .bind(id)
+                .execute(&app.pool)
+                .await
+                .unwrap();
+        }
+        ids.push(id);
     }
     app.commit_and_start().await;
     (app, saved.id, ids)

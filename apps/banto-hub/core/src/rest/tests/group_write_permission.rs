@@ -147,7 +147,7 @@ async fn an_editor_switches_the_permission_after_confirming() {
         .unwrap()
         .ids
         .2;
-    // temp01・temp02 は印が 0（`writable: false`）のタグ。
+    // temp01・temp02 は印が 0（「以前の設定で読み取り専用」）のタグ。
     assert_eq!(
         shown,
         json!({
@@ -306,7 +306,7 @@ async fn acceptance_5_a_group_with_a_heartbeat_tag_cannot_be_switched_off() {
         "/api/tags",
         &env.admin_token,
         json!({"name": "alive", "address": "40009", "dataType": "u16",
-            "collectionGroupId": id, "writable": true, "writeKind": "heartbeat"}),
+            "collectionGroupId": id, "writeKind": "heartbeat"}),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -603,7 +603,7 @@ async fn acceptance_17_an_old_queued_group_change_is_refused_and_can_be_canceled
             )
             .await;
             assert_eq!(status, StatusCode::CONFLICT, "{body}");
-            assert_eq!(body["message"], crate::rest::OLD_GROUP_CHANGE_MESSAGE);
+            assert_eq!(body["message"], crate::rest::OLD_QUEUED_CHANGE_MESSAGE);
         }
         let row: (String, String) =
             sqlx::query_as("SELECT state, failure_reason FROM pending_changes WHERE id = ?")
@@ -615,7 +615,7 @@ async fn acceptance_17_an_old_queued_group_change_is_refused_and_can_be_canceled
             row,
             (
                 "failed".into(),
-                crate::rest::OLD_GROUP_CHANGE_MESSAGE.into()
+                crate::rest::OLD_QUEUED_CHANGE_MESSAGE.into()
             )
         );
         let (status, body) = admin_post(
@@ -713,7 +713,7 @@ async fn tag_rows(env: &TestEnv) -> Vec<(i64, String, i64, String, String, i64)>
 
 fn payload(name: &str, group: i64, address: &str, write_kind: &str) -> Value {
     json!({"name": name, "collectionGroupId": group, "address": address, "dataType": "u16",
-        "writable": true, "writeKind": write_kind})
+        "writeKind": write_kind})
 }
 
 async fn tag_id(env: &TestEnv, name: &str) -> i64 {
@@ -793,7 +793,7 @@ async fn acceptance_14_a_change_that_makes_an_unwritable_heartbeat_is_refused_wh
     )
     .await;
     refused(status, &body, "line2.slow.press01");
-    // 読み取り専用の番地。`writable: true` は保存値と同じなので、タグの検査は断らず、ここで断る。
+    // 読み取り専用の番地。タグの検査は断らず、ここで断る。
     let (status, body) = put(&alive, payload("alive", fast, "30009", "heartbeat")).await;
     refused(status, &body, "line1.fast.alive");
     assert_eq!(tag_rows(&env).await, before);
@@ -876,10 +876,10 @@ async fn acceptance_14_a_queued_heartbeat_is_checked_again_when_applied() {
     env.manager.shutdown().await;
 }
 
-/// `writable` を省いた作成は印なし（許可したグループの書ける番地は書ける）、省いた更新は今の
-/// 印を保つ（docs/simple-tag-setup-design.md §7 の 4a）。反映待ちを経ても同じ。
+/// 作成は印なし（許可したグループの書ける番地は書ける）、更新は今の印を保つ
+/// （docs/simple-tag-setup-design.md §7 の 4）。反映待ちを経ても同じ。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_omitted_writable_is_no_mark_on_create_and_keeps_the_mark_on_update() {
+async fn a_new_tag_has_no_mark_and_an_update_keeps_the_mark() {
     let env = test_env().await;
     let (fast, _) = group(&env).await;
     let without = |name: &str, address: &str| {
@@ -893,12 +893,15 @@ async fn an_omitted_writable_is_no_mark_on_create_and_keeps_the_mark_on_update()
     };
     post(without("plain", "40050")).await;
     post(without("input", "30050")).await;
-    let mut marked = without("marked", "40051");
-    marked["writable"] = json!(false);
-    let marked_id = post(marked).await;
+    let marked_id = post(without("marked", "40051")).await;
     assert!(writable(&env, "line1.fast.plain"));
     assert!(!writable(&env, "line1.fast.input"));
-    assert!(!writable(&env, "line1.fast.marked"));
+    assert!(writable(&env, "line1.fast.marked"));
+    sqlx::query("UPDATE tags SET writable = 0 WHERE id = ?")
+        .bind(marked_id)
+        .execute(&env.pool)
+        .await
+        .unwrap();
 
     let url = format!("/api/tags/{marked_id}");
     let (status, reply) = admin_put(
@@ -911,7 +914,7 @@ async fn an_omitted_writable_is_no_mark_on_create_and_keeps_the_mark_on_update()
     assert_eq!(status, StatusCode::OK, "{reply}");
     assert!(!writable(&env, "line1.fast.renamed"));
 
-    // 印のあるタグは生存信号にできない（省略は印を保つ）。
+    // 印のあるタグは生存信号にできない（更新は印を保つ）。
     let mut heartbeat = without("renamed", "40051");
     heartbeat["writeKind"] = json!("heartbeat");
     let (status, reply) = admin_put(&env.router, &url, &env.admin_token, heartbeat).await;
@@ -1037,11 +1040,11 @@ async fn clearing_a_read_only_mark_takes_effect_and_survives_later_changes() {
     env.manager.shutdown().await;
 }
 
-/// 編集の画面が送る形（開いたときの版と印を送り返す）で、説明だけを変える。
+/// 編集の画面が送る形（開いたときの版を送り返す）で、説明だけを変える。
 fn edit_body(opened: &Value, comment: &str) -> Value {
     json!({"name": opened["name"], "collectionGroupId": opened["collectionGroupId"],
         "address": opened["address"], "dataType": opened["dataType"],
-        "writable": opened["writable"], "comment": comment,
+        "comment": comment,
         "expectedRevision": opened["revision"]})
 }
 
@@ -1053,16 +1056,18 @@ async fn only_the_listed_read_only_tags_can_be_cleared() {
     let (id, path) = group(&env).await;
     let mut other = Vec::new();
     for (name, address) in [("input", "30050"), ("broken", "40050")] {
-        let mut body = payload(name, id, address, "normal");
-        body["writable"] = json!(false);
+        let body = payload(name, id, address, "normal");
         let (status, reply) = admin_post(&env.router, "/api/tags", &env.admin_token, body).await;
         assert_eq!(status, StatusCode::OK, "{reply}");
         other.push(reply["id"].as_i64().unwrap());
     }
-    sqlx::query("UPDATE tags SET address = 'bad' WHERE name = 'broken'")
-        .execute(&env.pool)
-        .await
-        .unwrap();
+    sqlx::raw_sql(
+        "UPDATE tags SET writable = 0 WHERE name IN ('input', 'broken');
+         UPDATE tags SET address = 'bad' WHERE name = 'broken';",
+    )
+    .execute(&env.pool)
+    .await
+    .unwrap();
     for name in ["output", "press01"] {
         other.push(tag_id(&env, name).await);
     }

@@ -37,7 +37,7 @@ async fn read_now_checks_word_range_and_access_before_broker_dispatch() {
     let env = test_env().await;
     let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
     block(&env, &socket).await;
-    seed_scope_fixture(&env.router, &env.admin_token).await;
+    seed_scope_fixture(&env).await;
     for suffix in [
         "",
         "?offset=0",
@@ -240,7 +240,7 @@ async fn word_write_rejects_invalid_ranges_and_audits_refusals() {
     let env = test_env().await;
     let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
     block(&env, &socket).await;
-    seed_scope_fixture(&env.router, &env.admin_token).await;
+    seed_scope_fixture(&env).await;
     let (_, published) = issue_api_key(&env.router, &env.admin_token, "write", &[]).await;
     let token = published["key"].as_str().unwrap();
     for body in [
@@ -532,7 +532,7 @@ async fn slow_word_read_interrupts_shared_heartbeat_until_explicit_write_after_r
         "/api/tags",
         admin,
         json!({"name":"alive","collectionGroupId":group["id"],"address":"D14192",
-            "dataType":"i16","enabled":true,"writable":true,"writeKind":"heartbeat"}),
+            "dataType":"i16","enabled":true,"writeKind":"heartbeat"}),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{tag}");

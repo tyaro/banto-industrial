@@ -11,7 +11,7 @@ use super::{
     CollectionController, CollectionGroupService, CollectionState, CollectionStatus,
     CollectionStatusResponse, CollectorManager, HeaderMap, IntoResponse, Json, LocalAdminState,
     PendingChange, PendingChangesService, PlcConnectionResponse, PlcConnectionService, Response,
-    Serialize, ServerEvent, StatusCode, Tag, TagService, TagUpdateError,
+    Serialize, ServerEvent, StatusCode, TagService,
 };
 
 // --- I1 CRUD (viewer-read / editor-write) + collector rebuild -------------
@@ -292,11 +292,11 @@ pub(super) enum RegistryMutationError {
     /// T18-1（docs/hub/banto-hub-desktop-plan.md §9.4 TAG-UX-C 4点目）:
     /// [`TagService::update_tx`] が `TagUpdateError::RevisionConflict` を
     /// 返した場合の REST 表現 - `CollectionEditLocked` と同じ `409`
-    /// パターンで、現在の（他セッションが先に更新した）`Tag` を丸ごと
-    /// 返す。管理 UI はこれを使ってフォームをサーバー最新値へ更新する
+    /// パターンで、現在の（他セッションが先に更新した）タグを丸ごと
+    /// 返す（`writable` は実効値）。管理 UI はこれを使ってフォームをサーバー最新値へ更新する
     /// （差分表示 UI 自体は本 PR のスコープ外）。`banto_tags::TagUpdateError`
     /// と同じ理由で `Box` にしている（`clippy::large_enum_variant`）。
-    TagRevisionConflict(Box<Tag>),
+    TagRevisionConflict(Box<crate::write_permission::TagResponse>),
 }
 
 impl From<ApiError> for RegistryMutationError {
@@ -308,15 +308,6 @@ impl From<ApiError> for RegistryMutationError {
 impl From<BantoError> for RegistryMutationError {
     fn from(error: BantoError) -> Self {
         Self::Api(ApiError(error))
-    }
-}
-
-impl From<TagUpdateError> for RegistryMutationError {
-    fn from(error: TagUpdateError) -> Self {
-        match error {
-            TagUpdateError::Banto(error) => Self::Api(ApiError(error)),
-            TagUpdateError::RevisionConflict(tag) => Self::TagRevisionConflict(tag),
-        }
     }
 }
 

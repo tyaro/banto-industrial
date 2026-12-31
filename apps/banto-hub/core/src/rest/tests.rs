@@ -39,6 +39,7 @@ mod sink;
 mod store_retention;
 mod tag_list_query;
 mod tag_read_scope;
+mod tag_write_input;
 mod ui_settings;
 mod word_block_admin;
 mod word_range;

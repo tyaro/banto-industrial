@@ -443,7 +443,7 @@ async fn start_shared_collection(addr: SocketAddr, port: u16) {
             "/api/tags",
             json!({
                 "collectionGroupId":group["id"],"name":name,"address":address,
-                "dataType":"u16","enabled":true,"writable":kind=="heartbeat","writeKind":kind
+                "dataType":"u16","enabled":true,"writeKind":kind
             }),
             200,
         )

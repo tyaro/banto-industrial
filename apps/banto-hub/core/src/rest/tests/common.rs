@@ -510,7 +510,8 @@ pub(super) async fn v1_put(
 /// (`crate::hub::build_catalog`)ため、実際に PLC へ繋がらないポートでも
 /// rebuild は成功しカタログへ反映される -
 /// `tags_create_via_admin_router_rebuilds_the_catalog` と同じ判断。
-pub(super) async fn seed_scope_fixture(router: &Router, admin_token: &str) {
+pub(super) async fn seed_scope_fixture(env: &TestEnv) {
+    let (router, admin_token) = (&env.router, env.admin_token.as_str());
     let (status, conn1) = admin_post(
         router,
         "/api/plc-connections",
@@ -537,7 +538,6 @@ pub(super) async fn seed_scope_fixture(router: &Router, admin_token: &str) {
                 "collectionGroupId": group1["id"],
                 "address": address,
                 "dataType": "i16",
-                "writable": false,
             }),
         )
         .await;
@@ -569,11 +569,25 @@ pub(super) async fn seed_scope_fixture(router: &Router, admin_token: &str) {
             "collectionGroupId": group2["id"],
             "address": "40001",
             "dataType": "i16",
-            "writable": false,
         }),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{tag:?}");
+
+    // 3 本とも「以前の設定で読み取り専用」にする。印は入力できないので DB で付け、中身を
+    // 変えないグループの更新で catalog に読み直させる。
+    sqlx::query("UPDATE tags SET writable = 0")
+        .execute(&env.pool)
+        .await
+        .unwrap();
+    let (status, body) = admin_put(
+        router,
+        &format!("/api/collection-groups/{}", group2["id"]),
+        admin_token,
+        json!({ "name": "slow", "plcConnectionId": conn2["id"], "periodMs": 1000 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
 }
 
 pub(super) fn session_request(

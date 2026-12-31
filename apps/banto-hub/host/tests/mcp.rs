@@ -574,7 +574,7 @@ async fn tag_tool_schemas_do_not_advertise_thresholds() {
 /// 入力エラー（どの項目かが分かる）で断り、何も作らない・変えない。`null` は
 /// 通る（#533 より前のクライアントは空欄を `null` で送っていた）。
 ///
-/// 反証（2026-10-09 実施）: `TagPayload::threshold_field_errors`（`reject_thresholds`
+/// 反証（2026-10-09 実施）: `TagPayload::unaccepted_field_errors`（`reject_unaccepted_fields`
 /// の中身）が常に空を返すようにすると、作成が通って `isError` が `false` になり
 /// 落ちる。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -701,49 +701,105 @@ async fn mcp_post_raw(router: &Router, bearer: &str, body: &'static [u8]) -> (St
 /// `UPDATE_MCP_TOOLS_SNAPSHOT=1 cargo test -p banto-hub-host --test mcp tools_list_snapshot`。
 /// 比較は `serde_json::Value`（オブジェクトのキー順は問わないが、配列の
 /// ツールの順は問う）、ファイルは整形した JSON。
-/// `create_tag`/`update_tag` は `writable` を省ける（作成は印なし、更新は今の印を保つ）。
+/// `get_tag`・`create_tag`・`update_tag` の結果の `writable` は実効の可否、`readOnlyMark` は印
+/// （更新は印を保つ）。入力の `writable` は `null` を含めて断り、何も保存せず積まない。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn tag_tools_accept_an_omitted_writable() {
-    let app = test_app("tag-writable-omitted").await;
+async fn tag_tools_return_the_effective_writable_and_refuse_it_as_input() {
+    let app = test_app("tag-writable-effective").await;
     let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
         .await
         .0;
-    let conn_id = create_test_connection(&app, "line1", 15024).await;
-    let group = CollectionGroupService::new(app.pool.clone())
+    // 番地は Modbus の形。
+    let conn_id = PlcConnectionService::new(app.pool.clone())
+        .create(PlcConnectionInput {
+            protocol: "modbus-tcp".to_string(),
+            word_order: "high_low".to_string(),
+            ..slmp_conn_input("line1", 15024)
+        })
+        .await
+        .unwrap()
+        .id;
+    let groups = CollectionGroupService::new(app.pool.clone());
+    let group = groups
         .create(group_input("fast", conn_id, 100))
+        .await
+        .unwrap();
+    let off = groups
+        .create(CollectionGroupInput {
+            writable: false,
+            ..group_input("off", conn_id, 100)
+        })
         .await
         .unwrap();
     let call = async |name: &str, args: Value| {
         let (status, body) = mcp_post(&app.router, Some(&admin_key), tools_call(name, args)).await;
         assert_eq!(status, StatusCode::OK, "{body:?}");
-        assert_eq!(body["result"]["isError"], false, "{body:?}");
+        let failed = body["result"]["isError"] == true;
         let text = body["result"]["content"][0]["text"].as_str().unwrap();
-        serde_json::from_str::<Value>(text).unwrap()
+        (failed, text.to_string())
     };
-    let stored = async |id: i64| -> bool {
-        sqlx::query_scalar("SELECT writable FROM tags WHERE id = ?")
-            .bind(id)
-            .fetch_one(&app.pool)
-            .await
-            .unwrap()
+    let ok = async |name: &str, args: Value| -> Value {
+        let (failed, text) = call(name, args).await;
+        assert!(!failed, "{name}: {text}");
+        serde_json::from_str(&text).unwrap()
     };
-    let created = call(
-        "create_tag",
-        json!({"name": "temp01", "collectionGroupId": group.id, "address": "D100",
-            "dataType": "u16"}),
-    )
-    .await;
-    let id = created["created"]["id"].as_i64().unwrap();
-    assert!(stored(id).await);
+    let shown = |tag: &Value| (tag["writable"].clone(), tag["readOnlyMark"].clone());
 
-    for mark in [false, true] {
-        let mut args = full_tag_update_args(id, group.id, "temp01", "D100", None);
-        args["writable"] = json!(mark);
-        call("update_tag", args.clone()).await;
-        args.as_object_mut().unwrap().remove("writable");
-        call("update_tag", args).await;
-        assert_eq!(stored(id).await, mark);
+    let mut ids = Vec::new();
+    // (名前, 番地, グループ, 印, 実効の可否)。Modbus の 3xxxx は読み取り専用。
+    let cases = [
+        ("off", "400001", off.id, false, false),
+        ("marked", "400002", group.id, true, false),
+        ("input", "300001", group.id, false, false),
+        ("ok", "400003", group.id, false, true),
+    ];
+    for (name, address, group_id, mark, writable) in cases {
+        let args = json!({"name": name, "collectionGroupId": group_id, "address": address,
+            "dataType": "u16"});
+        let created = ok("create_tag", args).await;
+        // 作成の時点では、どのタグにも印が無い。
+        assert_eq!(
+            shown(&created["created"]),
+            (json!(writable || mark), json!(false)),
+            "{name}"
+        );
+        ids.push(created["created"]["id"].as_i64().unwrap());
     }
+    sqlx::query("UPDATE tags SET writable = 0 WHERE name = 'marked'")
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    for (id, (name, address, group_id, mark, writable)) in ids.iter().zip(cases) {
+        let expected = (json!(writable), json!(mark));
+        let got = ok("get_tag", json!({ "id": id })).await;
+        assert_eq!(shown(&got["tag"]), expected, "get_tag {name}");
+        let args = full_tag_update_args(*id, group_id, name, address, None);
+        let updated = ok("update_tag", args).await;
+        assert_eq!(shown(&updated["updated"]), expected, "update_tag {name}");
+    }
+
+    let rows = "SELECT name, writable, revision FROM tags ORDER BY id";
+    let before: Vec<(String, bool, i64)> = sqlx::query_as(rows).fetch_all(&app.pool).await.unwrap();
+    for value in [json!(true), json!(false), Value::Null] {
+        let create = json!({"name": "new", "collectionGroupId": group.id, "address": "400010",
+            "dataType": "u16", "writable": value});
+        let mut update = full_tag_update_args(ids[3], group.id, "renamed", "400003", None);
+        update["writable"] = value.clone();
+        for (tool, args) in [("create_tag", create), ("update_tag", update)] {
+            let (failed, text) = call(tool, args).await;
+            assert!(
+                failed && text.contains("writable"),
+                "{tool} {value}: {text}"
+            );
+        }
+    }
+    let after: Vec<(String, bool, i64)> = sqlx::query_as(rows).fetch_all(&app.pool).await.unwrap();
+    assert_eq!(after, before);
+    let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pending_changes")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(pending, 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4288,7 +4344,6 @@ fn full_tag_update_args(
         "unit": null,
         "decimals": 0,
         "enabled": true,
-        "writable": true,
         "tagKind": "plc",
         "expression": null,
         "retain": false,
@@ -4610,7 +4665,7 @@ async fn update_tag_with_admin_scope_updates_and_audits() {
     let stored = TagService::new(app.pool.clone()).get(tag.id).await.unwrap();
     assert_eq!(stored.name, "temp01-renamed");
     assert_eq!(stored.address, "D200");
-    assert!(stored.stored_writable, "writable:true must be applied");
+    assert!(!stored.stored_writable, "the stored mark is kept");
 
     let audit_count_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_log")
         .fetch_one(&app.pool)
@@ -7766,10 +7821,9 @@ async fn acceptance_14_mcp_cannot_put_a_heartbeat_into_a_group_that_is_off() {
 
     let create = json!({
         "name": "hb", "collectionGroupId": group.id, "address": "D101", "dataType": "u16",
-        "writable": true, "writeKind": "heartbeat",
+        "writeKind": "heartbeat",
     });
     let mut update = full_tag_update_args(tag.id, group.id, "alive", "D100", None);
-    update["writable"] = json!(true);
     update["writeKind"] = json!("heartbeat");
     for (tool, args, name) in [
         ("create_tag", create, "line1.off.hb"),

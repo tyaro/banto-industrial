@@ -104,11 +104,12 @@ use crate::pending_changes::PendingChangesService;
 use crate::rest::{
     api_key_rejection_response, bearer_token, commit_catalog_and_notify,
     compute_pending_base_fingerprint, compute_status, parse_requested_value, preflight_transaction,
-    queued_group_change, registry_before, run_plc_connection_test, unauthorized_response,
-    validate_grpc_settings_body, validate_mqtt_settings_request, validate_store_settings_request,
-    CollectionGroupPayload, CreateApiKeyRequest, GrpcSettingsBody, IssuedApiKeyResponse,
-    MqttSettingsRequest, MqttSettingsResponse, PlcConnectionPayload, PlcConnectionTestPayload,
-    StoreSettingsRequest, StoreSettingsResponse, TagPayload, TagSpaceState,
+    queued_group_change, queued_tag_change, registry_before, run_plc_connection_test,
+    unauthorized_response, validate_grpc_settings_body, validate_mqtt_settings_request,
+    validate_store_settings_request, CollectionGroupPayload, CreateApiKeyRequest, GrpcSettingsBody,
+    IssuedApiKeyResponse, MqttSettingsRequest, MqttSettingsResponse, PlcConnectionPayload,
+    PlcConnectionTestPayload, StoreSettingsRequest, StoreSettingsResponse, TagPayload,
+    TagSpaceState,
 };
 use crate::sink::{SinkGroupInput, SinkGroupService, SinkStatusStore};
 
@@ -812,7 +813,7 @@ fn tool_registry() -> ToolRegistry<McpState, ApiKeyContext> {
         .tool(
             json!({
                 "name": "get_tag",
-                "description": "指定した1タグの全フィールド(revision 含む)を返す(admin スコープ必須)。update_tag は全項目指定の PUT 置換のため、事前にこれで現在値を読んでから必要な項目だけ変更して送り返す read-modify-write に使う。副作用なし・監査対象外。list_tags(read スコープの一覧・サブセット)とは別物。",
+                "description": "指定した1タグの全フィールド(revision 含む)を返す(admin スコープ必須)。writable は実効の書込み可否(グループの許可・番地の種類・印で決まる)、readOnlyMark は「以前の設定で読み取り専用」の印。update_tag は全項目指定の PUT 置換のため、事前にこれで現在値を読んでから必要な項目だけ変更して送り返す read-modify-write に使う(writable・readOnlyMark は結果だけの欄なので送り返さない)。副作用なし・監査対象外。list_tags(read スコープの一覧・サブセット)とは別物。",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -827,7 +828,7 @@ fn tool_registry() -> ToolRegistry<McpState, ApiKeyContext> {
         .tool(
             json!({
                 "name": "create_tag",
-                "description": "タグを新規作成する(admin スコープ必須)。しきい値(H/HH/L/LL)は Hub では持たない(記録計・SCADA の側の設定) - thresholdH などを値付きで送ると入力エラーになる。ロックダウン済みで収集中のときだけ直接反映せず、未適用キュー(pending queue)に保存する(ローカル管理中は収集中でも即時・無停止で反映する)。",
+                "description": "タグを新規作成する(admin スコープ必須)。しきい値(H/HH/L/LL)は Hub では持たない(記録計・SCADA の側の設定) - thresholdH などを値付きで送ると入力エラーになる。書込みの可否は指定できない(グループの書込みの許可と番地の種類で決まる。writable を送ると入力エラー。結果の writable が実効の可否)。ロックダウン済みで収集中のときだけ直接反映せず、未適用キュー(pending queue)に保存する(ローカル管理中は収集中でも即時・無停止で反映する)。",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -851,7 +852,6 @@ fn tool_registry() -> ToolRegistry<McpState, ApiKeyContext> {
                         "unit": { "type": ["string", "null"], "description": "工学単位。未使用時は null。" },
                         "decimals": { "type": "integer", "description": "表示小数桁数。既定値 0。" },
                         "enabled": { "type": "boolean", "description": "既定値 false。" },
-                        "writable": { "type": ["boolean", "null"], "description": "タグに保存する書込みの印。通常は省略する(書込みの可否はグループの許可と番地の種類で決まる)。false はこのタグを読み取り専用にする。省略(null)は印なし。" },
                         "tagKind": {
                             "type": "string",
                             "description": "plc/computed/internal/db のいずれか。既定値 plc。db は postgres 接続配下専用で、address には結果列名を入れる(読み取り専用・数値/bool/timestamp のみ)。",
@@ -868,7 +868,7 @@ fn tool_registry() -> ToolRegistry<McpState, ApiKeyContext> {
         .tool(
             json!({
                 "name": "update_tag",
-                "description": "既存のタグを更新する(admin スコープ必須)。しきい値(H/HH/L/LL)は Hub では持たない(記録計・SCADA の側の設定)。更新は全項目指定が必須(PUT 置換。省略項目は既定値で上書きされるため許可しない。writable だけは省略でき、今の値を保つ) - get_tag で現在値を取得してから項目を送り返すこと。expectedRevision を付けると楽観ロックになり、他者が先に更新していた場合は revision_conflict エラーで拒否される(get_tag で最新の revision を取り直して再試行)。ロックダウン済みで収集中のときだけ直接反映せず、未適用キュー(pending queue)に保存する(ローカル管理中は収集中でも即時・無停止で反映する)。",
+                "description": "既存のタグを更新する(admin スコープ必須)。しきい値(H/HH/L/LL)は Hub では持たない(記録計・SCADA の側の設定)。更新は全項目指定が必須(PUT 置換。省略項目は既定値で上書きされるため許可しない) - get_tag で現在値を取得してから項目を送り返すこと。get_tag の応答の writable・readOnlyMark は結果だけの欄で、送り返さない(書込みの可否は指定できず、writable を送ると入力エラー)。expectedRevision を付けると楽観ロックになり、他者が先に更新していた場合は revision_conflict エラーで拒否される(get_tag で最新の revision を取り直して再試行)。ロックダウン済みで収集中のときだけ直接反映せず、未適用キュー(pending queue)に保存する(ローカル管理中は収集中でも即時・無停止で反映する)。",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -890,7 +890,6 @@ fn tool_registry() -> ToolRegistry<McpState, ApiKeyContext> {
                         "unit": { "type": ["string", "null"], "description": "工学単位。未使用時は null。" },
                         "decimals": { "type": "integer", "description": "表示小数桁数。" },
                         "enabled": { "type": "boolean", "description": "タグを有効にするか。" },
-                        "writable": { "type": ["boolean", "null"], "description": "タグに保存する書込みの印。省略(null)は今の値を保つ。false はこのタグを読み取り専用にする。" },
                         "tagKind": { "type": "string", "description": "plc/computed/internal/db のいずれか。" },
                         "expression": { "type": ["string", "null"], "description": "computed タグの計算式。未使用時は null。" },
                         "retain": { "type": "boolean", "description": "internal タグの再起動時復元。" },
@@ -2967,7 +2966,9 @@ async fn tool_get_tag(
         .and_then(Value::as_i64)
         .ok_or_else(|| RpcError::invalid_params("arguments.id (integer) is required"))?;
 
-    match state.tags.get(id).await {
+    let manager = &state.manager;
+    match crate::write_permission::read_tag_response(&manager.pool(), manager.registry(), id).await
+    {
         Ok(tag) => Ok(tool_ok(json!({ "tag": tag }))),
         Err(err) => Ok(tool_error(format!("タグの取得に失敗しました: {err}"))),
     }
@@ -2989,15 +2990,15 @@ async fn tool_create_tag(
     let arguments = arguments.ok_or_else(|| RpcError::invalid_params("arguments is required"))?;
     let input: TagPayload = serde_json::from_value(arguments)
         .map_err(|err| RpcError::invalid_params(format!("タグの入力が不正です: {err}")))?;
-    // #533: しきい値を値付きで送ってきたら、キューに積む前に断る（REST と同じ）。
-    if let Err(err) = input.reject_thresholds() {
+    // #533: しきい値（値付き）や `writable` は、キューに積む前に断る（REST と同じ）。
+    if let Err(err) = input.reject_unaccepted_fields() {
         return Ok(banto_error_tool_error(&err));
     }
 
     if crate::rest::registry_change_should_queue(&state.status.controller, &state.local_admin)
         .is_some()
     {
-        let payload = json!({ "input": input });
+        let payload = queued_tag_change(json!({ "input": input }));
         let base_fingerprint = compute_pending_base_fingerprint(
             &state.plc_connections,
             &state.collection_groups,
@@ -3064,8 +3065,8 @@ async fn tool_create_tag(
             return Ok(banto_error_tool_error(&err));
         }
     };
-    // #341 レビュー対応: preflight 専用（REST 側の同型コメント参照）。
-    let _preflighted = match preflight_transaction(&mut tx, &registry_before).await {
+    // #341 レビュー対応: catalog の反映には使わない（REST 側の同型コメント参照）。
+    let snapshot = match preflight_transaction(&mut tx, &registry_before).await {
         Ok(snapshot) => snapshot,
         Err(err) => {
             let _ = tx.rollback().await;
@@ -3091,6 +3092,8 @@ async fn tool_create_tag(
             "変更は保存しましたが、実行構成への反映に失敗しました: {err}"
         )));
     }
+    let created =
+        crate::write_permission::tag_response(state.manager.registry(), &snapshot, created);
     Ok(tool_ok(json!({ "created": created })))
 }
 
@@ -3119,15 +3122,15 @@ async fn tool_update_tag(
         .ok_or_else(|| RpcError::invalid_params("arguments.id (integer) is required"))?;
     let input: TagPayload = serde_json::from_value(arguments)
         .map_err(|err| RpcError::invalid_params(format!("タグの入力が不正です: {err}")))?;
-    // #533: しきい値を値付きで送ってきたら、キューに積む前に断る（REST と同じ）。
-    if let Err(err) = input.reject_thresholds() {
+    // #533: しきい値（値付き）や `writable` は、キューに積む前に断る（REST と同じ）。
+    if let Err(err) = input.reject_unaccepted_fields() {
         return Ok(banto_error_tool_error(&err));
     }
 
     if crate::rest::registry_change_should_queue(&state.status.controller, &state.local_admin)
         .is_some()
     {
-        let payload = json!({ "id": id, "input": input });
+        let payload = queued_tag_change(json!({ "id": id, "input": input }));
         let base_fingerprint = compute_pending_base_fingerprint(
             &state.plc_connections,
             &state.collection_groups,
@@ -3203,8 +3206,8 @@ async fn tool_update_tag(
             return Ok(banto_error_tool_error(&err));
         }
     };
-    // #341 レビュー対応: preflight 専用（REST 側の同型コメント参照）。
-    let _preflighted = match preflight_transaction(&mut tx, &registry_before).await {
+    // #341 レビュー対応: catalog の反映には使わない（REST 側の同型コメント参照）。
+    let snapshot = match preflight_transaction(&mut tx, &registry_before).await {
         Ok(snapshot) => snapshot,
         Err(err) => {
             let _ = tx.rollback().await;
@@ -3230,6 +3233,8 @@ async fn tool_update_tag(
             "変更は保存しましたが、実行構成への反映に失敗しました: {err}"
         )));
     }
+    let updated =
+        crate::write_permission::tag_response(state.manager.registry(), &snapshot, updated);
     Ok(tool_ok(json!({ "updated": updated })))
 }
 

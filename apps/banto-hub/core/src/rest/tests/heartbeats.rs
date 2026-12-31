@@ -38,7 +38,7 @@ async fn heartbeats_list_is_all_for_admin_and_scope_filtered_for_api_keys() {
             token,
             json!({
                 "name": name, "collectionGroupId": group["id"], "address": address,
-                "dataType": "u16", "writable": true, "writeKind": write_kind,
+                "dataType": "u16", "writeKind": write_kind,
             }),
         )
         .await;

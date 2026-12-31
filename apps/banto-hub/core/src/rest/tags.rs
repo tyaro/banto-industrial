@@ -7,13 +7,18 @@
 //! 親の `rest.rs` にある。どちらも `use super::{...}` で使う。外から使われるパス
 //! （`crate::rest::X`）は親の re-export で保つ。
 
+use banto_core::{SortDirection, SortState};
 use banto_tags::{offset_tag_address, parse_tag_address, AddressProbe, OffsetUnit};
+
+use crate::write_permission::{
+    read_tag_list, read_tag_response, tag_response, tag_responses, TagResponse,
+};
 
 use super::clock_sync::{clock_sync_get, clock_sync_post, clock_sync_put, plc_clock_get};
 use super::collection_groups::{
     clear_read_only_post, collection_groups_create, collection_groups_delete,
     collection_groups_describe, collection_groups_get, collection_groups_list,
-    collection_groups_update, publication_get, publication_put, write_permission_get,
+    collection_groups_update, given, publication_get, publication_put, write_permission_get,
     write_permission_put,
 };
 use super::config_package::config_package_registry;
@@ -33,8 +38,9 @@ use super::{
     FieldError, GroupTagCount, HeaderMap, IntoResponse, Json, ListParams, ListResult,
     LocalAdminState, OperationKind, Path, PendingChangesService, PlcConnectionService,
     RegistryMutationError, RegistryMutationResult, Response, Router, Serialize, ServerEvent, State,
-    StatusCode, Tag, TagInput, TagRegistryState, TagService,
+    StatusCode, TagInput, TagRegistryState, TagService, TagUpdateError,
 };
+use banto_collect::RegistrySnapshot;
 
 fn default_tag_decimals() -> i64 {
     0
@@ -59,11 +65,15 @@ fn default_tag_kind() -> String {
 /// タグの作成・更新の wire 形（REST の `POST`/`PUT /api/tags`・一括 API・
 /// MCP の `create_tag`/`update_tag`・未適用キューの保存形が共有する）。
 ///
+/// **書込みの可否は入力しない**（グループの書込みの許可と番地などの種類で決まる。
+/// docs/simple-tag-setup-design.md §4.3）。`writable` があれば値（`null` を含む）によらず
+/// 断る（[`TagPayload::reject_unaccepted_fields`]）。
+///
 /// **しきい値は持たない**（#533、2026-10-08 オーナー決定: しきい値 H/HH/L/LL は
 /// 使う側（記録計・SCADA）が持つ設定で、Hub は持たず警報を判定しない）。
 /// `thresholdH` などを**値付きで**送ってきたクライアント（#533 より前の画面・
 /// 設定パッケージ・MCP クライアントなど）は、黙って捨てずに検証エラーで断る
-/// （[`TagPayload::reject_thresholds`]。ChronoGazer の `TagPayload`（#532）と
+/// （[`TagPayload::reject_unaccepted_fields`]。ChronoGazer の `TagPayload`（#532）と
 /// 同じ作法）。`null` は通す（#533 より前の画面は空欄を `null` で送っていた）。
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -79,7 +89,7 @@ pub struct TagPayload {
     /// T20 ①a（docs/hub/banto-hub-t20-design.md §3.1、2026-09-04 オーナー決定
     /// 「文字コードは既定 UTF-8、タグ単位で Shift-JIS も選択可」）。
     /// `#[serde(default = "default_tag_string_encoding")]`（= `"utf8"`）
-    /// なので既存クライアントのペイロードは無変更で通る（`writable`等と
+    /// なので既存クライアントのペイロードは無変更で通る（`tagKind`等と
     /// 同じ「旧ペイロード互換」の作法）。管理 UI にエンコーディング選択
     /// フォームを足すのは①aでは任意 - このフィールドは型として通すことを
     /// 優先し、値は API 経由で直接指定できる。
@@ -98,7 +108,7 @@ pub struct TagPayload {
     #[serde(default = "default_tag_decimals")]
     pub decimals: i64,
     /// #533: 受け取るのは「値付きで送られたら断る」ためだけ
-    /// （[`TagPayload::reject_thresholds`]）。タグには渡さず、未適用キューの
+    /// （[`TagPayload::reject_unaccepted_fields`]）。タグには渡さず、未適用キューの
     /// 保存形にも書かない（`skip_serializing`）。
     #[serde(default, skip_serializing)]
     pub threshold_h: Option<f64>,
@@ -110,13 +120,16 @@ pub struct TagPayload {
     pub threshold_ll: Option<f64>,
     #[serde(default)]
     pub enabled: bool,
-    /// タグに保存する書込みの印（`banto_tags::TagInput::writable` 参照）。書けるかは
-    /// グループの許可と番地などの種類でも決まる（`crate::write_permission`）。省略
-    /// （`None`）は、作成では印なし（書ける）、更新では保存済みの値を保つ。未適用キューにも
-    /// 省略のまま（`null`）積む。
-    #[serde(default)]
-    pub writable: Option<bool>,
-    /// #1502 段 1a: `"normal"` か `"heartbeat"`（生存信号。`writable: false` と、書けない
+    /// 受け取るのは「欄があれば断る」ためだけ。タグには渡さず（作成では印なし、更新では
+    /// 保存済みの印を保つ）、未適用キューの保存形にも書かない。
+    #[serde(
+        default,
+        rename = "writable",
+        deserialize_with = "given",
+        skip_serializing
+    )]
+    writable_given: bool,
+    /// #1502 段 1a: `"normal"` か `"heartbeat"`（生存信号。読み取り専用の印のあるタグと、書けない
     /// 種類のタグは保存の検証が 422・`writeKind`）。省略は、作成では `normal`、
     /// 更新では保存済みの値を保つ（画面・一括・CSV がまだ送らないので、
     /// 生存信号のタグを編集しても外れない）。`TagService` が検証の前に埋める。
@@ -139,16 +152,21 @@ pub struct TagPayload {
     pub expected_revision: Option<i64>,
 }
 
-/// [`TagPayload::reject_thresholds`] の案内（画面・MCP の応答にそのまま出る）。
+/// しきい値を送ってきたときの案内（画面・MCP の応答にそのまま出る）。
 pub const TAG_THRESHOLDS_NOT_HELD_MESSAGE: &str =
     "banto-hub はしきい値を持ちません（警報の判定は PLC・記録計・SCADA の側で行います）";
 
+/// `writable` を送ってきたときの案内（同上）。
+pub const TAG_WRITABLE_NOT_ACCEPTED_MESSAGE: &str =
+    "タグの入力では書込みの可否を決められません。writable を省いて送ってください\
+     （可否はグループの書込みの許可と番地の種類で決まります）。";
+
 impl TagPayload {
-    /// #533: しきい値を値付きで送ってきたら断る（黙って捨てると、送った側は
-    /// 設定できたと思い込む）。タグの作成・更新の入口（REST の単票・一括、
-    /// MCP）で、未適用キューに積む**前**に呼ぶ。
-    pub fn reject_thresholds(&self) -> Result<(), BantoError> {
-        let field_errors = self.threshold_field_errors();
+    /// 受け取らない欄（しきい値の値付き、`writable`）があれば断る（黙って捨てると、送った側は
+    /// 設定できたと思い込む）。タグの作成・更新の入口（REST の単票・一括、MCP）で、
+    /// 未適用キューに積む**前**に呼ぶ。
+    pub fn reject_unaccepted_fields(&self) -> Result<(), BantoError> {
+        let field_errors = self.unaccepted_field_errors();
         if field_errors.is_empty() {
             Ok(())
         } else {
@@ -156,8 +174,8 @@ impl TagPayload {
         }
     }
 
-    /// [`Self::reject_thresholds`] の中身（一括 API は行ごとのエラーに並べる）。
-    fn threshold_field_errors(&self) -> Vec<FieldError> {
+    /// [`Self::reject_unaccepted_fields`] の中身（一括 API は行ごとのエラーに並べる）。
+    fn unaccepted_field_errors(&self) -> Vec<FieldError> {
         [
             ("thresholdLl", self.threshold_ll),
             ("thresholdL", self.threshold_l),
@@ -166,12 +184,30 @@ impl TagPayload {
         ]
         .into_iter()
         .filter(|(_, value)| value.is_some())
-        .map(|(field, _)| FieldError {
+        .map(|(field, _)| (field, TAG_THRESHOLDS_NOT_HELD_MESSAGE))
+        .chain(
+            self.writable_given
+                .then_some(("writable", TAG_WRITABLE_NOT_ACCEPTED_MESSAGE)),
+        )
+        .map(|(field, message)| FieldError {
             field: field.to_string(),
-            message: TAG_THRESHOLDS_NOT_HELD_MESSAGE.to_string(),
+            message: message.to_string(),
         })
         .collect()
     }
+}
+
+/// 未適用キューに積むタグの作成・更新の、今の形の番号（`payload.tagForm`）。
+///
+/// これが無い行は、タグの `writable` を入力できた版で積まれたもの。同じ値（`true`・`false`・
+/// 省略の `null`）の意味が版によって違い、欄の有無でも見分けられないので適用しない
+/// （docs/simple-tag-setup-design.md §4.4）。
+pub(crate) const QUEUED_TAG_FORM: i64 = 2;
+
+/// 未適用キューに積むタグの作成・更新の本文（`fields` に [`QUEUED_TAG_FORM`] を足す）。
+pub(crate) fn queued_tag_change(mut fields: serde_json::Value) -> serde_json::Value {
+    fields["tagForm"] = json!(QUEUED_TAG_FORM);
+    fields
 }
 
 impl From<TagPayload> for TagInput {
@@ -191,7 +227,8 @@ impl From<TagPayload> for TagInput {
             unit: payload.unit,
             decimals: payload.decimals,
             enabled: payload.enabled,
-            writable: payload.writable,
+            // 印は入力から変えない（作成は印なし、更新は保存済みの値を保つ）。
+            writable: None,
             write_kind: payload.write_kind,
             tag_kind: payload.tag_kind,
             expression: payload.expression,
@@ -201,21 +238,44 @@ impl From<TagPayload> for TagInput {
     }
 }
 
-async fn tags_list(State(state): State<TagRegistryState>) -> Result<Json<Vec<Tag>>, ApiError> {
-    Ok(Json(state.tags.list(ListParams::default()).await?.rows))
+async fn tags_list(
+    State(state): State<TagRegistryState>,
+) -> Result<Json<Vec<TagResponse>>, ApiError> {
+    let by_id = ListParams {
+        sort: vec![SortState {
+            field: "id".to_string(),
+            direction: SortDirection::Asc,
+        }],
+        ..ListParams::default()
+    };
+    let listed = read_tag_list(&state.manager.pool(), state.manager.registry(), by_id).await?;
+    Ok(Json(listed.rows))
 }
 
 /// `POST /api/tags/list`（T18-5a 第2段、docs/hub/banto-hub-t18-design.md §4
-/// 決定6「薄い部品の先行配線」）: `write_audit_list`/banto の `audit_log_list` と同型の
-/// 素通しハンドラ - `ListParams` をそのままサービスへ渡し `ListResult<Tag>`
-/// を返すだけ。認可は `GET /api/tags` と同じくルーター全体の
+/// 決定6「薄い部品の先行配線」）: `write_audit_list`/banto の `audit_log_list` と同型で、
+/// `ListParams` をそのままサービスへ渡す。認可は `GET /api/tags` と同じくルーター全体の
 /// `require_auth`（viewer 以上で読み取り可）のみで、`require_editor` は
 /// 呼ばない（読み取り専用エンドポイントのため）。
+///
+/// `writable` の絞り込み・並べ替えは断る（DB の列は保存した印で、応答の実効値と食い違う）。
 async fn tags_list_query(
     State(state): State<TagRegistryState>,
     Json(params): Json<ListParams>,
-) -> Result<Json<ListResult<Tag>>, ApiError> {
-    Ok(Json(state.tags.list(params).await?))
+) -> Result<Json<ListResult<TagResponse>>, ApiError> {
+    if params.sort.iter().any(|s| s.field == "writable")
+        || params.filters.iter().any(|f| f.field == "writable")
+    {
+        return Err(ApiError(BantoError::Validation {
+            field_errors: vec![FieldError {
+                field: "writable".to_string(),
+                message: "タグの一覧は writable で絞り込み・並べ替えできません。".to_string(),
+            }],
+        }));
+    }
+    Ok(Json(
+        read_tag_list(&state.manager.pool(), state.manager.registry(), params).await?,
+    ))
 }
 
 /// `GET /api/tags/group-counts`（T18-5a 第2段、同 §4 決定6）: グループ別の
@@ -475,8 +535,10 @@ async fn tags_offset_addresses(
 async fn tags_get(
     State(state): State<TagRegistryState>,
     Path(id): Path<i64>,
-) -> Result<Json<Tag>, ApiError> {
-    Ok(Json(state.tags.get(id).await?))
+) -> Result<Json<TagResponse>, ApiError> {
+    Ok(Json(
+        read_tag_response(&state.manager.pool(), state.manager.registry(), id).await?,
+    ))
 }
 
 async fn tags_create(
@@ -494,13 +556,13 @@ async fn tags_create(
         "/api/tags",
     )
     .await?;
-    input.reject_thresholds().map_err(ApiError)?;
+    input.reject_unaccepted_fields().map_err(ApiError)?;
     if let Some(status) = registry_change_should_queue(&state.controller, &state.local_admin) {
         return queue_pending_registry_change(
             &state,
             &headers,
             "tags.create",
-            json!({ "input": input }),
+            queued_tag_change(json!({ "input": input })),
             status,
         )
         .await;
@@ -531,7 +593,7 @@ async fn tags_create(
     // catalog へ反映するのは `CollectionController::commit_catalog_and_apply_live`
     // が transition ロックの下で読み直す最新の snapshot（同 fn の doc
     // comment「古い snapshot の窓」節）。
-    let _preflighted = match preflight_transaction(&mut tx, &registry_before).await {
+    let snapshot = match preflight_transaction(&mut tx, &registry_before).await {
         Ok(snapshot) => snapshot,
         Err(err) => {
             let _ = tx.rollback().await;
@@ -551,7 +613,7 @@ async fn tags_create(
     commit_catalog_and_notify(&state.controller, &state.events, "tags")
         .await
         .map_err(RegistryMutationError::LiveApplyFailed)?;
-    Ok(Json(created).into_response())
+    Ok(Json(tag_response(state.manager.registry(), &snapshot, created)).into_response())
 }
 
 /// #528 の回帰テスト専用の割り込み点（本番では存在しない）。`tags_update` が
@@ -598,13 +660,13 @@ async fn tags_update(
         "/api/tags/{id}",
     )
     .await?;
-    input.reject_thresholds().map_err(ApiError)?;
+    input.reject_unaccepted_fields().map_err(ApiError)?;
     if let Some(status) = registry_change_should_queue(&state.controller, &state.local_admin) {
         return queue_pending_registry_change(
             &state,
             &headers,
             "tags.update",
-            json!({ "id": id, "input": input }),
+            queued_tag_change(json!({ "id": id, "input": input })),
             status,
         )
         .await;
@@ -633,16 +695,26 @@ async fn tags_update(
         // 既にトランザクションは何も commit していない状態だが、明示的に
         // rollback して SQLite の接続をトランザクション外に戻す
         // （`CollectionEditLocked` 等、既存の早期 return と同じ作法）。
-        Err(err) => {
+        Err(TagUpdateError::Banto(err)) => {
             let _ = tx.rollback().await;
-            return Err(err.into());
+            return Err(ApiError(err).into());
+        }
+        Err(TagUpdateError::RevisionConflict(current)) => {
+            // 返す今の値も、同じ transaction の中のグループ・接続から実効にする。
+            let snapshot = RegistrySnapshot::load_connection(&mut tx).await;
+            let _ = tx.rollback().await;
+            let snapshot = snapshot.map_err(|err| BantoError::Storage(err.to_string()))?;
+            let current = tag_response(state.manager.registry(), &snapshot, *current);
+            return Err(RegistryMutationError::TagRevisionConflict(Box::new(
+                current,
+            )));
         }
     };
-    // #341 レビュー対応: この snapshot は**保存前検証（preflight）専用**。
+    // #341 レビュー対応: この snapshot の読み直しは catalog の反映に使わない。
     // catalog へ反映するのは `CollectionController::commit_catalog_and_apply_live`
     // が transition ロックの下で読み直す最新の snapshot（同 fn の doc
-    // comment「古い snapshot の窓」節）。
-    let _preflighted = match preflight_transaction(&mut tx, &registry_before).await {
+    // comment「古い snapshot の窓」節）。ここでは保存前検証と応答に使う。
+    let snapshot = match preflight_transaction(&mut tx, &registry_before).await {
         Ok(snapshot) => snapshot,
         Err(err) => {
             let _ = tx.rollback().await;
@@ -662,7 +734,7 @@ async fn tags_update(
     commit_catalog_and_notify(&state.controller, &state.events, "tags")
         .await
         .map_err(RegistryMutationError::LiveApplyFailed)?;
-    Ok(Json(updated).into_response())
+    Ok(Json(tag_response(state.manager.registry(), &snapshot, updated)).into_response())
 }
 
 async fn tags_delete(
@@ -820,7 +892,7 @@ struct BatchTagsResponse {
     /// `ok: true && dry_run: false` のときだけ `Some`(実際に作成された
     /// タグ)。dry run では何も書き込まないので `None`。
     #[serde(skip_serializing_if = "Option::is_none")]
-    tags: Option<Vec<Tag>>,
+    tags: Option<Vec<TagResponse>>,
 }
 
 /// `POST /api/tags/batch` - T11-1。editor 以上、CSRF は `/api/tags/*` と
@@ -841,26 +913,26 @@ async fn tags_batch(
     )
     .await?;
 
-    // #533: しきい値を値付きで送った行は、未適用キューに積む前・dry run でも
+    // #533: しきい値（値付き）や `writable` を送った行は、未適用キューに積む前・dry run でも
     // 行ごとのエラーとして返す（「常に 200、`ok: false` で行ごとエラー」の契約）。
-    let threshold_errors: Vec<BatchTagRowErrorResponse> = body
+    let field_errors_by_row: Vec<BatchTagRowErrorResponse> = body
         .tags
         .iter()
         .enumerate()
         .filter_map(|(index, tag)| {
-            let field_errors = tag.threshold_field_errors();
+            let field_errors = tag.unaccepted_field_errors();
             (!field_errors.is_empty()).then(|| BatchTagRowErrorResponse {
                 index,
                 field_errors: field_errors.into_iter().map(Into::into).collect(),
             })
         })
         .collect();
-    if !threshold_errors.is_empty() {
+    if !field_errors_by_row.is_empty() {
         return Ok(Json(BatchTagsResponse {
             ok: false,
             dry_run: body.dry_run,
             count: 0,
-            errors: threshold_errors,
+            errors: field_errors_by_row,
             tags: None,
         })
         .into_response());
@@ -872,7 +944,7 @@ async fn tags_batch(
                 &state,
                 &headers,
                 "tags.batch_create",
-                json!({ "dryRun": false, "tags": body.tags }),
+                queued_tag_change(json!({ "dryRun": false, "tags": body.tags })),
                 status,
             )
             .await;
@@ -930,7 +1002,7 @@ async fn tags_batch(
         }
         BatchTagOutcome::Valid { count, tags } => {
             // #341 レビュー対応: 上記と同じ - preflight 専用。
-            let _preflighted = match preflight_transaction(&mut tx, &registry_before).await {
+            let snapshot = match preflight_transaction(&mut tx, &registry_before).await {
                 Ok(snapshot) => snapshot,
                 Err(err) => {
                     let _ = tx.rollback().await;
@@ -960,7 +1032,14 @@ async fn tags_batch(
                 dry_run,
                 count,
                 errors: Vec::new(),
-                tags: if dry_run { None } else { tags },
+                tags: tags.filter(|_| !dry_run).map(|tags| {
+                    tag_responses(
+                        state.manager.registry(),
+                        &snapshot.connections,
+                        &snapshot.groups,
+                        tags,
+                    )
+                }),
             })
             .into_response())
         }
@@ -1037,7 +1116,7 @@ struct BatchTagsUpdateResponse {
     errors: Vec<BatchTagUpdateRowErrorResponse>,
     /// `ok: true && dry_run: false` のときだけ `Some`(実際に更新されたタグ)。
     #[serde(skip_serializing_if = "Option::is_none")]
-    tags: Option<Vec<Tag>>,
+    tags: Option<Vec<TagResponse>>,
 }
 
 /// `POST /api/tags/batch-update` - T18-3b（bulk tag operations）。editor
@@ -1063,13 +1142,13 @@ async fn tags_batch_update(
     )
     .await?;
 
-    // #533: `tags_batch` と同じ（しきい値を値付きで送った行は行ごとのエラー）。
-    let threshold_errors: Vec<BatchTagUpdateRowErrorResponse> = body
+    // #533: `tags_batch` と同じ（受け取らない欄を送った行は行ごとのエラー）。
+    let field_errors_by_row: Vec<BatchTagUpdateRowErrorResponse> = body
         .tags
         .iter()
         .enumerate()
         .filter_map(|(index, tag)| {
-            let field_errors = tag.input.threshold_field_errors();
+            let field_errors = tag.input.unaccepted_field_errors();
             (!field_errors.is_empty()).then(|| BatchTagUpdateRowErrorResponse {
                 index,
                 id: tag.id,
@@ -1077,12 +1156,12 @@ async fn tags_batch_update(
             })
         })
         .collect();
-    if !threshold_errors.is_empty() {
+    if !field_errors_by_row.is_empty() {
         return Ok(Json(BatchTagsUpdateResponse {
             ok: false,
             dry_run: body.dry_run,
             count: 0,
-            errors: threshold_errors,
+            errors: field_errors_by_row,
             tags: None,
         })
         .into_response());
@@ -1094,7 +1173,7 @@ async fn tags_batch_update(
                 &state,
                 &headers,
                 "tags.batch_update",
-                json!({ "dryRun": false, "tags": body.tags }),
+                queued_tag_change(json!({ "dryRun": false, "tags": body.tags })),
                 status,
             )
             .await;
@@ -1152,7 +1231,7 @@ async fn tags_batch_update(
         }
         BatchTagUpdateOutcome::Valid { count, tags } => {
             // #341 レビュー対応: 上記と同じ - preflight 専用。
-            let _preflighted = match preflight_transaction(&mut tx, &registry_before).await {
+            let snapshot = match preflight_transaction(&mut tx, &registry_before).await {
                 Ok(snapshot) => snapshot,
                 Err(err) => {
                     let _ = tx.rollback().await;
@@ -1183,7 +1262,14 @@ async fn tags_batch_update(
                 dry_run,
                 count,
                 errors: Vec::new(),
-                tags: if dry_run { None } else { tags },
+                tags: tags.filter(|_| !dry_run).map(|tags| {
+                    tag_responses(
+                        state.manager.registry(),
+                        &snapshot.connections,
+                        &snapshot.groups,
+                        tags,
+                    )
+                }),
             })
             .into_response())
         }

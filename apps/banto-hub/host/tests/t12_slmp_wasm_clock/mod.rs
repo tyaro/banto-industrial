@@ -446,7 +446,7 @@ async fn add_connection(
         &app.admin_token,
         json!({
             "name": "d100", "collectionGroupId": group.id, "address": "D100",
-            "dataType": "u16", "enabled": true, "writable": false
+            "dataType": "u16", "enabled": true
         }),
     )
     .await;

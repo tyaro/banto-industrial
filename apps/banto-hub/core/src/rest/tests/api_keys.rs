@@ -479,7 +479,7 @@ async fn issuing_with_invalid_scope_syntax_is_rejected() {
 #[tokio::test]
 async fn new_ingest_key_reads_values_but_legacy_ingest_key_cannot() {
     let env = test_env().await;
-    seed_scope_fixture(&env.router, &env.admin_token).await;
+    seed_scope_fixture(&env).await;
 
     let (status, body) = issue_api_key(
         &env.router,

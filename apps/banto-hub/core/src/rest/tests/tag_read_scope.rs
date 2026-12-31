@@ -134,7 +134,7 @@ async fn bulk_values_use_one_instant_for_all_selected_plc_samples() {
 #[tokio::test]
 async fn exact_read_scope_key_sees_full_catalog_but_only_its_own_tag_value() {
     let env = test_env().await;
-    seed_scope_fixture(&env.router, &env.admin_token).await;
+    seed_scope_fixture(&env).await;
     let (status, issued) = legacy_api_key(
         &env.pool,
         "line1-temp01-reader",
@@ -189,7 +189,7 @@ async fn exact_read_scope_key_sees_full_catalog_but_only_its_own_tag_value() {
 #[tokio::test]
 async fn group_wildcard_read_scope_key_reads_every_tag_in_its_group_but_not_others() {
     let env = test_env().await;
-    seed_scope_fixture(&env.router, &env.admin_token).await;
+    seed_scope_fixture(&env).await;
     let (status, issued) =
         legacy_api_key(&env.pool, "line1-fast-reader", &["read:line1.fast.*"]).await;
     assert_eq!(status, StatusCode::CREATED, "{issued:?}");
@@ -220,7 +220,7 @@ async fn group_wildcard_read_scope_key_reads_every_tag_in_its_group_but_not_othe
 #[tokio::test]
 async fn bare_read_scope_key_still_reads_every_tag_value() {
     let env = test_env().await;
-    seed_scope_fixture(&env.router, &env.admin_token).await;
+    seed_scope_fixture(&env).await;
     let (status, issued) = legacy_api_key(&env.pool, "bare-reader", &["read"]).await;
     assert_eq!(status, StatusCode::CREATED, "{issued:?}");
     let key = issued["key"].as_str().unwrap();

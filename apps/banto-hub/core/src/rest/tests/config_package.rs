@@ -10,7 +10,7 @@ const PASSWORD: &str = "s3cret-config-package";
 #[tokio::test]
 async fn the_registry_matches_the_lists_and_names_the_blocked_tags() {
     let env = test_env().await;
-    seed_scope_fixture(&env.router, &env.admin_token).await;
+    seed_scope_fixture(&env).await;
     let (status, pg) = admin_post(
         &env.router,
         "/api/plc-connections",

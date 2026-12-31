@@ -446,7 +446,6 @@ async fn write_through_the_require_editor_gate_succeeds(token: &str, app: &TestA
             "unit": "%",
             "decimals": 1,
             "enabled": true,
-            "writable": true,
             "tagKind": "plc",
             "expression": null,
             "retain": false,

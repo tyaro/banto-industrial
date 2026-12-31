@@ -157,7 +157,7 @@ async fn acceptance_1_and_17_the_migration_changes_no_tags_writability() {
 
 /// 受入 17: 古い形の反映待ちは適用できない状態で一覧に残り、ほかの行には触らない。
 #[tokio::test]
-async fn acceptance_17_old_queued_group_changes_are_marked_and_kept() {
+async fn acceptance_17_old_queued_changes_are_marked_and_kept() {
     let pool = crate::db::migrate_memory().await.unwrap();
     old_db(&pool).await;
     let add = async |state: &str, source: &str, payload: &str| {
@@ -178,13 +178,48 @@ async fn acceptance_17_old_queued_group_changes_are_marked_and_kept() {
         add("pending", "collection_groups.update", &old).await,
         add("failed", "collection_groups.create", &old).await,
         add("applying", "collection_groups.update", &old).await,
+        // タグは、前の版の `writable` の 3 つの形（true・false・省略の null）のどれも断る。
+        add("pending", "tags.create", r#"{"input":{"writable":true}}"#).await,
+        add(
+            "pending",
+            "tags.update",
+            r#"{"id":1,"input":{"writable":false}}"#,
+        )
+        .await,
+        add(
+            "failed",
+            "tags.batch_create",
+            r#"{"tags":[{"writable":null}]}"#,
+        )
+        .await,
+        add("applying", "tags.batch_update", r#"{"tags":[{"id":1}]}"#).await,
     ];
     let kept = [
         (
             add("canceled", "collection_groups.update", &old).await,
             "canceled",
         ),
-        (add("pending", "tags.update", &old).await, "pending"),
+        (
+            add(
+                "pending",
+                "tags.update",
+                r#"{"tagForm":2,"id":1,"input":{}}"#,
+            )
+            .await,
+            "pending",
+        ),
+        (
+            add("pending", "tags.delete", r#"{"id":1}"#).await,
+            "pending",
+        ),
+        (
+            add("pending", "tags.batch_delete", r#"{"ids":[1]}"#).await,
+            "pending",
+        ),
+        (
+            add("canceled", "tags.create", r#"{"input":{}}"#).await,
+            "canceled",
+        ),
         (
             add("pending", "collection_groups.delete", r#"{"id":2}"#).await,
             "pending",
@@ -214,7 +249,7 @@ async fn acceptance_17_old_queued_group_changes_are_marked_and_kept() {
             row(id).await,
             (
                 "failed".into(),
-                Some(crate::rest::OLD_GROUP_CHANGE_MESSAGE.into())
+                Some(crate::rest::OLD_QUEUED_CHANGE_MESSAGE.into())
             )
         );
     }

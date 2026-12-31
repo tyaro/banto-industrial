@@ -117,7 +117,7 @@ use banto_server::{
 use banto_tags::{
     BatchTagDeleteOutcome, BatchTagOutcome, BatchTagUpdateOutcome, CollectionGroup,
     CollectionGroupInput, CollectionGroupService, GroupTagCount, PlcConnection,
-    PlcConnectionService, Tag, TagInput, TagService, TagUpdateError, COMPUTED_TAG_KIND,
+    PlcConnectionService, TagInput, TagService, TagUpdateError, COMPUTED_TAG_KIND,
 };
 use banto_tstore::LocalDate;
 use serde::{Deserialize, Serialize};
@@ -256,12 +256,13 @@ mod drivers;
 mod tags;
 pub use collection_groups::CollectionGroupPayload;
 pub(crate) use collection_groups::{
-    queued_group_change, OLD_GROUP_CHANGE_MESSAGE, QUEUED_GROUP_FORM,
+    queued_group_change, OLD_QUEUED_CHANGE_MESSAGE, QUEUED_GROUP_FORM,
 };
 use tags::tag_registry_router;
+pub(crate) use tags::{queued_tag_change, QUEUED_TAG_FORM};
 pub use tags::{
     BatchTagsDeleteRequest, BatchTagsRequest, BatchTagsUpdateRequest, TagBatchUpdatePayload,
-    TagPayload, TAG_THRESHOLDS_NOT_HELD_MESSAGE,
+    TagPayload, TAG_THRESHOLDS_NOT_HELD_MESSAGE, TAG_WRITABLE_NOT_ACCEPTED_MESSAGE,
 };
 #[cfg(test)]
 use tags::{TxTestHook, TX_TEST_HOOK};

@@ -21,10 +21,11 @@
 //! - ドライバのレジストリは起動の後に変わらないので、同じ行からは同じ答えになる。
 
 use banto_collect::RegistrySnapshot;
+use banto_core::{BantoError, FilterOp, FilterState, ListParams, ListResult};
 use banto_driver_api::DriverRegistry;
-use banto_tags::{CollectionGroup, PlcConnection, Tag};
+use banto_tags::{CollectionGroup, PlcConnection, Tag, TagService};
 use serde::Serialize;
-use sqlx::SqliteConnection;
+use sqlx::{SqliteConnection, SqlitePool};
 use std::collections::{HashMap, HashSet};
 
 /// タグが書ける種類か（書込みの許可の設定とは別）。
@@ -75,6 +76,121 @@ pub(crate) fn effective_writable(
     group.writable
         && tag.stored_writable
         && write_capability(registry, conn, tag) == WriteCapability::Writable
+}
+
+/// 管理の口（REST・MCP）が返すタグ。JSON の `writable` は**実効の書込み可否**で、保存した印は
+/// `readOnlyMark`（真は「以前の設定で読み取り専用」）に分ける。
+///
+/// 中の `Tag::stored_writable` は実効値で上書きしてあり、保存値として読むと誤る。欄を
+/// private にして、JSON にする以外の使い道を作らない。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TagResponse {
+    #[serde(flatten)]
+    tag: Tag,
+    read_only_mark: bool,
+}
+
+/// `tags` を応答にする。`connections`・`groups` は `tags` と同じ読取り（または書込みの
+/// transaction）で読んだ行を渡す。グループか接続が見つからないタグは書けない扱い。
+pub(crate) fn tag_responses(
+    registry: &DriverRegistry,
+    connections: &[PlcConnection],
+    groups: &[CollectionGroup],
+    tags: Vec<Tag>,
+) -> Vec<TagResponse> {
+    let connections: HashMap<i64, &PlcConnection> = connections.iter().map(|c| (c.id, c)).collect();
+    let groups: HashMap<i64, &CollectionGroup> = groups.iter().map(|g| (g.id, g)).collect();
+    tags.into_iter()
+        .map(|mut tag| {
+            let read_only_mark = !tag.stored_writable;
+            tag.stored_writable = groups.get(&tag.collection_group_id).is_some_and(|group| {
+                connections
+                    .get(&group.plc_connection_id)
+                    .is_some_and(|conn| effective_writable(registry, conn, group, &tag))
+            });
+            TagResponse {
+                tag,
+                read_only_mark,
+            }
+        })
+        .collect()
+}
+
+/// 1 件版の [`tag_responses`]。`snapshot` は `tag` を書いた transaction の中で読んだもの。
+pub(crate) fn tag_response(
+    registry: &DriverRegistry,
+    snapshot: &RegistrySnapshot,
+    tag: Tag,
+) -> TagResponse {
+    tag_responses(registry, &snapshot.connections, &snapshot.groups, vec![tag])
+        .pop()
+        .expect("one tag in, one response out")
+}
+
+/// `params` のタグの行を読み、同じ 1 つの読取り transaction でグループ・接続を読んで応答に
+/// する。行・件数・実効値が 1 つの世代にそろう。接続の秘密の行は読まない。
+pub(crate) async fn read_tag_list(
+    pool: &SqlitePool,
+    registry: &DriverRegistry,
+    params: ListParams,
+) -> Result<ListResult<TagResponse>, BantoError> {
+    read_tag_list_between(pool, registry, params, || async {}).await
+}
+
+/// [`read_tag_list`]。`between` はタグを読んだ後・グループと接続を読む前に待つ
+/// （試験がそこで書込みを commit する）。
+async fn read_tag_list_between<F, Fut>(
+    pool: &SqlitePool,
+    registry: &DriverRegistry,
+    params: ListParams,
+    between: F,
+) -> Result<ListResult<TagResponse>, BantoError>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let storage = |err: sqlx::Error| BantoError::Storage(err.to_string());
+    let mut tx = pool.begin().await.map_err(storage)?;
+    let listed = TagService::list_tx(&mut tx, params).await?;
+    between().await;
+    let connections = sqlx::query_as::<_, PlcConnection>("SELECT * FROM plc_connections")
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(storage)?;
+    let groups = sqlx::query_as::<_, CollectionGroup>("SELECT * FROM collection_groups")
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(storage)?;
+    tx.rollback().await.map_err(storage)?;
+    Ok(ListResult {
+        rows: tag_responses(registry, &connections, &groups, listed.rows),
+        total_count: listed.total_count,
+    })
+}
+
+/// [`read_tag_list`] の 1 件版。無ければ `NotFound`。
+pub(crate) async fn read_tag_response(
+    pool: &SqlitePool,
+    registry: &DriverRegistry,
+    id: i64,
+) -> Result<TagResponse, BantoError> {
+    let params = ListParams {
+        filters: vec![FilterState {
+            field: "id".into(),
+            op: FilterOp::Eq,
+            value: id.into(),
+        }],
+        ..ListParams::default()
+    };
+    read_tag_list(pool, registry, params)
+        .await?
+        .rows
+        .pop()
+        .ok_or_else(|| BantoError::NotFound {
+            resource: "tags".into(),
+            id: id.to_string(),
+        })
 }
 
 /// 変更の後に実効で書けない生存信号のタグのうち、この変更で**新しく生まれる**ものの外部名

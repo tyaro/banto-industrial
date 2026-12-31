@@ -167,3 +167,93 @@ fn only_marks_that_could_become_writable_elsewhere_are_blocked() {
         expected
     );
 }
+
+/// タグを読んだ後に、別の接続がタグの移動・改名とグループの許可の切り替えを commit しても、
+/// 応答の行・件数・順・実効値は変更の前のままそろう。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tag_list_is_read_in_one_generation_of_tags_and_groups() {
+    let registry = test_drivers().registry;
+    let dir = tempfile::tempdir().unwrap();
+    let pool = banto_storage::connect_sqlite(dir.path().join("list.sqlite3"))
+        .await
+        .unwrap();
+    banto_tags::migrate(&pool).await.unwrap();
+    for sql in [
+        "INSERT INTO plc_connections (id, name, protocol, enabled, simulation, settings, \
+         settings_version) VALUES (1, 'c', 'modbus-tcp', 1, 0, \
+         '{\"host\":\"127.0.0.1\",\"port\":502,\"unit_id\":1,\"word_order\":\"high_low\"}', 1)",
+        "INSERT INTO collection_groups (id, name, plc_connection_id, period_ms, writable) \
+         VALUES (1, 'g1', 1, 1000, 1), (2, 'g2', 1, 1000, 0)",
+        "INSERT INTO tags (id, name, collection_group_id, address, data_type, writable) \
+         VALUES (1, 'a', 1, '40001', 'i16', 1), (2, 'b', 1, '40002', 'i16', 0), \
+         (3, 'c', 1, '40003', 'i16', 1)",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    let params = || -> ListParams {
+        serde_json::from_value(serde_json::json!({
+            "sort": [{"field": "name", "direction": "asc"}],
+            "filters": [{"field": "collectionGroupId", "op": "eq", "value": 1}],
+        }))
+        .unwrap()
+    };
+    let json = |listed: ListResult<TagResponse>| serde_json::to_value(listed).unwrap();
+    let rows = |listed: &serde_json::Value| -> Vec<(String, i64, bool, bool)> {
+        listed["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row["name"].as_str().unwrap().to_string(),
+                    row["collectionGroupId"].as_i64().unwrap(),
+                    row["writable"].as_bool().unwrap(),
+                    row["readOnlyMark"].as_bool().unwrap(),
+                )
+            })
+            .collect()
+    };
+    let row = |name: &str, group, writable, mark| (name.to_string(), group, writable, mark);
+
+    let writer = pool.clone();
+    let listed = read_tag_list_between(&pool, &registry, params(), || async move {
+        let mut tx = writer.begin().await.unwrap();
+        for sql in [
+            "UPDATE tags SET collection_group_id = 2, name = 'z' WHERE id = 1",
+            "UPDATE collection_groups SET writable = 1 - writable",
+        ] {
+            sqlx::query(sql).execute(&mut *tx).await.unwrap();
+        }
+        tx.commit().await.unwrap();
+    })
+    .await
+    .unwrap();
+    let listed = json(listed);
+    assert_eq!(listed["totalCount"], 3);
+    assert_eq!(
+        rows(&listed),
+        [
+            row("a", 1, true, false),
+            row("b", 1, false, true),
+            row("c", 1, true, false),
+        ]
+    );
+
+    let after = json(read_tag_list(&pool, &registry, params()).await.unwrap());
+    assert_eq!(after["totalCount"], 2);
+    assert_eq!(
+        rows(&after),
+        [row("b", 1, false, true), row("c", 1, false, false)]
+    );
+    let moved = read_tag_response(&pool, &registry, 1).await.unwrap();
+    let moved = serde_json::to_value(moved).unwrap();
+    assert_eq!(
+        (
+            &moved["name"],
+            &moved["collectionGroupId"],
+            &moved["writable"]
+        ),
+        (&"z".into(), &2.into(), &true.into())
+    );
+    pool.close().await;
+}
