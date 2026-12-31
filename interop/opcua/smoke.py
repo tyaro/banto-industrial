@@ -200,7 +200,7 @@ async def run(binary: Path):
                 })
                 tag = rest.expect("POST", "/api/tags", {
                     "name": "number", "collectionGroupId": group["id"], "address": "",
-                    "dataType": "f32", "enabled": True, "writable": True,
+                    "dataType": "f32", "enabled": True,
                     "tagKind": "internal", "retain": False,
                 })
                 external_name = "mem.interop.number"
