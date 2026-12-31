@@ -36,6 +36,7 @@
 	} from '#lib/banto/storeRetentionForm.js';
 	import {
 		applyConfigPackage,
+		ConfigPackageImportError,
 		inspectConfigPackage,
 		exportConfigPackageToDownload
 	} from '#lib/banto/configPackageAdmin.js';
@@ -46,6 +47,8 @@
 		type ConfigPackageInspection,
 		type ConfigPackageImportSummary
 	} from '#lib/banto/configPackage.js';
+	import ConfigPackageErrors from '#lib/components/ConfigPackageErrors.svelte';
+	import NewlyWritableNotice from '#lib/components/NewlyWritableNotice.svelte';
 	import { purpose } from '#lib/banto/dbResourceForm.js';
 	import { errorMessage } from './shared';
 	import { mqttSettingsStore } from './mqttSettingsStore.svelte';
@@ -178,33 +181,37 @@
 	// --- 構成の保存・読み込み（バックアップ）（T19 S4、UX-42、admin 限定） ----
 
 	let configPackageFileEl: HTMLInputElement | undefined = $state();
-	let configPackageLoaded = $state(false);
-	let configPackageData: ConfigPackage | null = $state(null);
-	let configPackageInspection: ConfigPackageInspection | null = $state(null);
+	let configPackageExporting = $state(false);
 	let configPackageLoadError: string | null = $state(null);
-	let configPackageWorking = $state(false);
+	let configPackageData: ConfigPackage | null = $state(null);
+	/** 今の設定での確認。`null` の間は取り込めない。 */
+	let configPackageInspection: ConfigPackageInspection | null = $state(null);
+	let configPackageChecking = $state(false);
 	let configPackageApplying = $state(false);
 	let configPackageApplyError: string | null = $state(null);
+	let configPackageRecheckError: string | null = $state(null);
 	let configPackageImportSummary: ConfigPackageImportSummary | null = $state(null);
 	let mqttImportUsername = $state('');
 	let mqttImportPassword = $state('');
+	/** 確認の世代。後の確認が始まったら、前の確認の結果は捨てる。 */
+	let configPackageCheck = 0;
 
 	/**
-	 * 監査③（2026-08-12）是正: 収集稼働中の構成パッケージ import はサイレント
-	 * に壊れる（`configPackageAdmin.ts` の doc comment参照）ため、
-	 * `hubStatusStore.collectionState` が `'stopped'` 以外の間はボタンを
-	 * 無効化し警告文を出す。best-effort な UX ヒントであり、権威ある判定は
-	 * `handleApplyConfigPackage` 冒頭の再フェッチで行う。
+	 * 取り込みは収集を止めてから実行する。5 秒ごとの値による目安で、実行の直前に
+	 * `handleApplyConfigPackage` が読み直して確かめる。
 	 */
 	const importGuardActive = $derived(
 		hubStatusStore.collectionState !== null && hubStatusStore.collectionState !== 'stopped'
 	);
 
 	function resetConfigPackageImport(): void {
+		configPackageCheck += 1;
+		configPackageChecking = false;
 		configPackageData = null;
 		configPackageInspection = null;
 		configPackageLoadError = null;
 		configPackageApplyError = null;
+		configPackageRecheckError = null;
 		configPackageImportSummary = null;
 		mqttImportUsername = '';
 		mqttImportPassword = '';
@@ -219,14 +226,36 @@
 	 * 同じ。
 	 */
 	async function handleExportConfigPackage(): Promise<void> {
-		configPackageWorking = true;
+		configPackageExporting = true;
 		try {
 			await exportConfigPackageToDownload();
 			toastStore.push('success', '構成パッケージをダウンロードしました');
 		} catch (err) {
 			configPackageLoadError = errorMessage(err);
 		} finally {
-			configPackageWorking = false;
+			configPackageExporting = false;
+		}
+	}
+
+	/**
+	 * 確認する。前の一覧と確認の値はすぐに捨て、失敗したら実行できないままにする。返り値は失敗の文。
+	 * 確認の間に別のファイルが選ばれたら、結果は捨てる。
+	 */
+	async function checkConfigPackage(read: () => Promise<ConfigPackage>): Promise<string | null> {
+		const check = ++configPackageCheck;
+		configPackageInspection = null;
+		configPackageChecking = true;
+		try {
+			const pkg = await read();
+			const inspection = await inspectConfigPackage(pkg);
+			if (check !== configPackageCheck) return null;
+			configPackageData = pkg;
+			configPackageInspection = inspection;
+			return null;
+		} catch (err) {
+			return check === configPackageCheck ? errorMessage(err) : null;
+		} finally {
+			if (check === configPackageCheck) configPackageChecking = false;
 		}
 	}
 
@@ -235,52 +264,61 @@
 		const file = input?.files?.[0];
 		resetConfigPackageImport();
 		if (!file) return;
-		configPackageWorking = true;
-		try {
-			const text = await file.text();
-			const pkg = parseConfigPackage(text);
-			const inspection = await inspectConfigPackage(pkg);
-			configPackageData = pkg;
-			configPackageInspection = inspection;
-			configPackageLoaded = true;
-			mqttImportUsername = '';
-			mqttImportPassword = '';
-		} catch (err) {
-			configPackageLoadError = errorMessage(err);
-			configPackageLoaded = false;
-		} finally {
-			configPackageWorking = false;
-		}
+		const failed = await checkConfigPackage(async () => parseConfigPackage(await file.text()));
+		if (failed !== null) configPackageLoadError = failed;
+	}
+
+	/** 選んだファイルと MQTT の入力を残して、今の設定で確認し直す。 */
+	async function recheckConfigPackage(): Promise<void> {
+		const pkg = configPackageData;
+		if (!pkg) return;
+		configPackageRecheckError = null;
+		const failed = await checkConfigPackage(async () => pkg);
+		if (failed !== null) configPackageRecheckError = `今の設定で確認できませんでした。${failed}`;
 	}
 
 	async function handleApplyConfigPackage(): Promise<void> {
-		if (!configPackageData || !configPackageInspection) return;
+		const checked = configPackageInspection?.checked;
+		if (!configPackageData || !configPackageInspection || !checked) return;
 		configPackageApplying = true;
 		configPackageApplyError = null;
-		configPackageImportSummary = null;
 		try {
-			// 監査③（2026-08-12）是正: 収集稼働中の import はサイレントに
-			// 壊れる（configPackageAdmin.ts の doc comment参照）ため、実行
-			// 直前に必ず最新の収集状態を取り直して確認する（`importGuardActive`
-			// は5秒ポーリングの古い値かもしれず、権威ある判定には使えない）。
+			// `importGuardActive` は古い値かもしれないので、直前に読み直す。
 			const freshStatus = await hubStatusStore.load();
 			if (freshStatus.collection_state !== 'stopped') {
 				configPackageApplyError = IMPORT_BLOCKED_MESSAGE;
 				return;
 			}
-			const summary = await applyConfigPackage(configPackageData, {
+			configPackageImportSummary = await applyConfigPackage(configPackageData, checked, {
 				mqttUsername: mqttImportUsername.trim() === '' ? undefined : mqttImportUsername,
 				mqttPassword: mqttImportPassword
 			});
-			configPackageImportSummary = summary;
-			await Promise.all([mqttSettingsStore.load(), grpcSettingsStore.load()]);
-			await hubStatusStore.load();
+			mqttImportUsername = '';
+			mqttImportPassword = '';
 			toastStore.push('success', '構成パッケージを適用しました');
 		} catch (err) {
 			configPackageApplyError = errorMessage(err);
+			if (err instanceof ConfigPackageImportError) {
+				if (err.errors.length > 0) {
+					configPackageInspection = {
+						...configPackageInspection,
+						errors: err.errors,
+						newlyWritable: undefined,
+						checked: undefined
+					};
+				}
+				if (err.recheck) await recheckConfigPackage();
+			}
+			return;
 		} finally {
 			configPackageApplying = false;
 		}
+		// 画面のほかの所の読み直し。取り込みは済んでいるので、失敗しても取り込みの失敗にしない。
+		await Promise.allSettled([
+			mqttSettingsStore.load(),
+			grpcSettingsStore.load(),
+			hubStatusStore.load()
+		]);
 	}
 </script>
 
@@ -357,7 +395,7 @@
 			の認証情報は含めないため、必要ならインポート時に再入力してください。
 		</p>
 		<div class="package-actions">
-			<button type="button" onclick={handleExportConfigPackage} disabled={configPackageWorking}>
+			<button type="button" onclick={handleExportConfigPackage} disabled={configPackageExporting}>
 				JSON をダウンロード
 			</button>
 			<label class="field file-field">
@@ -367,7 +405,7 @@
 					accept=".json,application/json"
 					bind:this={configPackageFileEl}
 					onchange={handleConfigPackageFileChange}
-					disabled={configPackageWorking}
+					disabled={configPackageApplying}
 				/>
 			</label>
 		</div>
@@ -391,6 +429,10 @@
 					{configPackageInspection.counts.sinkGroups.create} 追加 /
 					{configPackageInspection.counts.sinkGroups.update} 更新。
 				</p>
+				{#if !configPackageImportSummary}
+					<ConfigPackageErrors errors={configPackageInspection.errors} />
+					<NewlyWritableNotice newlyWritable={configPackageInspection.newlyWritable} />
+				{/if}
 				{#if configPackageData.dbResources?.length}
 					<p class="note">
 						DB 定義 {configPackageData.dbResources.length} 件を無効な下書きとして追加します。DB 専用キー、許可、開発用の平文通信の例外は移行しません。取り込み後に接続を確認し、検証・有効化してキーを発行してください。
@@ -456,19 +498,6 @@
 					</ul>
 				{/if}
 
-				<label class="field">
-					MQTT ユーザー名（必要な場合のみ再入力）
-					<input type="text" bind:value={mqttImportUsername} autocomplete="off" />
-				</label>
-				<label class="field">
-					MQTT パスワード（必要な場合のみ再入力）
-					<input type="password" bind:value={mqttImportPassword} autocomplete="new-password" />
-				</label>
-
-				{#if configPackageApplyError}
-					<p class="error">{configPackageApplyError}</p>
-				{/if}
-
 				{#if configPackageImportSummary}
 					<p class="note success">
 						インポート完了: PLC 接続 {configPackageImportSummary.counts.plcConnections.create} 追加 /
@@ -505,24 +534,45 @@
 							{/each}
 						</ul>
 					{/if}
-				{/if}
+				{:else}
+					<label class="field">
+						MQTT ユーザー名（必要な場合のみ再入力）
+						<input type="text" bind:value={mqttImportUsername} autocomplete="off" />
+					</label>
+					<label class="field">
+						MQTT パスワード（必要な場合のみ再入力）
+						<input type="password" bind:value={mqttImportPassword} autocomplete="new-password" />
+					</label>
 
-				{#if importGuardActive}
-					<p class="note warning">{IMPORT_BLOCKED_MESSAGE}</p>
-				{/if}
+					{#if importGuardActive}
+						<p class="note warning">{IMPORT_BLOCKED_MESSAGE}</p>
+					{/if}
 
-				<button
-					type="button"
-					onclick={handleApplyConfigPackage}
-					disabled={configPackageApplying || configPackageWorking || importGuardActive}
-				>
-					インポートを実行
-				</button>
+					<button
+						type="button"
+						onclick={handleApplyConfigPackage}
+						disabled={configPackageApplying ||
+							importGuardActive ||
+							!configPackageInspection.checked}
+					>
+						インポートを実行
+					</button>
+				{/if}
 			</div>
-		{:else if configPackageLoaded}
-			<p class="note">JSON を読み込み中です...</p>
-		{:else}
+		{:else if configPackageChecking}
+			<p class="note">確認しています…</p>
+		{:else if !configPackageData}
 			<p class="note">JSON を選択すると、追加/更新件数と再入力項目を確認できます。</p>
+		{/if}
+
+		{#if configPackageApplyError}
+			<p class="error" role="alert">{configPackageApplyError}</p>
+		{/if}
+		{#if configPackageRecheckError}
+			<p class="error">{configPackageRecheckError}</p>
+			<button type="button" onclick={recheckConfigPackage} disabled={configPackageChecking}>
+				もう一度確認する
+			</button>
 		{/if}
 	</section>
 {/if}

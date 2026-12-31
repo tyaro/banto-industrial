@@ -5,7 +5,8 @@
 import { SHOWN_NAMES, nameList, routesLine, type WriteRoute } from './groupWritePermission';
 
 export interface NewlyWritableGroup {
-	groupId: number;
+	/** 構成パッケージの取り込みで作るグループは `null`（まだ ID が無い。複数ありうる）。 */
+	groupId: number | null;
 	connectionName: string;
 	groupName: string;
 	tags: string[];
@@ -28,7 +29,8 @@ export interface NewlyWritableView {
 	title: string;
 	/** タグの件数。 */
 	count: number;
-	groups: { id: number; name: string; tags: string; routes: string }[];
+	/** `id` は一覧のキー。 */
+	groups: { id: string; name: string; tags: string; routes: string }[];
 	/** 出していないグループの数。 */
 	hiddenGroups: number;
 	/** 閉じた形では出しきれない名前かグループがあるか。 */
@@ -47,7 +49,8 @@ export function newlyWritableView(
 		title: `ほかのアプリから書けるようになるタグ（${count} 件）`,
 		count,
 		groups: shown.map((group) => ({
-			id: group.groupId,
+			// 名前は `.` を含むことがあるので、つながずに組のまま区別する。
+			id: JSON.stringify([group.connectionName, group.groupName]),
 			name: `${group.connectionName}.${group.groupName}`,
 			tags: all ? group.tags.join('、') : nameList(group.tags),
 			routes:

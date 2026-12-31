@@ -1,24 +1,15 @@
 import {
-	createCollectionGroup,
-	createPlcConnection,
-	createTag,
 	getConfigPackageRegistry,
+	importConfigPackageRegistry,
 	listCollectionGroups,
 	listDrivers,
 	listPlcConnections,
 	listTags,
-	updateCollectionGroup,
-	updatePlcConnection,
-	updateTag,
-	isQueuedWhileRunningError,
 	isSecretStateWire,
 	type BlockedReadOnlyTag,
 	type CollectionGroup,
-	type CollectionGroupUpdate,
 	type PlcConnection,
-	type PlcConnectionInput,
-	type Tag,
-	type TagInput
+	type Tag
 } from './tagRegistryAdmin';
 import { getGrpcSettings, saveGrpcSettings } from './grpcSettingsAdmin';
 import { getMqttSettings, saveMqttSettings, type MqttSettings } from './mqttSettingsAdmin';
@@ -38,39 +29,43 @@ import {
 	describeConfigPackageTagRef,
 	planByKey,
 	planByName,
-	resolvePushSettings,
 	serializeConfigPackage,
 	ConfigPackageParseError,
 	type ConfigPackage,
-	type ConfigPackageIngestConnection,
-	type ConfigPackagePlcConnection,
-	type ConfigPackagePushSettings,
 	type ConfigPackageImportOptions,
 	type ConfigPackageImportSummary,
 	type ConfigPackageInspection
 } from './configPackage';
+import {
+	ConfigPackageRegistryError,
+	type ConfigPackageChecked,
+	type ConfigPackageItemError,
+	type ConfigPackageRegistryCount,
+	type ConfigPackageRegistryInput,
+	type ConfigPackageRegistryResult
+} from './configPackageRegistry';
 import { dottedNameError } from './dottedName';
 import { listDbResources, saveDbResource } from './dbResourcesAdmin';
 
 /**
- * 監査③（2026-08-12）是正: `settings/+page.svelte` は import 実行前に
- * 収集停止中であることを確認するが（事前ガード）、ガードをすり抜けて
- * import 実行中に別セッションが収集を開始した場合の保険として、
- * `tagRegistryAdmin.ts` の `QueuedWhileRunningError`（202 queued 応答）を
- * ここで検知し、サイレントスキップ（未解決の warning だけ積んで続行）
- * ではなく import 全体を中断したことを呼び出し元に伝える。
+ * 取り込みを始めてからの失敗。`message` は何が保存されたかを伝える文で、詳しい理由があれば
+ * `cause`。
  */
-export class ConfigPackageImportAbortedError extends Error {
-	constructor(message: string) {
-		super(message);
-		this.name = 'ConfigPackageImportAbortedError';
-	}
-}
+export class ConfigPackageImportError extends Error {
+	/** 見せていた確認が古くなったか。`true` なら確認をやり直す。 */
+	readonly recheck: boolean;
+	/** 保存の時に見つかった項目の誤り。 */
+	readonly errors: ConfigPackageItemError[];
 
-export function isConfigPackageImportAbortedError(
-	error: unknown
-): error is ConfigPackageImportAbortedError {
-	return error instanceof ConfigPackageImportAbortedError;
+	constructor(
+		message: string,
+		options: { recheck?: boolean; errors?: ConfigPackageItemError[]; cause?: unknown } = {}
+	) {
+		super(message, { cause: options.cause });
+		this.name = 'ConfigPackageImportError';
+		this.recheck = options.recheck ?? false;
+		this.errors = options.errors ?? [];
+	}
 }
 
 function uniqueWarnings(items: readonly string[]): string[] {
@@ -164,11 +159,6 @@ function groupPermissionWarnings(
 	});
 }
 
-/** S6: `sinkGroups`の plan/apply 用（`buildConnectionMap`等と同じ形）。 */
-function buildSinkGroupMap(groups: readonly SinkGroup[]): Map<string, SinkGroup> {
-	return new Map(groups.map((group) => [group.name, group]));
-}
-
 /**
  * 接続名・グループ名に `.` は使えない（2026-11-12 オーナー決定、`dottedName.ts`）。取り込みで
  * **新しく作る**接続・グループのうち `.` を含む名前を、書き込む前にまとめて断る（途中まで
@@ -212,22 +202,6 @@ function collectConnectionNames(
 		names.add(connection.name);
 	}
 	return names;
-}
-
-function collectGroupKeys(
-	current: readonly CollectionGroup[],
-	keys: RegistryKeys,
-	pkg: ConfigPackage
-): Set<string> {
-	const result = new Set<string>();
-	for (const group of current) {
-		const key = keys.groupKey(group);
-		if (key !== undefined) result.add(key);
-	}
-	for (const group of pkg.collectionGroups) {
-		result.add(configPackageGroupKey(group.plcConnectionName, group.name));
-	}
-	return result;
 }
 
 function collectTagKeys(
@@ -409,6 +383,77 @@ async function checkDbImports(
 	}
 }
 
+/**
+ * まとめて保存する口へ送る接続・グループ・タグ。仮想の接続と、参照を解決できない項目は、警告に
+ * して除く（サーバーは誤りにする）。`calc`・`mem` は取り込み先に必ずあるので、その下のグループと
+ * タグは送る。
+ */
+function registryInput(
+	pkg: ConfigPackage,
+	currentConnections: readonly PlcConnection[],
+	currentGroups: readonly CollectionGroup[],
+	keys: RegistryKeys
+): { input: ConfigPackageRegistryInput; warnings: string[] } {
+	const warnings: string[] = [];
+	const bridgeDb = (c: ConfigPackage['plcConnections'][number]) =>
+		configPackagePushBridge(c)?.dbConnectionName;
+	const connectionNames = new Set(currentConnections.map((c) => c.name));
+	for (const c of pkg.plcConnections) {
+		if (!isVirtualConnection(c) && bridgeDb(c) === undefined) connectionNames.add(c.name);
+	}
+	const plcConnections = pkg.plcConnections.filter((c) => {
+		if (isVirtualConnection(c)) {
+			warnings.push(`virtual connection '${c.name}' は構成パッケージに含めません`);
+			return false;
+		}
+		const db = bridgeDb(c);
+		if (db !== undefined && !connectionNames.has(db)) {
+			warnings.push(`push 接続 '${c.name}' のブリッジが読む接続 '${db}' を解決できませんでした`);
+			return false;
+		}
+		return true;
+	});
+	for (const c of plcConnections) connectionNames.add(c.name);
+
+	const groupKeys = new Set(currentGroups.map(keys.groupKey));
+	const collectionGroups = pkg.collectionGroups.filter((group) => {
+		if (connectionNames.has(group.plcConnectionName)) return true;
+		warnings.push(
+			`collection group '${group.name}' の接続 '${group.plcConnectionName}' を解決できませんでした`
+		);
+		return false;
+	});
+	for (const g of collectionGroups) {
+		groupKeys.add(configPackageGroupKey(g.plcConnectionName, g.name));
+	}
+	const tags = pkg.tags.filter((tag) => {
+		if (groupKeys.has(configPackageGroupKey(tag.plcConnectionName, tag.collectionGroupName))) {
+			return true;
+		}
+		warnings.push(
+			`tag '${tag.name}' の接続 '${tag.plcConnectionName}' のグループ '${tag.collectionGroupName}' を解決できませんでした`
+		);
+		return false;
+	});
+	return { input: { plcConnections, collectionGroups, tags }, warnings };
+}
+
+function registryCounts(counts: ConfigPackageRegistryResult['counts']) {
+	const of = ({ created, updated }: ConfigPackageRegistryCount) => ({
+		create: created,
+		update: updated
+	});
+	return {
+		plcConnections: of(counts.plcConnections),
+		collectionGroups: of(counts.collectionGroups),
+		tags: of(counts.tags)
+	};
+}
+
+/**
+ * ファイルを選んだとき（と、確認のやり直し）の確認。項目の誤りと、新しく書けるようになるタグは、
+ * サーバーの dry run（docs/simple-tag-setup-design.md §4.5）で求める。
+ */
 export async function inspectConfigPackage(pkg: ConfigPackage): Promise<ConfigPackageInspection> {
 	const [
 		currentConnections,
@@ -434,8 +479,13 @@ export async function inspectConfigPackage(pkg: ConfigPackage): Promise<ConfigPa
 	await checkDbImports(pkg, currentConnections, currentGroups, currentSinkGroups);
 
 	const keys = registryKeys(currentConnections, currentGroups);
+	const { input, warnings } = registryInput(pkg, currentConnections, currentGroups, keys);
+	const checked = await importConfigPackageRegistry(input, true);
+	const confirmation = checked.newlyWritable?.confirmation;
+	if (checked.ok && !confirmation) {
+		throw new Error('保存の前の確認の内容を取得できませんでした');
+	}
 	const currentConnectionNames = collectConnectionNames(currentConnections, pkg);
-	const currentGroupKeys = collectGroupKeys(currentGroups, keys, pkg);
 	const connectionPlans = planByName(
 		pkg.plcConnections,
 		currentConnections.filter((connection) => !isVirtualConnection(connection))
@@ -455,24 +505,9 @@ export async function inspectConfigPackage(pkg: ConfigPackage): Promise<ConfigPa
 		keys.tagKey
 	);
 	const sinkGroupPlans = planByName(pkg.sinkGroups, currentSinkGroups);
-	const warnings: string[] = groupPermissionWarnings(pkg, currentGroups, keys);
+	const excluded = [...warnings];
+	warnings.push(...groupPermissionWarnings(pkg, currentGroups, keys));
 
-	for (const group of pkg.collectionGroups) {
-		if (!currentConnectionNames.has(group.plcConnectionName)) {
-			warnings.push(
-				`collection group '${group.name}' の接続 '${group.plcConnectionName}' は現在の環境で見つかりません`
-			);
-		}
-	}
-	for (const tag of pkg.tags) {
-		if (
-			!currentGroupKeys.has(configPackageGroupKey(tag.plcConnectionName, tag.collectionGroupName))
-		) {
-			warnings.push(
-				`tag '${tag.name}' の接続 '${tag.plcConnectionName}' のグループ '${tag.collectionGroupName}' は現在の環境で見つかりません`
-			);
-		}
-	}
 	// S6: sink group が参照する接続・タグが現在の環境に存在するか
 	// （このパッケージ内で作成される予定のものも許容 - `currentConnectionNames`
 	// は`collectConnectionNames`がパッケージ内の名前も既に足し込んでいる）。
@@ -504,6 +539,8 @@ export async function inspectConfigPackage(pkg: ConfigPackage): Promise<ConfigPa
 			},
 			collectionGroups: { create: groupPlans.create.length, update: groupPlans.update.length },
 			tags: { create: tagPlans.create.length, update: tagPlans.update.length },
+			// 誤りがあると、サーバーの件数は 0。
+			...(checked.ok ? registryCounts(checked.counts) : {}),
 			...(pkg.dbResources?.length ? { dbResources: { create: pkg.dbResources.length } } : {}),
 			sinkGroups: { create: sinkGroupPlans.create.length, update: sinkGroupPlans.update.length }
 		},
@@ -536,42 +573,79 @@ export async function inspectConfigPackage(pkg: ConfigPackage): Promise<ConfigPa
 		// R2a-2e（docs/hub/banto-hub-ingest-design.md §5.1）: API キーは移らない。
 		ingestConnections: pkg.plcConnections
 			.filter((connection) => connection.protocol === 'push')
-			.map((connection) => connection.name)
+			.map((connection) => connection.name),
+		errors: checked.errors,
+		newlyWritable: checked.newlyWritable,
+		checked: checked.ok && confirmation ? { input, warnings: excluded, confirmation } : undefined
 	};
 }
 
-/**
- * R2a-2e: 接続を取り込む順。push 接続のブリッジは読む `postgres` 接続を id で
- * 持つ（§10.2）ので、ブリッジを持つ push 接続は他の全接続の**後**に作成・更新
- * する（同じパッケージで作る postgres 接続の新しい id を引くため）。それ以外の
- * 並びはパッケージのまま。
- */
-export function connectionImportOrder(
-	connections: readonly ConfigPackagePlcConnection[]
-): ConfigPackagePlcConnection[] {
-	const hasBridge = (c: ConfigPackagePlcConnection) => configPackagePushBridge(c) !== undefined;
-	return [...connections.filter((c) => !hasBridge(c)), ...connections.filter(hasBridge)];
-}
+const REST_NOT_SAVED = '続き（DB 定義・sink group・MQTT・gRPC）は保存していません。';
 
-export async function applyConfigPackage(
-	pkg: ConfigPackage,
-	options: ConfigPackageImportOptions = {}
-): Promise<ConfigPackageImportSummary> {
+/** 接続・グループ・タグを保存する。何が保存されたかを、失敗の文で伝える。 */
+async function saveRegistry(
+	input: ConfigPackageRegistryInput,
+	confirmation: string
+): Promise<Required<Pick<ConfigPackageRegistryResult, 'counts' | 'ids'>>> {
+	let saved: ConfigPackageRegistryResult;
 	try {
-		return await applyConfigPackageInner(pkg, options);
-	} catch (err) {
-		if (isQueuedWhileRunningError(err)) {
-			throw new ConfigPackageImportAbortedError(
-				'収集が稼働中のため構成パッケージの取り込みを中断しました。収集を停止してから再実行してください。'
+		saved = await importConfigPackageRegistry(input, false, confirmation);
+	} catch (cause) {
+		if (!(cause instanceof ConfigPackageRegistryError)) {
+			throw new ConfigPackageImportError(
+				`接続・グループ・タグを保存できたかどうか分かりません。${REST_NOT_SAVED}`,
+				{ recheck: true, cause }
 			);
 		}
-		throw err;
+		if (cause.reason === 'changed') {
+			throw new ConfigPackageImportError(
+				'確認の後に設定が変わったため、何も保存していません。内容を確かめて、もう一度実行してください。',
+				{ recheck: true }
+			);
+		}
+		if (cause.reason === 'savedNotApplied') {
+			throw new ConfigPackageImportError(`${cause.message} ${REST_NOT_SAVED}`, { recheck: true });
+		}
+		throw new ConfigPackageImportError(cause.message);
+	}
+	if (!saved.ok) {
+		throw new ConfigPackageImportError('取り込めない項目があるため、何も保存していません。', {
+			errors: saved.errors
+		});
+	}
+	if (!saved.ids) {
+		throw new ConfigPackageImportError(
+			`接続・グループ・タグは保存しましたが、結果を読めませんでした。${REST_NOT_SAVED}`,
+			{ recheck: true }
+		);
+	}
+	return { counts: saved.counts, ids: saved.ids };
+}
+
+/** 接続・グループ・タグを保存した後の 1 つの保存。失敗したら、どこで止まったかを伝える。 */
+async function saveAfterRegistry<T>(what: string, save: () => Promise<T>): Promise<T> {
+	try {
+		return await save();
+	} catch (cause) {
+		throw new ConfigPackageImportError(
+			`接続・グループ・タグは取り込みましたが、${what}の保存に失敗し、そこで止めました。`,
+			{ recheck: true, cause }
+		);
 	}
 }
 
-async function applyConfigPackageInner(
+/**
+ * 取り込む。`checked` は、見せた確認（{@link inspectConfigPackage}）の結果で、接続・グループ・
+ * タグはその本文をそのまま送る（確認の後に接続が消えていれば、サーバーが誤りにする）。
+ *
+ * 接続・グループ・タグは 1 回でまとめて保存する（1 つでも誤りがあれば何も保存しない）。その後に、
+ * DB 定義 → sink group → MQTT → gRPC を 1 件ずつ保存する。DB 定義が DB Command 専用にする接続を
+ * ほかの用途と兼ねていないことは、その前に確かめてある（`parseConfigPackage`・`checkDbImports`）。
+ */
+export async function applyConfigPackage(
 	pkg: ConfigPackage,
-	options: ConfigPackageImportOptions
+	checked: ConfigPackageChecked,
+	options: ConfigPackageImportOptions = {}
 ): Promise<ConfigPackageImportSummary> {
 	const [currentConnections, currentGroups, currentTags, currentSinkGroups, currentMqtt, drivers] =
 		await Promise.all([
@@ -588,253 +662,106 @@ async function applyConfigPackageInner(
 	checkConfigPackageDottedNames(pkg, currentConnections, currentGroups);
 	await checkDbImports(pkg, currentConnections, currentGroups, currentSinkGroups);
 
-	const warnings: string[] = [];
-	const connectionByName = buildConnectionMap(currentConnections);
-	const ingestConnections: ConfigPackageIngestConnection[] = [];
-	for (const pkgConnection of connectionImportOrder(pkg.plcConnections)) {
-		if (isVirtualConnection(pkgConnection)) {
-			warnings.push(`virtual connection '${pkgConnection.name}' は構成パッケージに含めません`);
-			continue;
+	const keys = registryKeys(currentConnections, currentGroups);
+	const { input } = checked;
+	const warnings = [...checked.warnings, ...groupPermissionWarnings(pkg, currentGroups, keys)];
+
+	const { counts, ids } = await saveRegistry(input, checked.confirmation);
+
+	// パッケージに無い今ある接続・タグは今の一覧から、保存したものは応答の ID で引く。
+	const connectionIds = new Map(currentConnections.map((c) => [c.name, c.id]));
+	for (const [name, id] of Object.entries(ids.plcConnections)) connectionIds.set(name, id);
+	const tagIds = new Map(currentTags.map((tag) => [keys.tagKey(tag), tag.id]));
+	for (const group of ids.collectionGroups) {
+		for (const [name, id] of Object.entries(group.tags)) {
+			tagIds.set(configPackageTagKey(group.plcConnectionName, group.name, name), id);
 		}
-		let settings: Record<string, unknown> = { ...pkgConnection.settings };
-		if (pkgConnection.protocol === 'push') {
-			// R2a-2e（§3.1・§5.1）: ブリッジの読む DB の名前を、取り込み先の id に
-			// 付け直す（上の順で postgres 接続は作成・更新済み）。引けなければ
-			// 壊れた参照で作らず、警告を積んでこの接続を飛ばす。
-			const resolved = resolvePushSettings(
-				pkgConnection.settings as ConfigPackagePushSettings,
-				(name) => connectionByName.get(name)?.id
-			);
-			if (resolved === null) {
-				warnings.push(
-					`push 接続 '${pkgConnection.name}' のブリッジが読む接続 '${configPackagePushBridge(pkgConnection)?.dbConnectionName}' を解決できませんでした`
-				);
-				continue;
-			}
-			settings = { ...resolved };
-		}
-		// 版 3: REST の `settings` は丸ごと置き換え。パッケージは秘密のキーを持たない
-		// （`checkConfigPackageConnectionFields` が値に関わらずキーの存在で断る。REST は
-		// null・空文字を「消す」と読むので、ここに秘密のキーが来ると保存済みの秘密が消える）ので、既存の接続の更新では
-		// 秘密のキーの省略 =「保存済みを保つ」になる（postgres のパスワードを消さない）。
-		const connection: PlcConnectionInput = {
-			name: pkgConnection.name,
-			protocol: pkgConnection.protocol,
-			enabled: pkgConnection.enabled,
-			simulation: pkgConnection.simulation,
-			settings
-		};
-		const existing = connectionByName.get(connection.name);
-		const saved = existing
-			? await updatePlcConnection(existing.id, connection)
-			: await createPlcConnection(connection);
-		connectionByName.set(saved.name, saved);
-		if (saved.protocol === 'push') ingestConnections.push({ name: saved.name, id: saved.id });
 	}
+
 	for (const { name, kind, dbConnectionName, ...definition } of pkg.dbResources ?? []) {
-		const connection = connectionByName.get(dbConnectionName);
-		if (connection?.protocol !== 'postgres')
-			throw new ConfigPackageParseError('DB 接続が見つかりません（' + dbConnectionName + '）');
-		await saveDbResource(null, name, kind, {
-			...definition,
-			connectionId: connection.id,
-			allowInsecureLoopback: false
+		await saveAfterRegistry(`DB 定義「${name}」`, async () => {
+			const connectionId = connectionIds.get(dbConnectionName);
+			if (connectionId === undefined) {
+				throw new ConfigPackageParseError(`DB 接続が見つかりません（${dbConnectionName}）`);
+			}
+			await saveDbResource(null, name, kind, {
+				...definition,
+				connectionId,
+				allowInsecureLoopback: false
+			});
 		});
 	}
 
-	// 版 2: 現在の環境のグループ・タグをパッケージと同じキーで引く。接続名は
-	// 取り込みで変わらない（接続は名前で突き合わせる）ので、取り込み前の
-	// 接続一覧から引いた名前のままでよい。
-	const keys = registryKeys(currentConnections, currentGroups);
-	const groupPlan = planByKey(
-		pkg.collectionGroups,
-		currentGroups,
-		(group) => configPackageGroupKey(group.plcConnectionName, group.name),
-		keys.groupKey
-	);
-	const tagPlan = planByKey(
-		pkg.tags,
-		currentTags,
-		(tag) => configPackageTagKey(tag.plcConnectionName, tag.collectionGroupName, tag.name),
-		keys.tagKey
-	);
-	warnings.push(...groupPermissionWarnings(pkg, currentGroups, keys));
-	const groupByKey = buildKeyedMap(currentGroups, keys.groupKey);
-	for (const group of pkg.collectionGroups) {
-		const connection = connectionByName.get(group.plcConnectionName);
-		if (!connection) {
-			warnings.push(
-				`collection group '${group.name}' の接続 '${group.plcConnectionName}' を解決できませんでした`
-			);
-			continue;
-		}
-		const input: CollectionGroupUpdate = {
-			name: group.name,
-			plcConnectionId: connection.id,
-			periodMs: group.periodMs,
-			enabled: group.enabled,
-			// S3（docs/hub/banto-hub-external-db-design.md §4.1・§4.2）: postgres
-			// 接続配下のグループでは非 undefined、それ以外では `pkg` 側が
-			// 既に省略している（`configPackage.ts::sanitizeGroup`）ので
-			// そのまま渡すだけでよい（「pkg の値をそのまま転記する」扱い）。
-			querySql: group.querySql
-		};
-		const groupKey = configPackageGroupKey(group.plcConnectionName, group.name);
-		const existing = groupByKey.get(groupKey);
-		if (existing) {
-			const updated = await updateCollectionGroup(existing.id, input);
-			groupByKey.set(groupKey, updated);
-		} else {
-			const created = await createCollectionGroup({ ...input, writable: group.writable });
-			groupByKey.set(groupKey, created);
-		}
-	}
-
-	const tagByKey = buildKeyedMap(currentTags, keys.tagKey);
-	for (const tag of pkg.tags) {
-		const group = groupByKey.get(
-			configPackageGroupKey(tag.plcConnectionName, tag.collectionGroupName)
-		);
-		if (!group) {
-			warnings.push(
-				`tag '${tag.name}' の接続 '${tag.plcConnectionName}' のグループ '${tag.collectionGroupName}' を解決できませんでした`
-			);
-			continue;
-		}
-		const input: TagInput = {
-			name: tag.name,
-			...(tag.comment === undefined ? {} : { comment: tag.comment }),
-			collectionGroupId: group.id,
-			address: tag.address,
-			dataType: tag.dataType,
-			stringLength: tag.stringLength,
-			stringEncoding: tag.stringEncoding,
-			rawLo: tag.rawLo,
-			rawHi: tag.rawHi,
-			engLo: tag.engLo,
-			engHi: tag.engHi,
-			unit: tag.unit,
-			decimals: tag.decimals,
-			enabled: tag.enabled,
-			...(tag.writeKind === undefined ? {} : { writeKind: tag.writeKind }),
-			tagKind: tag.tagKind,
-			expression: tag.expression,
-			retain: tag.retain
-		};
-		const tagKey = configPackageTagKey(tag.plcConnectionName, tag.collectionGroupName, tag.name);
-		const existing = tagByKey.get(tagKey);
-		if (existing) {
-			const updated = await updateTag(
-				existing.id,
-				{ ...input, expectedRevision: existing.revision },
-				undefined
-			);
-			tagByKey.set(tagKey, updated);
-		} else {
-			const created = await createTag(input, undefined);
-			tagByKey.set(tagKey, created);
-		}
-	}
-
-	// S6（docs/hub/banto-hub-external-db-design.md §5.2・§6 item 6）: sink group
-	// はタグ・接続の両方を参照するため、上の両ループ（`connectionByName`/
-	// `tagByKey`が最新化済み）の**後**に適用する - `collectionGroups`が
-	// `connectionByName`の後に来るのと同じ順序の理由。
-	const sinkGroupByName = buildSinkGroupMap(currentSinkGroups);
+	const sinkGroupByName = new Map(currentSinkGroups.map((group) => [group.name, group]));
 	for (const sinkGroup of pkg.sinkGroups) {
-		const connection = connectionByName.get(sinkGroup.dbConnectionName);
-		if (!connection) {
+		const dbConnectionId = connectionIds.get(sinkGroup.dbConnectionName);
+		if (dbConnectionId === undefined) {
 			warnings.push(
 				`sink group '${sinkGroup.name}' の接続 '${sinkGroup.dbConnectionName}' を解決できませんでした`
 			);
 			continue;
 		}
-		const tagIds: number[] = [];
-		let missingTag = false;
+		const sinkTagIds: number[] = [];
 		for (const ref of sinkGroup.tags) {
-			const tag = tagByKey.get(
+			const id = tagIds.get(
 				configPackageTagKey(ref.plcConnectionName, ref.collectionGroupName, ref.tagName)
 			);
-			if (!tag) {
+			if (id === undefined) {
 				warnings.push(
 					`sink group '${sinkGroup.name}' のタグ '${describeConfigPackageTagRef(ref)}' を解決できませんでした`
 				);
-				missingTag = true;
-				continue;
+			} else {
+				sinkTagIds.push(id);
 			}
-			tagIds.push(tag.id);
 		}
-		if (missingTag && tagIds.length === 0) {
-			// タグを1件も解決できなければ create/update 自体を送らない -
-			// サーバー側 `tagIds` 必須（1件以上）検証に必ず落ちるだけなので、
-			// 分かりやすい warning（上のループで既に積んでいる）で足りる。
-			continue;
-		}
-		const input: SinkGroupInput = {
+		// タグを 1 件も解決できなければ送らない（サーバーは 1 件以上を求める。理由は上の警告）。
+		if (sinkTagIds.length === 0 && sinkGroup.tags.length > 0) continue;
+		const sinkInput: SinkGroupInput = {
 			name: sinkGroup.name,
-			dbConnectionId: connection.id,
+			dbConnectionId,
 			mode: sinkGroup.mode,
 			intervalMs: sinkGroup.intervalMs,
 			tableName: sinkGroup.tableName,
 			storeBad: sinkGroup.storeBad,
 			enabled: sinkGroup.enabled,
-			tagIds
+			tagIds: sinkTagIds
 		};
 		const existing = sinkGroupByName.get(sinkGroup.name);
-		if (existing) {
-			const updated = await updateSinkGroup(existing.id, input);
-			sinkGroupByName.set(updated.name, updated);
-		} else {
-			const created = await createSinkGroup(input);
-			sinkGroupByName.set(created.name, created);
-		}
+		await saveAfterRegistry(`sink group「${sinkGroup.name}」`, () =>
+			existing ? updateSinkGroup(existing.id, sinkInput) : createSinkGroup(sinkInput)
+		);
 	}
 
 	const mqtt = resolveMqttCredentials(currentMqtt, options);
-	await saveMqttSettings({
-		enabled: pkg.mqtt.enabled,
-		host: pkg.mqtt.host,
-		port: pkg.mqtt.port,
-		clientId: pkg.mqtt.clientId,
-		username: mqtt.username,
-		password: mqtt.password,
-		prefix: pkg.mqtt.prefix,
-		qos: pkg.mqtt.qos,
-		minIntervalMs: pkg.mqtt.minIntervalMs
-	});
-	await saveGrpcSettings(pkg.grpc);
+	await saveAfterRegistry('MQTT の設定', () =>
+		saveMqttSettings({
+			enabled: pkg.mqtt.enabled,
+			host: pkg.mqtt.host,
+			port: pkg.mqtt.port,
+			clientId: pkg.mqtt.clientId,
+			username: mqtt.username,
+			password: mqtt.password,
+			prefix: pkg.mqtt.prefix,
+			qos: pkg.mqtt.qos,
+			minIntervalMs: pkg.mqtt.minIntervalMs
+		})
+	);
+	await saveAfterRegistry('gRPC の設定', () => saveGrpcSettings(pkg.grpc));
 
+	const sinkPlan = planByName(pkg.sinkGroups, currentSinkGroups);
 	return {
 		counts: {
-			plcConnections: {
-				create: pkg.plcConnections.filter(
-					(connection) => !currentConnections.some((current) => current.name === connection.name)
-				).length,
-				update: pkg.plcConnections.filter((connection) =>
-					currentConnections.some((current) => current.name === connection.name)
-				).length
-			},
-			collectionGroups: {
-				create: groupPlan.create.length,
-				update: groupPlan.update.length
-			},
-			tags: {
-				create: tagPlan.create.length,
-				update: tagPlan.update.length
-			},
-			sinkGroups: {
-				create: pkg.sinkGroups.filter(
-					(group) => !currentSinkGroups.some((current) => current.name === group.name)
-				).length,
-				update: pkg.sinkGroups.filter((group) =>
-					currentSinkGroups.some((current) => current.name === group.name)
-				).length
-			},
+			...registryCounts(counts),
+			sinkGroups: { create: sinkPlan.create.length, update: sinkPlan.update.length },
 			...(pkg.dbResources?.length ? { dbResources: { create: pkg.dbResources.length } } : {})
 		},
 		mqttApplied: true,
 		grpcApplied: true,
 		warnings: uniqueWarnings(warnings),
-		ingestConnections
+		// R2a-2e（docs/hub/banto-hub-ingest-design.md §5.1）: キーは移らないので、取り込み先の ID を
+		// 案内する。
+		ingestConnections: input.plcConnections.flatMap(({ name, protocol }) =>
+			protocol === 'push' ? [{ name, id: ids.plcConnections[name] }] : []
+		)
 	};
 }

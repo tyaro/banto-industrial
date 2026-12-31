@@ -20,6 +20,8 @@ import type { GrpcSettings } from './grpcSettingsAdmin';
 import type { MqttSettings } from './mqttSettingsAdmin';
 import type { SinkGroup, SinkGroupMode } from './sinkGroupsAdmin';
 import type { DbColumn, DbResource, DbKind, DbDefinition, DbPage } from './dbResourcesAdmin';
+import type { NewlyWritable } from './newlyWritable';
+import type { ConfigPackageChecked, ConfigPackageItemError } from './configPackageRegistry';
 import { recipeError, pageError, filterOps } from './dbResourceForm';
 
 /**
@@ -271,6 +273,12 @@ export interface ConfigPackageInspection {
 	 * 変わる）ので、画面は「取り込みのキーは移りません」と案内する。
 	 */
 	ingestConnections: string[];
+	/** 接続・グループ・タグの dry run の誤り。1 件でもあれば取り込めない。 */
+	errors: ConfigPackageItemError[];
+	/** dry run に誤りが無いときだけ。 */
+	newlyWritable?: NewlyWritable;
+	/** dry run に誤りが無いときだけ。取り込みに渡す。 */
+	checked?: ConfigPackageChecked;
 }
 
 /** R2a-2e: 取り込んだ `push` 接続 1 つ（取り込み先での id、§5.1）。 */
@@ -370,6 +378,11 @@ function expectTagComment(value: unknown, path: string): string | undefined {
 		);
 	}
 	return comment;
+}
+
+/** 接続・グループ・タグの名前。前後の空白は、サーバーが保存するときと同じく除く。 */
+function expectName(value: unknown, path: string): string {
+	return expectString(value, path).trim();
 }
 
 function expectInteger(value: unknown, path: string): number {
@@ -508,29 +521,6 @@ function sanitizePushSettings(
 				sql: query.sql,
 				columns: query.columns.map((column) => ({ column: column.column, key: column.key }))
 			}))
-		};
-	}
-	return out;
-}
-
-/**
- * R2a-2e: パッケージの中の push 接続の `settings` を、取り込み先の接続 id で
- * REST の `settings` に戻す（`sanitizePushSettings` の逆）。`resolveId` が
- * 名前を引けなければ `null`（呼び出し側が警告を積んでその接続を飛ばす）。
- */
-export function resolvePushSettings(
-	settings: ConfigPackagePushSettings,
-	resolveId: (connectionName: string) => number | undefined
-): PushSettingsWire | null {
-	const out: PushSettingsWire = {};
-	if (settings.stale_timeout_ms !== undefined) out.stale_timeout_ms = settings.stale_timeout_ms;
-	if (settings.bridge) {
-		const id = resolveId(settings.bridge.dbConnectionName);
-		if (id === undefined) return null;
-		out.bridge = {
-			kind: 'db',
-			db_connection_id: id,
-			queries: settings.bridge.queries
 		};
 	}
 	return out;
@@ -775,7 +765,7 @@ function parsePlcConnections(raw: unknown): ConfigPackagePlcConnection[] {
 			settings = { ...rawSettings };
 		}
 		return {
-			name: expectString(item.name, `${path}.name`),
+			name: expectName(item.name, `${path}.name`),
 			protocol,
 			enabled: expectBoolean(item.enabled, `${path}.enabled`),
 			simulation: expectBoolean(item.simulation, `${path}.simulation`),
@@ -906,7 +896,7 @@ function parsePushSettings(raw: unknown, path: string): ConfigPackagePushSetting
 		}
 		out.bridge = {
 			kind: 'db',
-			dbConnectionName: expectString(bridge.dbConnectionName, `${path}.bridge.dbConnectionName`),
+			dbConnectionName: expectName(bridge.dbConnectionName, `${path}.bridge.dbConnectionName`),
 			queries: queries.map((entry, qIndex) => {
 				const qPath = `${path}.bridge.queries[${qIndex}]`;
 				const query = expectRecord(entry, qPath);
@@ -940,8 +930,8 @@ function parseCollectionGroups(raw: unknown): ConfigPackageCollectionGroup[] {
 	return raw.map((entry, index) => {
 		const item = expectRecord(entry, `collectionGroups[${index}]`);
 		return {
-			name: expectString(item.name, `collectionGroups[${index}].name`),
-			plcConnectionName: expectString(
+			name: expectName(item.name, `collectionGroups[${index}].name`),
+			plcConnectionName: expectName(
 				item.plcConnectionName,
 				`collectionGroups[${index}].plcConnectionName`
 			),
@@ -999,12 +989,12 @@ function parseTags(raw: unknown): ConfigPackageTag[] {
 			);
 		}
 		return {
-			name: expectString(item.name, `tags[${index}].name`),
+			name: expectName(item.name, `tags[${index}].name`),
 			...(item.comment === undefined
 				? {}
 				: { comment: expectTagComment(item.comment, `tags[${index}].comment`) }),
-			plcConnectionName: expectString(item.plcConnectionName, `tags[${index}].plcConnectionName`),
-			collectionGroupName: expectString(
+			plcConnectionName: expectName(item.plcConnectionName, `tags[${index}].plcConnectionName`),
+			collectionGroupName: expectName(
 				item.collectionGroupName,
 				`tags[${index}].collectionGroupName`
 			),
@@ -1049,10 +1039,7 @@ function parseSinkGroups(raw: unknown): ConfigPackageSinkGroup[] {
 		}
 		return {
 			name: expectString(item.name, `sinkGroups[${index}].name`),
-			dbConnectionName: expectString(
-				item.dbConnectionName,
-				`sinkGroups[${index}].dbConnectionName`
-			),
+			dbConnectionName: expectName(item.dbConnectionName, `sinkGroups[${index}].dbConnectionName`),
 			mode: mode as SinkGroupMode,
 			intervalMs: expectInteger(item.intervalMs, `sinkGroups[${index}].intervalMs`),
 			tableName: expectString(item.tableName, `sinkGroups[${index}].tableName`),
@@ -1062,9 +1049,9 @@ function parseSinkGroups(raw: unknown): ConfigPackageSinkGroup[] {
 				const path = `sinkGroups[${index}].tags[${tagIndex}]`;
 				const ref = expectRecord(value, path);
 				return {
-					plcConnectionName: expectString(ref.plcConnectionName, `${path}.plcConnectionName`),
-					collectionGroupName: expectString(ref.collectionGroupName, `${path}.collectionGroupName`),
-					tagName: expectString(ref.tagName, `${path}.tagName`)
+					plcConnectionName: expectName(ref.plcConnectionName, `${path}.plcConnectionName`),
+					collectionGroupName: expectName(ref.collectionGroupName, `${path}.collectionGroupName`),
+					tagName: expectName(ref.tagName, `${path}.tagName`)
 				};
 			})
 		};
@@ -1251,7 +1238,7 @@ function parseDbResources(raw: unknown): ConfigPackageDbResource[] {
 			...(row.mode === 'page'
 				? { mode: 'page' as const, page: parseDbPage(row.page, path + '.page', columns) }
 				: {}),
-			dbConnectionName: expectString(row.dbConnectionName, path + '.dbConnectionName'),
+			dbConnectionName: expectName(row.dbConnectionName, path + '.dbConnectionName'),
 			schema: expectString(row.schema, path + '.schema'),
 			table: expectString(row.table, path + '.table'),
 			recordName: expectNullableString(row.recordName ?? null, path + '.recordName'),

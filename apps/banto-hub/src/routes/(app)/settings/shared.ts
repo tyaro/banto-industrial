@@ -12,16 +12,15 @@
  * doc comment と同じ理由）。
  */
 import { isProviderError } from '@banto/admin-core';
-import { isConfigPackageImportAbortedError } from '#lib/banto/configPackageAdmin.js';
+import { ConfigPackageImportError } from '#lib/banto/configPackageAdmin.js';
 
 /**
- * 元 `+page.svelte` に重複していた `errorMessage()` を1本化しただけで、
- * 判定ロジックは無改変（DataSection の構成パッケージ import 中断エラー・
- * その他の `ProviderError` の validation field_errors を優先して表示する）。
+ * 失敗を画面に出す文にする。`ProviderError` は validation の field_errors を優先し、構成パッケージの
+ * 取り込みの失敗は、何が保存されたかの文に理由（`cause`）を続ける。
  */
 export function errorMessage(err: unknown): string {
-	if (isConfigPackageImportAbortedError(err)) {
-		return err.message;
+	if (err instanceof ConfigPackageImportError) {
+		return err.cause === undefined ? err.message : `${err.message} ${errorMessage(err.cause)}`;
 	}
 	if (isProviderError(err)) {
 		if (err.body.kind === 'validation' && err.body.field_errors.length > 0) {
@@ -29,5 +28,5 @@ export function errorMessage(err: unknown): string {
 		}
 		return err.message;
 	}
-	return String(err);
+	return err instanceof Error ? err.message : String(err);
 }

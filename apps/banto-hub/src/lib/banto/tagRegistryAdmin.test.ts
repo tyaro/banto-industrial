@@ -26,6 +26,7 @@
  * 下の「GET では呼ばない/非GETでは呼ぶ」テストで検証する。
  */
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
+import { ConfigPackageRegistryError } from './configPackageRegistry';
 
 vi.mock('@banto/admin-core', () => ({
 	getAuthProvider: () => ({ getToken: () => null }),
@@ -59,6 +60,7 @@ import {
 	updatePlcConnection,
 	createTag,
 	createTagsBatch,
+	importConfigPackageRegistry,
 	updateTag,
 	updateTagsBatch,
 	tagSaveConflictMessage,
@@ -199,7 +201,7 @@ describe('httpRequest の 202 (queued while running) 処理', () => {
 
 	it('createTag も同様に QueuedWhileRunningError で reject する', async () => {
 		mockFetchOnce({ status: 202, ok: true, body: queuedBody });
-		await expect(createTag(tagInput, undefined)).rejects.toSatisfy((err: unknown) => {
+		await expect(createTag(tagInput, 'abc')).rejects.toSatisfy((err: unknown) => {
 			expect(isQueuedWhileRunningError(err)).toBe(true);
 			return true;
 		});
@@ -232,7 +234,7 @@ describe('httpRequest の通常成功パス（200/201）は 202 分岐追加の�
 
 	it('createTag は 200 で実体の Tag を resolve する', async () => {
 		mockFetchOnce({ status: 200, ok: true, body: tagResource });
-		const result = await createTag(tagInput, undefined);
+		const result = await createTag(tagInput, 'abc');
 		expect(result).toEqual(tagResource);
 	});
 
@@ -301,7 +303,7 @@ describe('T19 S2-c2（UX-40、docs/hub/banto-hub-t19-design.md §3.10）: httpRe
 
 	it('POST（変更系）では fetch の前に flush() を呼ぶ（createTag）', async () => {
 		mockFetchOnce({ status: 200, ok: true, body: tagResource });
-		await createTag(tagInput, undefined);
+		await createTag(tagInput, 'abc');
 		expect(deferredDeleteFlush).toHaveBeenCalledTimes(1);
 	});
 
@@ -341,12 +343,12 @@ describe('#341 レビュー対応2: httpRequest の 500 live_reconfigure_failed 
 
 	it('タグ作成: サーバーの message をそのまま見せる（「500 Internal Server Error」にしない）', async () => {
 		mockFetchOnce({ status: 500, ok: false, body: liveApplyFailedBody });
-		await expect(createTag(tagInput, undefined)).rejects.toThrow(/変更は保存しました/);
+		await expect(createTag(tagInput, 'abc')).rejects.toThrow(/変更は保存しました/);
 	});
 
 	it('タグ作成: 再反映の案内が文言に残る（保存済みなので同じ操作をやり直させない）', async () => {
 		mockFetchOnce({ status: 500, ok: false, body: liveApplyFailedBody });
-		await expect(createTag(tagInput, undefined)).rejects.toThrow(/POST \/api\/collection\/reapply/);
+		await expect(createTag(tagInput, 'abc')).rejects.toThrow(/POST \/api\/collection\/reapply/);
 	});
 
 	it('接続更新（PUT）でも同じ扱いになる', async () => {
@@ -372,7 +374,7 @@ describe('#341 レビュー対応2: httpRequest の 500 live_reconfigure_failed 
 
 	it('無関係な 500 は従来どおりの汎用エラーのまま（回帰ガード）', async () => {
 		mockFetchOnce({ status: 500, ok: false, body: { kind: 'storage', message: 'disk full' } });
-		await expect(createTag(tagInput, undefined)).rejects.toThrow(/disk full/);
+		await expect(createTag(tagInput, 'abc')).rejects.toThrow(/disk full/);
 	});
 });
 
@@ -419,14 +421,80 @@ describe('PostgreSQL connection tests (#1010)', () => {
 	});
 });
 
+describe('構成パッケージの接続・グループ・タグの取り込み（docs/hub/hub-access-simplification-design.md §5.9）', () => {
+	const input = { plcConnections: [], collectionGroups: [], tags: [] };
+	const failed = async (response: Parameters<typeof mockFetchOnce>[0]) => {
+		mockFetchOnce(response);
+		return importConfigPackageRegistry(input, false, 'abc').catch((e: unknown) => e);
+	};
+
+	it('dry run はヘッダを付けず、保存は確認の値をヘッダで送る', async () => {
+		mockFetchOnce({ status: 200, ok: true, body: { ok: true } });
+		await importConfigPackageRegistry(input, true);
+		await importConfigPackageRegistry(input, false, 'abc');
+		const { calls } = vi.mocked(fetch).mock;
+		const name = 'X-Banto-Expected-Write-Permission';
+		expect(calls.map(([path]) => path)).toEqual(Array(2).fill('/api/config-package/registry'));
+		expect(calls.map(([, init]) => JSON.parse(init!.body as string))).toEqual([
+			{ dryRun: true, ...input },
+			{ dryRun: false, ...input }
+		]);
+		expect(calls.map(([, init]) => (init!.headers as Record<string, string>)[name])).toEqual([
+			undefined,
+			'abc'
+		]);
+	});
+
+	it.each([
+		[409, { kind: 'conflict', message: '変わりました' }, 'changed', '変わりました'],
+		[409, { error: 'collection_running', message: '収集中です' }, 'refused', '収集中です'],
+		[428, { error: 'confirmation_required', message: '確認して' }, 'refused', '確認して'],
+		[
+			500,
+			{ error: 'live_reconfigure_failed', message: '反映に失敗' },
+			'savedNotApplied',
+			'反映に失敗'
+		]
+	])('%i %j は、保存されたかが分かる失敗にする', async (status, body, reason, message) => {
+		const err = await failed({ status, ok: false, body });
+		expect(err).toBeInstanceOf(ConfigPackageRegistryError);
+		expect(err).toMatchObject({ reason, message: expect.stringContaining(message) });
+	});
+
+	it('413（本文は JSON でない）は、大きすぎると伝える', async () => {
+		const json = async () => JSON.parse('length limit exceeded') as unknown;
+		vi.stubGlobal(
+			'fetch',
+			vi.fn(async () => ({ ok: false, status: 413, statusText: 'x', json }))
+		);
+		const err = await importConfigPackageRegistry(input, true).catch((e: unknown) => e);
+		expect(err).toMatchObject({
+			reason: 'refused',
+			message: '構成パッケージが大きすぎます（16 MiB まで）'
+		});
+	});
+
+	it('16 MiB を超える本文は、送らずに断る（日本語はバイトで数える）', async () => {
+		mockFetchOnce({ status: 200, ok: true, body: { ok: true } });
+		const tag = { name: 'あ'.repeat(6 * 1024 * 1024) } as (typeof input.tags)[number];
+		await expect(importConfigPackageRegistry({ ...input, tags: [tag] }, true)).rejects.toThrow(
+			'16 MiB'
+		);
+		expect(fetch).not.toHaveBeenCalled();
+	});
+
+	it('ほかの 500 は、保存されたかが分かる失敗にしない', async () => {
+		const err = await failed({ status: 500, ok: false, body: { kind: 'storage', message: 'x' } });
+		expect(err).toBeInstanceOf(Error);
+		expect(err).not.toBeInstanceOf(ConfigPackageRegistryError);
+	});
+});
+
 describe('タグの保存に付ける確認の値（docs/hub/hub-access-simplification-design.md §5.8）', () => {
 	const row: BatchTagUpdateRow = { ...tagInput, id: 1 };
-	const singles: [string, (confirmation: string | undefined) => Promise<unknown>][] = [
-		['createTag', (c) => createTag(tagInput, c)],
-		['updateTag', (c) => updateTag(1, tagInput, c)]
-	];
 	const saves: [string, (confirmation: string) => Promise<unknown>][] = [
-		...singles,
+		['createTag', (c) => createTag(tagInput, c)],
+		['updateTag', (c) => updateTag(1, tagInput, c)],
 		['createTagsBatch', (c) => createTagsBatch([tagInput], false, c)],
 		['updateTagsBatch', (c) => updateTagsBatch([row], false, c)]
 	];
@@ -439,12 +507,6 @@ describe('タグの保存に付ける確認の値（docs/hub/hub-access-simplifi
 		mockFetchOnce({ status: 200, ok: true, body: {} });
 		await save('abc');
 		expect(sentHeader()).toBe('abc');
-	});
-
-	it.each(singles)('%s は値が無ければヘッダを付けない', async (_, save) => {
-		mockFetchOnce({ status: 200, ok: true, body: {} });
-		await save(undefined);
-		expect(sentHeader()).toBeUndefined();
 	});
 
 	it.each(saves)('%s の 409（conflict）はサーバーの文を取り出せる', async (_, save) => {

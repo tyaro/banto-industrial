@@ -32,6 +32,11 @@ import {
 } from './groupPublication';
 import type { GroupWritePermission } from './groupWritePermission';
 import type { NewlyWritable } from './newlyWritable';
+import {
+	ConfigPackageRegistryError,
+	type ConfigPackageRegistryInput,
+	type ConfigPackageRegistryResult
+} from './configPackageRegistry';
 import type { NotWritableReason } from './tagWritePermission';
 import { CSRF_HEADER } from './setup';
 import { deferredDelete } from './deferredDelete.svelte';
@@ -581,7 +586,8 @@ interface HttpInit {
 	 * していない呼び出し元固有のエラー（例: `tags_update` の 409
 	 * `tag_revision_conflict` — `error`/`message`/`tag` という別形状）を
 	 * 独自の `Error` にマップするためのフック。`undefined` を返した場合は
-	 * 通常の `ErrorBody`/`other` フォールバックに委ねる。
+	 * 通常の `ErrorBody`/`other` フォールバックに委ねる。body が JSON でなければ
+	 * `undefined` を渡す。
 	 */
 	mapErrorBody?: (body: unknown, status: number) => Error | undefined;
 	/** 中断の口。中断で `fetch` が投げたら、通信の失敗（`NETWORK_ERROR_MESSAGE`）と同じ扱い。 */
@@ -635,6 +641,8 @@ async function httpRequest<T>(path: string, init: HttpInit): Promise<T> {
 		try {
 			body = await response.json();
 		} catch {
+			const mapped = init.mapErrorBody?.(undefined, response.status);
+			if (mapped) throw mapped;
 			throw new ProviderError({
 				kind: 'other',
 				message: `${response.status} ${response.statusText}`
@@ -853,6 +861,60 @@ export async function getConfigPackageRegistry(): Promise<ConfigPackageRegistry>
 	return httpRequest<ConfigPackageRegistry>('/api/config-package/registry', { method: 'GET' });
 }
 
+/** 本文の上限（mirrors `banto_hub_core::rest::config_package::MAX_IMPORT_BYTES`）。 */
+const MAX_CONFIG_PACKAGE_BYTES = 16 * 1024 * 1024;
+const CONFIG_PACKAGE_TOO_LARGE = '構成パッケージが大きすぎます（16 MiB まで）';
+
+/** 保存（dry run を含む）の失敗のうち、保存されたかどうかが分かるもの。 */
+function mapConfigPackageRegistryError(body: unknown, status: number): Error | undefined {
+	if (status === 413) return new ConfigPackageRegistryError('refused', CONFIG_PACKAGE_TOO_LARGE);
+	const saved = mapLiveReconfigureFailure(body, status);
+	if (saved) return new ConfigPackageRegistryError('savedNotApplied', saved.message);
+	if (status < 400 || status >= 500) return undefined;
+	const { message } = (body ?? {}) as { message?: unknown };
+	return new ConfigPackageRegistryError(
+		status === 409 && isErrorBody(body) && body.kind === 'conflict' ? 'changed' : 'refused',
+		isErrorBody(body)
+			? new ProviderError(body).message
+			: typeof message === 'string'
+				? message
+				: `取り込みを受け付けられませんでした（${status}）`
+	);
+}
+
+/**
+ * `POST /api/config-package/registry`: 接続・グループ・タグをまとめて検査して保存する
+ * （docs/hub/hub-access-simplification-design.md §5.9）。項目や構成の誤りは `ok: false` で返る。
+ * 保存には、利用者に見せた dry run の `newlyWritable.confirmation` を付ける。
+ * {@link ConfigPackageRegistryError} 以外の失敗は、保存されたかどうかが分からない。
+ */
+export function importConfigPackageRegistry(
+	body: ConfigPackageRegistryInput,
+	dryRun: true
+): Promise<ConfigPackageRegistryResult>;
+export function importConfigPackageRegistry(
+	body: ConfigPackageRegistryInput,
+	dryRun: false,
+	confirmation: string
+): Promise<ConfigPackageRegistryResult>;
+export async function importConfigPackageRegistry(
+	body: ConfigPackageRegistryInput,
+	dryRun: boolean,
+	confirmation?: string
+): Promise<ConfigPackageRegistryResult> {
+	const request = { dryRun, ...body };
+	// サーバーは本文を読み終える前に 413 を返して切るので、ブラウザでは通信の失敗に見える。
+	if (new Blob([JSON.stringify(request)]).size > MAX_CONFIG_PACKAGE_BYTES) {
+		throw new ConfigPackageRegistryError('refused', CONFIG_PACKAGE_TOO_LARGE);
+	}
+	return httpRequest<ConfigPackageRegistryResult>('/api/config-package/registry', {
+		method: 'POST',
+		body: request,
+		expectedWritePermission: confirmation,
+		mapErrorBody: mapConfigPackageRegistryError
+	});
+}
+
 /**
  * T18-5a 第2段（docs/hub/banto-hub-t18-design.md §4 決定6「薄い部品の先行配線」）:
  * `POST /api/tags/list` — フィルタ/ソート/ページングつきのタグ一覧。
@@ -962,10 +1024,9 @@ export async function offsetTagAddresses(items: OffsetAddressItem[]): Promise<Pa
 /**
  * タグを保存する関数の `confirmation` は、利用者に見せた dry run の
  * `newlyWritable.confirmation`。サーバーが保存と同じ取引で照合する
- * （docs/hub/hub-access-simplification-design.md §5.8）。`undefined` なら照合しない。渡し忘れを
- * 型で見つけるため、省略はできない。一括の 2 つは必ず dry run の後に保存するので `undefined` も受けない。
+ * （docs/hub/hub-access-simplification-design.md §5.8）。
  */
-export async function createTag(input: TagInput, confirmation: string | undefined): Promise<Tag> {
+export async function createTag(input: TagInput, confirmation: string): Promise<Tag> {
 	return httpRequest<Tag>('/api/tags', {
 		method: 'POST',
 		body: input,
@@ -1017,11 +1078,7 @@ function mapTagUpdateErrorBody(body: unknown, status: number): Error | undefined
 }
 
 /** `confirmation` は {@link createTag} と同じ。 */
-export async function updateTag(
-	id: number,
-	input: TagInput,
-	confirmation: string | undefined
-): Promise<Tag> {
+export async function updateTag(id: number, input: TagInput, confirmation: string): Promise<Tag> {
 	return httpRequest<Tag>(`/api/tags/${id}`, {
 		method: 'PUT',
 		body: input,
