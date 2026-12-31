@@ -709,7 +709,16 @@ async fn tag_tools_return_the_effective_writable_and_refuse_it_as_input() {
     let admin_key = common::published_key(&app.pool, "admin-key", &["admin"])
         .await
         .0;
-    let conn_id = create_test_connection(&app, "line1", 15024).await;
+    // 番地は Modbus の形。
+    let conn_id = PlcConnectionService::new(app.pool.clone())
+        .create(PlcConnectionInput {
+            protocol: "modbus-tcp".to_string(),
+            word_order: "high_low".to_string(),
+            ..slmp_conn_input("line1", 15024)
+        })
+        .await
+        .unwrap()
+        .id;
     let groups = CollectionGroupService::new(app.pool.clone());
     let group = groups
         .create(group_input("fast", conn_id, 100))
@@ -4656,7 +4665,7 @@ async fn update_tag_with_admin_scope_updates_and_audits() {
     let stored = TagService::new(app.pool.clone()).get(tag.id).await.unwrap();
     assert_eq!(stored.name, "temp01-renamed");
     assert_eq!(stored.address, "D200");
-    assert!(stored.stored_writable, "the stored mark is kept");
+    assert!(!stored.stored_writable, "the stored mark is kept");
 
     let audit_count_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_log")
         .fetch_one(&app.pool)

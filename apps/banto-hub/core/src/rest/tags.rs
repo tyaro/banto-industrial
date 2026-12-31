@@ -7,10 +7,11 @@
 //! 親の `rest.rs` にある。どちらも `use super::{...}` で使う。外から使われるパス
 //! （`crate::rest::X`）は親の re-export で保つ。
 
+use banto_core::{SortDirection, SortState};
 use banto_tags::{offset_tag_address, parse_tag_address, AddressProbe, OffsetUnit};
 
 use crate::write_permission::{
-    read_tag_response, read_tag_responses, tag_response, tag_responses, TagResponse,
+    read_tag_list, read_tag_response, tag_response, tag_responses, TagResponse,
 };
 
 use super::clock_sync::{clock_sync_get, clock_sync_post, clock_sync_put, plc_clock_get};
@@ -240,15 +241,15 @@ impl From<TagPayload> for TagInput {
 async fn tags_list(
     State(state): State<TagRegistryState>,
 ) -> Result<Json<Vec<TagResponse>>, ApiError> {
-    let snapshot = RegistrySnapshot::load(&state.manager.pool())
-        .await
-        .map_err(|err| BantoError::Storage(err.to_string()))?;
-    Ok(Json(tag_responses(
-        state.manager.registry(),
-        &snapshot.connections,
-        &snapshot.groups,
-        snapshot.tags,
-    )))
+    let by_id = ListParams {
+        sort: vec![SortState {
+            field: "id".to_string(),
+            direction: SortDirection::Asc,
+        }],
+        ..ListParams::default()
+    };
+    let listed = read_tag_list(&state.manager.pool(), state.manager.registry(), by_id).await?;
+    Ok(Json(listed.rows))
 }
 
 /// `POST /api/tags/list`（T18-5a 第2段、docs/hub/banto-hub-t18-design.md §4
@@ -258,7 +259,6 @@ async fn tags_list(
 /// 呼ばない（読み取り専用エンドポイントのため）。
 ///
 /// `writable` の絞り込み・並べ替えは断る（DB の列は保存した印で、応答の実効値と食い違う）。
-/// 行は応答にする時点でグループ・接続と一緒に読み直すので、その間に消えたタグは載らない。
 async fn tags_list_query(
     State(state): State<TagRegistryState>,
     Json(params): Json<ListParams>,
@@ -273,12 +273,9 @@ async fn tags_list_query(
             }],
         }));
     }
-    let listed = state.tags.list(params).await?;
-    let ids: Vec<i64> = listed.rows.iter().map(|tag| tag.id).collect();
-    Ok(Json(ListResult {
-        rows: read_tag_responses(&state.manager.pool(), state.manager.registry(), &ids).await?,
-        total_count: listed.total_count,
-    }))
+    Ok(Json(
+        read_tag_list(&state.manager.pool(), state.manager.registry(), params).await?,
+    ))
 }
 
 /// `GET /api/tags/group-counts`（T18-5a 第2段、同 §4 決定6）: グループ別の

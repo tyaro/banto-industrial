@@ -175,12 +175,18 @@ async fn preview_matches_admin_resources_and_counts_only_undeclared_group_tags()
             "writable":writable,"writeKind":kind});
         let mut payload = tag.clone();
         payload["collectionGroupId"] = group["id"].clone();
+        // 管理用の口は writable を断る（版 1 の宣言は受ける）。
+        payload.as_object_mut().unwrap().remove("writable");
         create("/api/tags", payload).await;
         tag["connection"] = json!("line1");
         tag["group"] = json!("fast");
         tags.push(tag);
     }
     desired["tags"] = Value::Array(tags);
+    sqlx::query("UPDATE tags SET writable = 0 WHERE name = 'count'")
+        .execute(&env.pool)
+        .await
+        .unwrap();
     let block = json!({"name":"line1.plan.rows","connection":"line1","address":"ZR100000",
         "wordCount":320016,"writable":true,"timing":{"deadlineMs":2000,"reserveMs":200,"stepMs":35}});
     create("/api/word-blocks", block.clone()).await;
