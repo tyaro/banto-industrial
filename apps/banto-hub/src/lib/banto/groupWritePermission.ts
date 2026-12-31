@@ -38,21 +38,23 @@ export function writePermissionStateLabel(writable: boolean): string {
 	return writable ? '許可' : '読み取り専用';
 }
 
-function routesLine(info: GroupWritePermission): string {
-	return info.writeRoutes.length === 0
-		? '書込みに使える公開中の経路はありません。'
-		: '書込みに使える公開中の経路: ' +
-				info.writeRoutes.map((route) => writeRouteLabels[route]).join('・');
+/** 経路の名前の並び（`REST・MCP`）。無ければ空文字。 */
+export function routeNames(routes: WriteRoute[]): string {
+	return routes.map((route) => writeRouteLabels[route]).join('・');
 }
 
-const SHOWN_NAMES = 5;
+export function routesLine(routes: WriteRoute[]): string {
+	return routes.length === 0
+		? '書込みに使える公開中の経路はありません。'
+		: '書込みに使える公開中の経路: ' + routeNames(routes);
+}
 
-function nameList(tags: PermissionTag[]): string {
-	const shown = tags
-		.slice(0, SHOWN_NAMES)
-		.map((t) => t.name)
-		.join('、');
-	const rest = tags.length - SHOWN_NAMES;
+export const SHOWN_NAMES = 5;
+
+/** 名前の並び。先頭だけ出し、残りは件数にする。 */
+export function nameList(names: string[]): string {
+	const shown = names.slice(0, SHOWN_NAMES).join('、');
+	const rest = names.length - SHOWN_NAMES;
 	return rest > 0 ? shown + ' ほか ' + rest + ' 件' : shown;
 }
 
@@ -87,10 +89,17 @@ export function writePermissionConfirm(
 	const lines = [
 		tags.length === 0
 			? '「' + groupName + '」で' + change + 'はありません。'
-			: '「' + groupName + '」で' + change + ' ' + tags.length + ' 件\n' + nameList(tags)
+			: '「' +
+				groupName +
+				'」で' +
+				change +
+				' ' +
+				tags.length +
+				' 件\n' +
+				nameList(tags.map((t) => t.name))
 	];
 	if (writable) {
-		lines.push(routesLine(info));
+		lines.push(routesLine(info.writeRoutes));
 		if (info.readOnlyTags.length > 0) {
 			lines.push(
 				'「以前の設定で読み取り専用」のタグ ' +
@@ -121,9 +130,16 @@ export function clearReadOnlyConfirm(
 	return {
 		title: 'グループの設定に合わせますか？',
 		message: [
-			'「' + groupName + '」で' + change + ' ' + tags.length + ' 件\n' + nameList(tags),
+			'「' +
+				groupName +
+				'」で' +
+				change +
+				' ' +
+				tags.length +
+				' 件\n' +
+				nameList(tags.map((t) => t.name)),
 			info.writable
-				? routesLine(info)
+				? routesLine(info.writeRoutes)
 				: '今は読み取り専用のままです。グループの書込みを許可すると、書けるようになります。',
 			'この操作は元に戻せません。'
 		].join('\n\n'),

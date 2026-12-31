@@ -304,6 +304,10 @@ test.describe.serial('banto-hub タグ複製 (T18-3a)', () => {
 		await expect(permission).toHaveText('許可');
 
 		await edit.getByRole('button', { name: '保存', exact: true }).click();
+		// 書けない番地から書ける番地へ変えたので、保存の前に確認が出る。
+		const confirm = page.getByRole('alertdialog', { name: 'ほかのアプリから書けるようになります' });
+		await expect(confirm).toContainText(name);
+		await confirm.getByRole('button', { name: '保存', exact: true }).click();
 		await expect(page.getByText('更新しました')).toBeVisible();
 		const saved = await page.request.get(`/api/tags/${id}`, { headers: authedHeaders });
 		expect(saved.ok()).toBe(true);

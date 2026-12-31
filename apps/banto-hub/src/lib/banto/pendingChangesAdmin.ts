@@ -31,8 +31,8 @@ export interface PendingChange {
 // 判別する `isPendingApplyConflictBody` / `mapApplyConflict` /
 // `isPendingApplyConflictError` があったが、サーバー側がその 409 を返さなく
 // なったので丸ごと撤去した（適用は収集を止めずに通る）。適用時に残る 409 は
-// per-resource フィンガープリント不一致（`pending_apply_conflict`）だけで、
-// これは従来どおり汎用エラーとして表示する。
+// `pending_apply_*`（対象の不一致・確認の値の不一致・古い形）で、サーバーの文を
+// そのまま表示する（下の `mapApplyError`）。
 
 const NETWORK_ERROR_MESSAGE = 'サーバーに接続できません';
 
@@ -108,10 +108,27 @@ export async function listPendingChanges(limit = 100): Promise<PendingChange[]> 
 	return httpRequest<PendingChange[]>(`/api/pending-changes?limit=${safeLimit}`, { method: 'GET' });
 }
 
+/**
+ * 適用の 409（`pending_apply_unconfirmed`・`pending_apply_conflict`・`pending_apply_old_form`）は
+ * `{error, message}` の形なので、サーバーの文（どうすればよいか）をそのまま出す。
+ */
+function mapApplyError(body: unknown, status: number): Error | undefined {
+	const { error, message } = (body ?? {}) as { error?: unknown; message?: unknown };
+	if (
+		status === 409 &&
+		typeof error === 'string' &&
+		error.startsWith('pending_apply_') &&
+		typeof message === 'string'
+	) {
+		return new ProviderError({ kind: 'other', message });
+	}
+	return mapLiveReconfigureFailure(body, status);
+}
+
 export async function applyPendingChange(id: number): Promise<PendingChange> {
 	return httpRequest<PendingChange>(`/api/pending-changes/${id}/apply`, {
 		method: 'POST',
-		mapErrorBody: mapLiveReconfigureFailure
+		mapErrorBody: mapApplyError
 	});
 }
 

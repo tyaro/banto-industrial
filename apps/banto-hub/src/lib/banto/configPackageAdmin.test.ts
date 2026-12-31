@@ -484,7 +484,7 @@ describe('applyConfigPackage: 全件成功する通常の import（回帰ガー�
 		expect(summary.counts.plcConnections).toEqual({ create: 1, update: 0 });
 		expect(summary.counts.collectionGroups).toEqual({ create: 1, update: 0 });
 		expect(summary.counts.tags).toEqual({ create: 1, update: 0 });
-		expect(createTag).toHaveBeenCalledWith(expect.objectContaining({ comment: '' }));
+		expect(createTag).toHaveBeenCalledWith(expect.objectContaining({ comment: '' }), undefined);
 		expect(summary.mqttApplied).toBe(true);
 		expect(summary.grpcApplied).toBe(true);
 		expect(summary.warnings).toEqual([]);
@@ -546,7 +546,8 @@ describe('applyConfigPackage: 全件成功する通常の import（回帰ガー�
 		await applyConfigPackage(pkgWithShiftJis);
 
 		expect(createTag).toHaveBeenCalledWith(
-			expect.objectContaining({ name: 'tag1', stringEncoding: 'shift_jis' })
+			expect.objectContaining({ name: 'tag1', stringEncoding: 'shift_jis' }),
+			undefined
 		);
 	});
 });
@@ -1399,11 +1400,13 @@ describe('applyConfigPackage / inspectConfigPackage: 版 2 のキーで突き合
 		expect(updateTag).toHaveBeenCalledTimes(1);
 		expect(updateTag).toHaveBeenCalledWith(
 			100,
-			expect.objectContaining({ name: 'tag1', collectionGroupId: 10, expectedRevision: 3 })
+			expect.objectContaining({ name: 'tag1', collectionGroupId: 10, expectedRevision: 3 }),
+			undefined
 		);
 		expect(createTag).toHaveBeenCalledTimes(1);
 		expect(createTag).toHaveBeenCalledWith(
-			expect.objectContaining({ name: 'tag1', collectionGroupId: 20 })
+			expect.objectContaining({ name: 'tag1', collectionGroupId: 20 }),
+			undefined
 		);
 		expect(summary.counts.collectionGroups).toEqual({ create: 1, update: 1 });
 		expect(summary.counts.tags).toEqual({ create: 1, update: 1 });
@@ -1441,11 +1444,13 @@ describe('applyConfigPackage / inspectConfigPackage: 版 2 のキーで突き合
 		expect(updateTag).toHaveBeenCalledTimes(1);
 		expect(updateTag).toHaveBeenCalledWith(
 			100,
-			expect.objectContaining({ name: 'tag1', collectionGroupId: 10 })
+			expect.objectContaining({ name: 'tag1', collectionGroupId: 10 }),
+			undefined
 		);
 		expect(createTag).toHaveBeenCalledTimes(1);
 		expect(createTag).toHaveBeenCalledWith(
-			expect.objectContaining({ name: 'tag1', collectionGroupId: 11 })
+			expect.objectContaining({ name: 'tag1', collectionGroupId: 11 }),
+			undefined
 		);
 		expect(summary.counts.tags).toEqual({ create: 1, update: 1 });
 	});

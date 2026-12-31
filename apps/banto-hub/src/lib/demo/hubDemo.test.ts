@@ -690,6 +690,120 @@ describe('/api/tags/:id/write の模擬（#1280 PR2）', () => {
 		expect(view().revision).toBe(tag.revision + 1);
 	});
 
+	it('一括の dry run は新しく書けるようになるタグを返し、保存でヘッダの値を照合する', async () => {
+		const registry = new HubRegistry();
+		const post = async (path: string, body: unknown, expected?: string) =>
+			createHubRoutes(registry)
+				.find((r) => r.method === 'POST' && r.path === path)!
+				.handle({
+					method: 'POST',
+					url: new URL(`http://demo.test${path}`),
+					params: {},
+					headers: new Headers(expected ? { 'X-Banto-Expected-Write-Permission': expected } : {}),
+					signal: new AbortController().signal,
+					text: async () => '',
+					json: async () => body as never
+				});
+		const dry = async (path: string, tags: unknown[]) =>
+			(await (await post(path, { tags, dryRun: true })).json()).newlyWritable;
+		const publish = (rest: boolean, others: boolean) =>
+			registry.setPublication(
+				2,
+				{ rest, grpc: others, mcp: others, mqtt: false, opcua: false },
+				null
+			);
+
+		// 新しいタグ。確認の後に公開が変われば断り、何も作らない。
+		const create = '/api/tags/batch';
+		const count = registry.tags.length;
+		const shown = await dry(create, [NEW_TAG]);
+		expect(shown.groups).toEqual([
+			{
+				groupId: 2,
+				connectionName: registry.connection(2)!.name,
+				groupName: 'pump',
+				tags: ['added'],
+				writeRoutes: ['rest', 'grpc', 'mcp']
+			}
+		]);
+		publish(true, false);
+		const body = { tags: [NEW_TAG], dryRun: false };
+		const refused = await post(create, body, shown.confirmation);
+		expect(refused.status).toBe(409);
+		expect(await refused.json()).toMatchObject({ kind: 'conflict' });
+		expect(registry.tags).toHaveLength(count);
+		const again = await dry(create, [NEW_TAG]);
+		expect(again.groups[0].writeRoutes).toEqual(['rest']);
+		const saved = await (await post(create, body, again.confirmation)).json();
+		expect(saved).toMatchObject({ ok: true, count: 1 });
+		expect(saved.newlyWritable).toBeUndefined();
+
+		// 更新: 同じグループの中の変更は数えず、経路が増えるグループへの移動は数える。
+		const update = '/api/tags/batch-update';
+		const {
+			revision: _revision,
+			readOnlyMark: _mark,
+			...tag
+		} = registry.tags.find((t) => t.name === 'added')!;
+		expect((await dry(update, [{ ...tag, address: '40101' }])).groups).toEqual([]);
+		const toPress = [{ ...tag, collectionGroupId: 1, address: 'D900' }];
+		expect((await dry(update, toPress)).groups[0]).toMatchObject({ groupId: 1, tags: ['added'] });
+		publish(true, true);
+		expect((await dry(update, toPress)).groups).toEqual([]);
+
+		// 書けない番地から書ける番地へ。
+		const stored = registry.tag(tag.id)!;
+		stored.address = '30100';
+		expect((await dry(update, [{ ...tag, address: '40101' }])).groups[0].tags).toEqual(['added']);
+		// 書けないグループへの登録は数えない。
+		registry.group(2)!.writable = false;
+		expect((await dry(create, [{ ...NEW_TAG, name: 'closed' }])).groups).toEqual([]);
+	});
+
+	it('1 件の追加・編集もヘッダの値を照合し、違えば何も変えない', async () => {
+		const registry = new HubRegistry();
+		const send = async (method: string, path: string, body: unknown, expected?: string) => {
+			const id = path.match(/\/(\d+)$/)?.[1];
+			const pattern = id ? '/api/tags/:id' : path;
+			return createHubRoutes(registry)
+				.find((r) => r.method === method && r.path === pattern)!
+				.handle({
+					method,
+					url: new URL(`http://demo.test${path}`),
+					params: id ? { id } : {},
+					headers: new Headers(expected ? { 'X-Banto-Expected-Write-Permission': expected } : {}),
+					signal: new AbortController().signal,
+					text: async () => '',
+					json: async () => body as never
+				});
+		};
+		const dry = async (path: string, tag: unknown) =>
+			(await (await send('POST', path, { tags: [tag], dryRun: true })).json()).newlyWritable
+				.confirmation as string;
+
+		// 追加: 確認の後にグループの許可が変わったら断る。
+		const count = registry.tags.length;
+		const shown = await dry('/api/tags/batch', NEW_TAG);
+		registry.group(2)!.writable = false;
+		const refused = await send('POST', '/api/tags', NEW_TAG, shown);
+		expect(refused.status).toBe(409);
+		expect(await refused.json()).toMatchObject({ kind: 'conflict' });
+		expect(registry.tags).toHaveLength(count);
+		const again = await dry('/api/tags/batch', NEW_TAG);
+		const created = await send('POST', '/api/tags', NEW_TAG, again);
+		expect(created.status).toBe(201);
+
+		// 編集: 書けないグループから書けるグループへ。
+		const { id } = (await created.json()) as { id: number };
+		const path = `/api/tags/${id}`;
+		const moved = { ...NEW_TAG, collectionGroupId: 1, address: 'D900', expectedRevision: 1 };
+		expect((await send('PUT', path, moved, again)).status).toBe(409);
+		expect(registry.tag(id)).toMatchObject({ collectionGroupId: 2, revision: 1 });
+		const seen = await dry('/api/tags/batch-update', { id, ...moved });
+		expect((await send('PUT', path, moved, seen)).ok).toBe(true);
+		expect(registry.tag(id)).toMatchObject({ collectionGroupId: 1, revision: 2 });
+	});
+
 	it('書き込み不可のタグは理由を返し、書き込めるタグは ok で現在値に反映する', async () => {
 		const registry = new HubRegistry();
 		const routes = createHubRoutes(registry);
