@@ -143,11 +143,19 @@ pub(super) async fn test_env_with_drivers(drivers: crate::broker_glue::HubDriver
 /// 別接続からの書き込みと競合させるテスト用（#528）: メモリ DB ではなく
 /// **ファイルの DB**（接続が複数開く）の上に [`test_env`] と同じ環境を組む。
 pub(super) async fn test_env_on_file_db(path: &std::path::Path) -> TestEnv {
+    test_env_on_file_db_with_lock(path, true).await
+}
+
+/// `locked_down: false` はローカル管理モードのまま返す。
+pub(super) async fn test_env_on_file_db_with_lock(
+    path: &std::path::Path,
+    locked_down: bool,
+) -> TestEnv {
     let pool = crate::db::init_db(path).await.expect("init_db");
     test_env_on_pool(
         pool,
         Arc::new(SystemClock),
-        true,
+        locked_down,
         crate::test_support::test_drivers(),
     )
     .await

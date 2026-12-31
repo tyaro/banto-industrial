@@ -215,8 +215,12 @@ pub(super) async fn config_package_import(
         } else {
             None
         };
-        let reply = import(&state, &actor, body, expected, stopped).await?;
-        Ok(Json(reply).into_response())
+        Ok(
+            match import(&state, &actor, body, expected, stopped).await? {
+                Some(reply) => Json(reply).into_response(),
+                None => not_stopped(state.controller.status().state),
+            },
+        )
     }) else {
         return Ok(shutting_down_response());
     };
@@ -247,13 +251,14 @@ fn not_stopped(state: CollectionState) -> Response {
 }
 
 /// `expected` は保存のときの確認の値。`None` なら dry run。`stopped` は commit まで持つ。
+/// `None` が返るのは、停止を保持しない保存より先にロックダウンが確定したとき（何も変えていない）。
 async fn import(
     state: &TagRegistryState,
     actor: &AuditActor,
     body: ImportRequest,
     expected: Option<String>,
     stopped: Option<StoppedHold<'_>>,
-) -> RegistryMutationResult<ImportResponse> {
+) -> RegistryMutationResult<Option<ImportResponse>> {
     // 読み取りを挟む書き込みなので BEGIN IMMEDIATE（checklist §5）。
     let mut tx = state
         .manager
@@ -261,6 +266,18 @@ async fn import(
         .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(storage_api_error)?;
+    // 入口の判定の後にロックダウンが確定しうる。プロセス内の値は DB より後に変わるので DB を読む。
+    if expected.is_some() && stopped.is_none() {
+        let flag: Option<String> = sqlx::query_scalar("SELECT value FROM settings WHERE key = ?")
+            .bind(crate::local_admin::KEY_LOCKED_DOWN)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(storage_api_error)?;
+        if flag.as_deref() == Some("true") {
+            tx.rollback().await.map_err(storage_api_error)?;
+            return Ok(None);
+        }
+    }
     let checked = async {
         let done = match apply(state, &mut tx, body).await? {
             Ok(done) => done,
@@ -301,13 +318,13 @@ async fn import(
             let rolled_back = tx.rollback().await;
             let outcome = refused_or_dry_run?;
             rolled_back.map_err(storage_api_error)?;
-            return Ok(match outcome {
+            return Ok(Some(match outcome {
                 Err(errors) => reply(Counts::default(), errors),
                 Ok(done) => ImportResponse {
                     newly_writable: Some(done.newly_writable),
                     ..reply(done.counts, Vec::new())
                 },
-            });
+            }));
         }
     };
     tx.commit().await.map_err(storage_api_error)?;
@@ -316,10 +333,10 @@ async fn import(
     commit_catalog_and_notify(&state.controller, &state.events, RESOURCE)
         .await
         .map_err(RegistryMutationError::LiveApplyFailed)?;
-    Ok(ImportResponse {
+    Ok(Some(ImportResponse {
         ids: Some(done.ids),
         ..reply(done.counts, Vec::new())
-    })
+    }))
 }
 
 struct Applied {

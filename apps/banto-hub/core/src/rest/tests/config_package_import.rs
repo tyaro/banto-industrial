@@ -964,6 +964,40 @@ async fn an_unlocked_hub_saves_while_collecting() {
     env.manager.shutdown().await;
 }
 
+/// 未ロックダウンで受け付けた保存より先にロックダウンが確定したら、何も変えずに断る。
+#[tokio::test]
+async fn a_lock_down_committed_before_the_save_refuses_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = test_env_on_file_db_with_lock(&dir.path().join("hub.sqlite3"), false).await;
+    env.controller.start(RunMode::Configured).await.unwrap();
+    let package = line_package();
+    let shown = confirm(&env, &package).await;
+    let before = state(&env).await;
+
+    let mut writer = env.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let mut saving = std::pin::pin!(call(&env, false, confirmation(&shown), &package));
+    // 保存のタスクは入口の判定の後にしか接続を取らないので、2 本目が使われれば取引の手前にいる。
+    let detached = env.manager.detached();
+    while detached.pending() == 0 || env.pool.size() as usize - env.pool.num_idle() < 2 {
+        assert!(futures_util::poll!(saving.as_mut()).is_pending());
+        tokio::task::yield_now().await;
+    }
+    // プロセス内の値は未ロックダウンのまま（`lock_down` が DB を保存した直後と同じ）。
+    sqlx::query("INSERT OR REPLACE INTO settings (key, value) VALUES (?, 'true')")
+        .bind(crate::local_admin::KEY_LOCKED_DOWN)
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    writer.commit().await.unwrap();
+
+    let (status, body) = saving.await;
+    assert!(!env.local.is_locked_down());
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"], "collection_running", "{body}");
+    assert_eq!(state(&env).await, before);
+    env.manager.shutdown().await;
+}
+
 /// 秘密を持つ接続の種類は変えられない（保存済みの秘密が消えるため）。持たない接続は変えられる。
 #[tokio::test]
 async fn a_protocol_change_that_would_erase_a_secret_is_refused() {
