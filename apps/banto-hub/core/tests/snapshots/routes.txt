@@ -97,6 +97,7 @@ POST /api/collection/reapply
 POST /api/collection/start
 POST /api/collection/start-all-simulation
 POST /api/collection/stop
+POST /api/config-package/registry
 POST /api/db-command-investigations
 POST /api/db-command-investigations/{id}/close
 POST /api/db-keys

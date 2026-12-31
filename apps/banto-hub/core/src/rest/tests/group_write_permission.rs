@@ -918,7 +918,7 @@ async fn owner_rows(env: &TestEnv) -> Vec<(String, String, String)> {
 const PENDING_HINT: &str = "反映待ちの変更が関わる場合は、先に適用してください。";
 
 /// 書込みの能力が無い `modbus-ro`（番地の書き方は `modbus-tcp` と同じ）を足したドライバ。
-fn drivers_with_read_only_twin() -> crate::broker_glue::HubDrivers {
+pub(super) fn drivers_with_read_only_twin() -> crate::broker_glue::HubDrivers {
     use crate::test_support::FakePlcDriver;
     let mut registry = banto_driver_api::DriverRegistry::new();
     for driver in [

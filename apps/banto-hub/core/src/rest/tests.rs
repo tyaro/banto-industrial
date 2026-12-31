@@ -8,6 +8,7 @@ mod clock_sync;
 mod common;
 mod config_bundle;
 mod config_package;
+mod config_package_import;
 mod dataset_pages_live;
 mod datasets;
 mod db_commands;

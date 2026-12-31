@@ -146,6 +146,9 @@ serde = { workspace = true }
 # 最後の桁がずれうるので、DB ブリッジと Hub 内の Source の値の一致（§10.4）の前提。
 # 新しい crate は増えない（serde_json の feature だけ）。
 serde_json = { workspace = true, features = ["float_roundtrip"] }
+# 構成パッケージの取り込み（`src/rest/config_package.rs`）が、形の合わない欄の名前を返すため。
+# axum の `Json` が既に使っているので、新しい crate は増えない。
+serde_path_to_error = "0.1"
 # T14-1 (docs/archive/banto-hub-t14-design.md §3「D1」): runtime.rs の
 # `HubStartError` - 既存クレート（banto-collect 等）と同じ thiserror 由来の
 # 列挙型エラーに揃える。

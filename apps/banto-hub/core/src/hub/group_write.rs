@@ -77,7 +77,8 @@ pub(crate) struct NewlyWritable {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct NewlyWritableGroup {
-    group_id: i64,
+    /// この変更で作るグループなら `None`（確認と保存で同じ ID とは限らない）。
+    group_id: Option<i64>,
     connection_name: String,
     group_name: String,
     tags: Vec<String>,
@@ -110,11 +111,20 @@ impl NewlyWritable {
         for row in newly_writable_tags(registry, before, after, gains_route) {
             by_group.entry(row.group.id).or_default().push(row);
         }
+        // この変更で作る接続・グループの ID も、確認と保存で同じとは限らないので、名前を材料にする
+        // （構成パッケージの取り込みだけ。タグの変更では作らない）。
+        let old_groups: HashSet<i64> = before.groups.iter().map(|g| g.id).collect();
+        let old_connections: HashSet<i64> = before.connections.iter().map(|c| c.id).collect();
+        let identity = |old: bool, id: i64, name: &str| match old {
+            true => serde_json::json!(id),
+            false => serde_json::json!({ "name": name }),
+        };
         let mut groups = Vec::new();
         let mut contents = Vec::new();
         for (group_id, rows) in by_group {
             let write_routes = routes(group_id);
             let owner = &rows[0];
+            let old_group = old_groups.contains(&group_id);
             // タグは、書くものと書き先を決める欄だけ（`crate::write_target` と同じ）。所属の
             // グループも入る。新しいタグの ID は、確認と保存で同じとは限らないので入れない。
             let mut tags: Vec<String> = rows
@@ -124,6 +134,9 @@ impl NewlyWritable {
                     if row.created {
                         tag["id"] = serde_json::Value::Null;
                     }
+                    if !old_group {
+                        tag["collectionGroupId"] = serde_json::Value::Null;
+                    }
                     canonical_json_without(&tag, TAG_EXCLUDED_FIELDS)
                 })
                 .collect();
@@ -131,9 +144,13 @@ impl NewlyWritable {
             // 接続の設定にある秘密は参照だけで、値は無い。接続名・グループ名・周期・有効かは
             // 書き先と無関係なので入れない（関係ない変更で断らないため）。
             contents.push(serde_json::json!({
-                "groupId": group_id,
+                "groupId": identity(old_group, group_id, &owner.group.name),
                 "connection": {
-                    "id": owner.connection.id,
+                    "id": identity(
+                        old_connections.contains(&owner.connection.id),
+                        owner.connection.id,
+                        &owner.connection.name,
+                    ),
                     "protocol": owner.connection.protocol,
                     "simulation": owner.connection.simulation,
                     "settings": owner.connection.settings,
@@ -142,7 +159,7 @@ impl NewlyWritable {
                 "tags": tags,
             }));
             groups.push(NewlyWritableGroup {
-                group_id,
+                group_id: old_group.then_some(group_id),
                 connection_name: owner.connection.name.clone(),
                 group_name: owner.group.name.clone(),
                 tags: rows.iter().map(|row| row.tag.name.clone()).collect(),
@@ -150,6 +167,14 @@ impl NewlyWritable {
             });
         }
         Ok(Self::new(groups, &contents))
+    }
+
+    /// 監査に残す、書けるようになるタグの数と、書込みを受ける経路（グループをまたいだ合併）。
+    pub(crate) fn audit_detail(&self) -> serde_json::Value {
+        let tags: usize = self.groups.iter().map(|group| group.tags.len()).sum();
+        let routes =
+            write_routes(|route| !self.groups.iter().any(|g| g.write_routes.contains(route)));
+        serde_json::json!({ "tagCount": tags, "writeRoutes": routes })
     }
 
     fn new(groups: Vec<NewlyWritableGroup>, contents: &[serde_json::Value]) -> Self {
