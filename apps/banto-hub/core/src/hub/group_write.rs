@@ -23,7 +23,8 @@
 //!   書けなくし、失敗を返す。ほかの設定の反映で catalog が作り直されても、ここで外した
 //!   可否は戻らない（`Inner::apply_held_groups`）。**解けるのは、同じ口でもう一度許可を
 //!   決めて成功したとき**（DB と同じ値への PUT でもよい。監査に残る）と、Hub を起動し直した
-//!   とき（DB の値で始まる）。止める前に読んだ確認の値では解けない。GET の `applied` は、この間も偽。
+//!   とき（DB の値で始まる）。止める前に読んだ確認の値では解けない。この間、GET の
+//!   `held` は真、`applied` は偽。
 //!   停止の識別に使う乱数を取れなかったときは、取り直せるまで PUT を断る（[`HoldId`]）。
 //!
 //! 「以前の設定で読み取り専用」の印（`tags.writable` が 0。§4.4）を外す操作も、同じ確認の値・
@@ -64,6 +65,8 @@ pub(crate) struct GroupWritePermission {
     writable: bool,
     /// 止めておらず、DB で書けるタグが全部、稼働中の catalog と一致するか（モジュールの doc）。
     applied: bool,
+    /// 確定の結果を確かめられず、このグループの書込みを止めているか（モジュールの doc）。
+    held: bool,
     tag_count: usize,
     /// 切り替えると書けるようになる（今が許可なら、書けなくなる）タグ。
     switched_tags: Vec<SwitchedTag>,
@@ -309,6 +312,7 @@ impl State {
             group_id: self.group_id,
             writable: self.writable,
             applied,
+            held: self.held.is_some(),
             tag_count: self.rows.len(),
             switched_tags: self
                 .rows

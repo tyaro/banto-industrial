@@ -151,7 +151,7 @@ async fn an_editor_switches_the_permission_after_confirming() {
     assert_eq!(
         shown,
         json!({
-            "groupId": id, "writable": true, "applied": true, "tagCount": 3,
+            "groupId": id, "writable": true, "applied": true, "held": false, "tagCount": 3,
             "switchedTags": [{"id": output, "name": "output"}],
             "readOnlyTags": [
                 {"id": tag_id(&env, "temp01").await, "name": "temp01"},
@@ -352,12 +352,75 @@ async fn acceptance_13_a_failed_switch_is_not_reported_as_a_success() {
     let (status, body) = switch(&env, &path, false).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
     assert_eq!(body["error"], "write_permission_not_applied");
-    assert_eq!(show(&env, &path).await["applied"], false);
+    let held = show(&env, &path).await;
+    assert_eq!(
+        (&held["held"], &held["applied"]),
+        (&json!(true), &json!(false))
+    );
     assert!(!writable(&env, "line1.fast.output"));
     let (status, body) = switch(&env, &path, true).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["applied"], true);
     assert!(writable(&env, "line1.fast.output"));
+}
+
+/// 止めている間は `held` が真で、同じ値の PUT で解ける。画面が再開の前に示せるように、
+/// `switchedTags` は止まっていても DB で書けるタグ（生存信号も）を返す。
+#[tokio::test]
+async fn a_held_group_is_shown_with_its_writable_tags_until_the_same_value_is_put() {
+    let env = test_env().await;
+    let (id, path) = group(&env).await;
+    let (status, body) = admin_post(
+        &env.router,
+        "/api/tags",
+        &env.admin_token,
+        json!({"name": "alive", "address": "40009", "dataType": "u16",
+            "collectionGroupId": id, "writeKind": "heartbeat"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // 許可は外せないグループなので、印を外す操作の確定を失敗させて止める。
+    let shown = show(&env, &path).await;
+    assert_eq!(shown["held"], false);
+    env.manager.fail_next_permission_for_test();
+    let (status, body) = clear(
+        &env,
+        &path,
+        &env.admin_token,
+        shown["confirmation"].as_str(),
+        &[tag_id(&env, "temp01").await],
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+
+    let held = show(&env, &path).await;
+    assert_eq!(
+        (&held["held"], &held["applied"], &held["writable"]),
+        (&json!(true), &json!(false), &json!(true))
+    );
+    assert_eq!(held["heartbeatTags"], json!(["alive"]));
+    let mut names: Vec<_> = held["switchedTags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tag| tag["name"].as_str().unwrap())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["alive", "output", "temp01"]);
+    for name in &names {
+        assert!(!writable(&env, &format!("line1.fast.{name}")), "{name}");
+    }
+
+    let (status, body) = switch(&env, &path, true).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        (&body["held"], &body["applied"]),
+        (&json!(false), &json!(true))
+    );
+    assert_eq!(show(&env, &path).await, body);
+    for name in &names {
+        assert!(writable(&env, &format!("line1.fast.{name}")), "{name}");
+    }
 }
 
 /// 作成では許可を選べる（省くと許可）。更新では変えられず、前の版の名前はどちらでも断る。

@@ -24,6 +24,7 @@ import {
 	type GroupPublication,
 	type PublicationSettings
 } from '#lib/banto/groupPublication.js';
+import type { GroupWritePermission } from '#lib/banto/groupWritePermission.js';
 import { demoDrivers } from './hubDrivers';
 import { seedConnections, seedGroups, seedTags } from './hubSeed';
 
@@ -168,6 +169,62 @@ export class HubRegistry {
 		return this.publication(id);
 	}
 
+	writePermission(id: number): GroupWritePermission {
+		const group = this.group(id);
+		if (!group) throw new DemoNotFoundError('collection-groups', id);
+		const tags = this.tags.filter((t) => t.collectionGroupId === id);
+		const opposite = { ...group, writable: !group.writable };
+		const { configured } = this.publication(id);
+		const named = (list: StoredTag[]) => list.map((t) => ({ id: t.id, name: t.name }));
+		return {
+			groupId: id,
+			writable: group.writable,
+			applied: true,
+			held: false,
+			tagCount: tags.length,
+			switchedTags: named(
+				tags.filter((t) => this.tagWritable(t) !== this.tagWritable(t, opposite))
+			),
+			readOnlyTags: named(
+				tags.filter(
+					(t) =>
+						t.readOnlyMark &&
+						this.tagWritable({ ...t, readOnlyMark: false }, { ...group, writable: true })
+				)
+			),
+			heartbeatTags: tags.filter((t) => t.writeKind === 'heartbeat').map((t) => t.name),
+			writeRoutes: (['rest', 'grpc', 'mcp'] as const).filter((route) => configured[route]),
+			// ヘッダに載せるので ASCII にする。
+			confirmation: encodeURIComponent(JSON.stringify([group, configured, tags]))
+		};
+	}
+
+	setWritePermission(id: number, body: unknown, expected: string): GroupWritePermission {
+		const current = this.writePermission(id);
+		const writable = (body as { writable?: unknown } | null)?.writable;
+		if (typeof writable !== 'boolean' || Object.keys(body as object).length !== 1) {
+			throw new DemoValidationError([
+				{ field: 'writable', message: 'writable だけを指定してください' }
+			]);
+		}
+		if (expected !== current.confirmation) {
+			throw new DemoConflictError(
+				'書込みの許可か、対象のタグ・公開の設定が変わりました。最新の内容を確認してからやり直してください。'
+			);
+		}
+		if (current.writable === writable) return current;
+		if (!writable && current.heartbeatTags.length > 0) {
+			throw new DemoValidationError([
+				{
+					field: 'writable',
+					message: `生存信号のタグ（${current.heartbeatTags.join('、')}）があるため、書込みの許可を外せません。`
+				}
+			]);
+		}
+		this.#apply({ groups: this.groups.map((g) => (g.id === id ? { ...g, writable } : g)) });
+		return this.writePermission(id);
+	}
+
 	group(id: number): CollectionGroup | undefined {
 		return this.groups.find((g) => g.id === id);
 	}
@@ -262,8 +319,7 @@ export class HubRegistry {
 	}
 
 	/** 実効の可否（グループの許可・タグの印・書ける種類。本物の `write_permission.rs`）。 */
-	tagWritable(tag: StoredTag): boolean {
-		const group = this.group(tag.collectionGroupId);
+	tagWritable(tag: StoredTag, group = this.group(tag.collectionGroupId)): boolean {
 		if (tag.readOnlyMark || !group?.writable) return false;
 		if (tag.tagKind === 'internal') return true;
 		if (tag.tagKind !== 'plc' || this.connection(group.plcConnectionId)?.protocol === 'push') {

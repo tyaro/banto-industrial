@@ -1,0 +1,81 @@
+/* グループの設定の、スイッチで即時に保存する欄（`GroupPublicationPanel` と
+   `GroupWritePermissionPanel`）の見た目。 */
+.switch-panel {
+	border: 1px solid var(--banto-border);
+	border-radius: var(--banto-radius);
+	background: var(--banto-surface);
+	padding: 1rem;
+}
+.switch-panel header,
+.switch-panel .switch-row {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 1rem;
+}
+.switch-panel header button {
+	white-space: nowrap;
+}
+.switch-panel h4,
+.switch-panel p {
+	margin: 0;
+}
+.switch-panel p,
+.switch-panel small {
+	display: block;
+	color: var(--banto-text-muted);
+	font-size: 0.85rem;
+	line-height: 1.55;
+	margin: 0.25rem 0;
+}
+.switch-panel p[role='alert'] {
+	color: var(--banto-danger);
+}
+.switch-panel .switch-row {
+	padding: 0.65rem 0;
+	border-top: 1px solid var(--banto-border);
+	font-size: 0.925rem;
+}
+.switch-panel .switch-row:first-of-type {
+	margin-top: 0.75rem;
+}
+.switch-panel .switch-row:last-child {
+	padding-bottom: 0;
+}
+.switch-panel button[role='switch'] {
+	background: transparent;
+	border: none;
+	display: flex;
+	align-items: center;
+	gap: 0.5rem;
+	min-width: 7rem;
+	min-height: 2rem;
+	font: inherit;
+	color: inherit;
+	cursor: pointer;
+	white-space: nowrap;
+}
+.switch-panel button[role='switch']:disabled {
+	cursor: default;
+}
+.switch-panel button[role='switch'] span {
+	display: flex;
+	align-items: center;
+	width: 2.25rem;
+	height: 1.3rem;
+	padding: 3px;
+	border-radius: 1rem;
+	box-sizing: border-box;
+	background: var(--banto-text-muted);
+}
+.switch-panel button[role='switch'] span::before {
+	content: '';
+	height: 100%;
+	aspect-ratio: 1;
+	background: white;
+	border-radius: 50%;
+}
+.switch-panel button[aria-checked='true'] span {
+	justify-content: flex-end;
+	background: var(--banto-primary);
+}
