@@ -302,6 +302,37 @@ CREATE TABLE hub_group_publication (
 
 - 反映待ちに積まれた変更（202）は値を持ち（`payload.expectedWritePermission`）、適用の時にもう一度照合する。違えば 409（`error` が `pending_apply_unconfirmed`）で適用せず、変更は失敗として残る。破棄して、確認からやり直す。
 
+### 5.9 構成パッケージの接続・グループ・タグの取り込み
+
+`POST /api/config-package/registry` は、接続・グループ・タグをまとめて検査し、1 つの取引で保存する（[設計](../simple-tag-setup-design.md#45-変更した後の構成で確かめる)）。Editor 以上のセッションだけで使える。
+
+- 本文は `{"dryRun": true, "plcConnections": [], "collectionGroups": [], "tags": []}`。4 つとも必須で、中身は構成パッケージの版 4 と同じ、名前で参照する形。グループの `writable` は必須で、作成のときだけ使う。次のものは誤りになる: 仮想の接続、秘密の欄（値によらない）、ID・`expectedRevision`・タグの `writable`、知らない欄、名前の重複、見つからない参照。
+- 本文は 16 MiB まで（この口の POST だけ。タグ約 5 万件が目安で、欄の長さによる。タグの一括の口は 2 MiB のまま）。超えると 413。
+- 応答は 200 で、項目や構成の誤りは `ok: false`（何も保存しない）。
+
+  | 項目            | 内容                                                                                                                                                                        |
+  | --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+  | `counts`        | `plcConnections`・`collectionGroups`・`tags` ごとの `created` と `updated`。`ok: false` なら 0                                                                              |
+  | `errors`        | `kind`（`plcConnection`・`collectionGroup`・`tag`・`configuration`）、`index`、`plcConnectionName`・`collectionGroupName`・`tagName`、`fieldErrors`（`field` と `message`） |
+  | `newlyWritable` | 成功した dry-run だけ。§5.8 と同じ形で、この取り込みで作るグループの `groupId` は `null`                                                                                    |
+  | `ids`           | 保存したときだけ。`plcConnections` は名前 → ID、`collectionGroups` は `plcConnectionName`・`name`・`id`・`tags`（名前 → ID）の配列                                          |
+
+  `configuration` は全部を当てた後の構成の誤り（生存信号など）で、`index` と名前は `null`。誤りのある接続・グループの中の項目は検査せず、親の誤りだけを返す。
+
+- 保存（`dryRun: false`）には、ヘッダ `x-banto-expected-write-permission` に `newlyWritable.confirmation` を必ず付ける。
+
+  | 応答                                   | 意味                                                                                         |
+  | -------------------------------------- | -------------------------------------------------------------------------------------------- |
+  | 409（`kind` が `conflict`）            | 確認の後に、書けるようになるタグ・送り先・公開の設定が変わった                               |
+  | 409（`error` が `collection_running`） | ロックダウン済みで収集中。反映待ちには積まない。収集を止めてからやり直す（dry-run は使える） |
+  | 409（`error` が `collection_busy`）    | ロックダウン済みで、ほかの設定の変更か収集の開始・停止の途中。少し待ってやり直す             |
+  | 428                                    | 確認のヘッダが無い                                                                           |
+  | 500（`live_reconfigure_failed`）       | 保存はしたが、稼働中の設定に反映できなかった。応答に `ids` は無い                            |
+
+- ロックダウン済みの保存は、収集の停止を確定まで保持する。その間に来た収集の開始は、確定まで待ってから、取り込んだ構成で動く。未ロックダウンで受け付けた保存でも、その確定より先にロックダウンが確定したら、何も変えずに上の 409 で断る。
+- 保存済みのパスワードなどを持つ接続の `protocol` を変えるパッケージは、dry-run でも誤りにする（`plcConnection` の `protocol`）。先にその接続の設定で種類を変える。
+- 監査（`audit_log` の `config_package`、`import`）は 1 回の保存で 1 件。件数と、書けるようになったタグの数・経路だけを残し、設定の中身は残さない。
+
 ## 6. 変えた後の関門の順
 
 読取り・一覧・購読: 有効なキー（失効・トリップ・期限）→ （旧方式のキーだけ）今のスコープで読める → その経路の見え方にタグがある。

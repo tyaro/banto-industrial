@@ -90,6 +90,8 @@ pub(super) struct TestEnv {
     /// 失敗注入、`crate::hub` 参照）を endpoint 越しのテストから
     /// 呼ぶために持つ。
     pub(super) manager: Arc<CollectorManager>,
+    /// router が使っているものと同じ。
+    pub(super) controller: Arc<CollectionController>,
     /// router と同じ書込み監査(拒否の行は `write_pending` で書き出してから読む)。
     pub(super) write_audit: crate::write_audit::WriteAuditService,
     pub(super) _dir: tempfile::TempDir,
@@ -141,11 +143,19 @@ pub(super) async fn test_env_with_drivers(drivers: crate::broker_glue::HubDriver
 /// 別接続からの書き込みと競合させるテスト用（#528）: メモリ DB ではなく
 /// **ファイルの DB**（接続が複数開く）の上に [`test_env`] と同じ環境を組む。
 pub(super) async fn test_env_on_file_db(path: &std::path::Path) -> TestEnv {
+    test_env_on_file_db_with_lock(path, true).await
+}
+
+/// `locked_down: false` はローカル管理モードのまま返す。
+pub(super) async fn test_env_on_file_db_with_lock(
+    path: &std::path::Path,
+    locked_down: bool,
+) -> TestEnv {
     let pool = crate::db::init_db(path).await.expect("init_db");
     test_env_on_pool(
         pool,
         Arc::new(SystemClock),
-        true,
+        locked_down,
         crate::test_support::test_drivers(),
     )
     .await
@@ -246,14 +256,18 @@ async fn test_env_on_pool(
     }
 
     let local = local_admin.state();
-    let router = api_router(
+    // `api_router` と同じ組み立てで、controller だけをここで作って返す。
+    let controller = Arc::new(CollectionController::new(manager.clone()));
+    let router = api_router_with_controller_mode(
         users,
         audit,
         plc_connections,
         collection_groups,
         tags,
+        PendingChangesService::new(pool.clone()),
         api_keys.clone(),
         manager.clone(),
+        controller.clone(),
         auth,
         local_admin,
         tx,
@@ -261,6 +275,7 @@ async fn test_env_on_pool(
         write_audit.clone(),
         mqtt,
         grpc_server,
+        true,
         crate::profile_paths::DEFAULT_PROFILE_ID.to_string(),
     );
     TestEnv {
@@ -271,6 +286,7 @@ async fn test_env_on_pool(
         api_keys,
         pool,
         manager,
+        controller,
         write_audit,
         _dir: dir,
     }
