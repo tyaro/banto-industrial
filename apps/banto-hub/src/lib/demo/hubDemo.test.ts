@@ -656,6 +656,40 @@ describe('/api/tags/:id/write の模擬（#1280 PR2）', () => {
 		expect(registry.group(id)!.writable).toBe(true);
 	});
 
+	it('「以前の設定で読み取り専用」の印は、確認の値を付けて、一覧に出たタグだけ外せる', async () => {
+		const registry = new HubRegistry();
+		const tag = registry.tags.find((t) => t.dataType === 'u16')!;
+		tag.readOnlyMark = true;
+		const id = tag.collectionGroupId;
+		const view = () => registry.tagViews().find((t) => t.id === tag.id)!;
+		const path = '/api/collection-groups/:id/write-permission/clear-read-only';
+		const route = createHubRoutes(registry).find((r) => r.method === 'POST' && r.path === path)!;
+		const clear = (expected: string | null, tagIds: number[]) =>
+			route.handle({
+				method: 'POST',
+				url: new URL(`http://demo.test${path.replace(':id', String(id))}`),
+				params: { id: String(id) },
+				headers: new Headers(
+					expected === null ? {} : { 'X-Banto-Expected-Write-Permission': expected }
+				),
+				signal: new AbortController().signal,
+				text: async () => '',
+				json: async () => ({ tagIds }) as never
+			});
+		const { confirmation, readOnlyTags } = registry.writePermission(id);
+		expect(readOnlyTags).toEqual([{ id: tag.id, name: tag.name }]);
+		expect(view()).toMatchObject({ writable: false, notWritableReason: 'readOnlyMark' });
+		expect((await clear(null, [tag.id])).status).toBe(428);
+		expect((await clear('old', [tag.id])).status).toBe(409);
+		expect((await clear(confirmation, [])).status).toBe(422);
+		expect((await clear(confirmation, [tag.id, 9999])).status).toBe(422);
+		expect(view().readOnlyMark).toBe(true);
+		const saved = await (await clear(confirmation, [tag.id])).json();
+		expect(saved).toMatchObject({ writable: true, readOnlyTags: [] });
+		expect(view()).toMatchObject({ writable: true, notWritableReason: null });
+		expect(view().revision).toBe(tag.revision + 1);
+	});
+
 	it('書き込み不可のタグは理由を返し、書き込めるタグは ok で現在値に反映する', async () => {
 		const registry = new HubRegistry();
 		const routes = createHubRoutes(registry);

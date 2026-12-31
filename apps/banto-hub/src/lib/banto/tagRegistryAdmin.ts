@@ -31,6 +31,7 @@ import {
 	type RetainedDeletion
 } from './groupPublication';
 import type { GroupWritePermission } from './groupWritePermission';
+import type { NotWritableReason } from './tagWritePermission';
 import { CSRF_HEADER } from './setup';
 import { deferredDelete } from './deferredDelete.svelte';
 import {
@@ -458,6 +459,8 @@ export interface Tag {
 	writable: boolean;
 	/** 「以前の設定で読み取り専用」の印。真ならグループが許可していても書けない。 */
 	readOnlyMark: boolean;
+	/** 書けない理由。書けるなら（`writable` が真なら）`null`。 */
+	notWritableReason: NotWritableReason | null;
 	/** #1502 段 1a: 書込みの種類。`heartbeat` は書けるタグだけ（サーバーが 422）。 */
 	writeKind: TagWriteKind;
 	/** T6-2: tag species — see {@link TagKind}. */
@@ -1378,21 +1381,42 @@ export class WritePermissionNotAppliedError extends ProviderError {
 }
 
 /** `info` は確認に出した内容。その `confirmation` を付けて保存する。 */
-export function setGroupWritePermission(
+function changeWritePermission(
 	info: GroupWritePermission,
-	writable: boolean,
-	signal: AbortSignal
+	signal: AbortSignal,
+	request: { method: 'PUT' | 'POST'; path: string; body: unknown }
 ) {
 	return httpRequest<GroupWritePermission>(
-		'/api/collection-groups/' + info.groupId + '/write-permission',
+		'/api/collection-groups/' + info.groupId + '/write-permission' + request.path,
 		{
-			method: 'PUT',
-			body: { writable },
+			method: request.method,
+			body: request.body,
 			signal,
 			expectedWritePermission: info.confirmation,
 			mapErrorBody: mapWritePermissionError
 		}
 	);
+}
+
+export function setGroupWritePermission(
+	info: GroupWritePermission,
+	writable: boolean,
+	signal: AbortSignal
+) {
+	return changeWritePermission(info, signal, { method: 'PUT', path: '', body: { writable } });
+}
+
+/** 「以前の設定で読み取り専用」の印を外す。`tagIds` は `info.readOnlyTags` から選ぶ。 */
+export function clearReadOnlyMarks(
+	info: GroupWritePermission,
+	tagIds: number[],
+	signal: AbortSignal
+) {
+	return changeWritePermission(info, signal, {
+		method: 'POST',
+		path: '/clear-read-only',
+		body: { tagIds }
+	});
 }
 
 export function listRetainedDeletions(afterId: number, limit: number) {

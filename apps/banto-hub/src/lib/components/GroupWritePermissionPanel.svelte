@@ -4,16 +4,20 @@
 	import { ConfirmDialog } from '@banto/ui';
 	import { toastStore } from '#lib/toast.svelte.js';
 	import {
+		clearReadOnlyMarks,
 		getGroupWritePermission,
 		setGroupWritePermission,
 		WritePermissionNotAppliedError
 	} from '#lib/banto/tagRegistryAdmin.js';
 	import {
 		WRITE_PERMISSION_LABEL,
+		clearReadOnlyConfirm,
 		writePermissionConfirm,
 		writePermissionStateLabel,
-		type GroupWritePermission
+		type GroupWritePermission,
+		type PermissionTag
 	} from '#lib/banto/groupWritePermission.js';
+	import ReadOnlyTagsSection from './ReadOnlyTagsSection.svelte';
 	import './switchPanel.css';
 
 	let {
@@ -33,11 +37,13 @@
 	} = $props();
 	let info = $state<GroupWritePermission | null>(null);
 	let busy = $state(false);
+	/** 許可の切り替え（と設定し直し）か、印を外す操作。 */
+	type Change = { writable: boolean } | { clear: PermissionTag[] };
 	/**
-	 * 確認に出している内容と、設定する値。保存には `shown` の `confirmation` を使う
+	 * 確認に出している内容と、する変更。保存には `shown` の `confirmation` を使う
 	 * （読み直して入れ替えない）。
 	 */
-	let pending = $state<{ shown: GroupWritePermission; writable: boolean } | null>(null);
+	let pending = $state<{ shown: GroupWritePermission; change: Change } | null>(null);
 	let error = $state('');
 	/** 通信中・確認中に来た読み直し。終わった後に 1 回だけ行う。 */
 	let readQueued = false;
@@ -45,9 +51,13 @@
 	let notApplied = false;
 	const lifetime = new AbortController();
 	const { signal } = lifetime;
-	const confirm = $derived(
-		pending ? writePermissionConfirm(groupName, pending.shown, pending.writable) : null
-	);
+	const confirm = $derived.by(() => {
+		if (!pending) return null;
+		const { shown, change } = pending;
+		return 'clear' in change
+			? clearReadOnlyConfirm(groupName, shown, change.clear)
+			: writePermissionConfirm(groupName, shown, change.writable);
+	});
 	const blocked = $derived(!!info?.writable && info.heartbeatTags.length > 0);
 
 	function message(err: unknown, fallback: string): string {
@@ -101,8 +111,8 @@
 		requestRead();
 	}
 
-	/** 押したときに読み直してから、`decide` の返す値への確認を出す（`null` なら出さない）。 */
-	function ask(decide: (fresh: GroupWritePermission) => boolean | null) {
+	/** 押したときに読み直してから、`decide` の返す変更の確認を出す（`null` なら出さない）。 */
+	function ask(decide: (fresh: GroupWritePermission) => Change | null) {
 		if (!info || pending || !canWrite) return;
 		void run(async () => {
 			error = '';
@@ -110,8 +120,8 @@
 				const fresh = await getGroupWritePermission(groupId, signal);
 				info = fresh;
 				if (signal.aborted || !canWrite) return;
-				const writable = decide(fresh);
-				if (writable !== null) pending = { shown: fresh, writable };
+				const change = decide(fresh);
+				if (change) pending = { shown: fresh, change };
 			} catch (err) {
 				error = message(err, '書込みの許可を取得できませんでした');
 			}
@@ -125,15 +135,28 @@
 				error = '書込みの許可が変わりました。最新の状態を確認してください。';
 				return null;
 			}
-			return fresh.writable && fresh.heartbeatTags.length > 0 ? null : !fresh.writable;
+			if (fresh.writable && fresh.heartbeatTags.length > 0) return null;
+			return { writable: !fresh.writable };
 		});
 	}
 
 	/** 止まったグループを、保存されている値のまま設定し直す。 */
 	function askAgain() {
 		ask((fresh) => {
-			if (fresh.held) return fresh.writable;
+			if (fresh.held) return { writable: fresh.writable };
 			toastStore.push('info', '書込みの停止はすでに解除されています');
+			return null;
+		});
+	}
+
+	/** 選んだタグの印を外す。止まっている間は断られるので、先に設定し直してもらう。 */
+	function askClear(ids: number[]) {
+		const chosen = new Set(ids);
+		ask((fresh) => {
+			if (fresh.held) return null;
+			const clear = fresh.readOnlyTags.filter((t) => chosen.has(t.id));
+			if (clear.length === ids.length) return { clear };
+			error = '選んだタグの設定が変わりました。最新の状態を確認してください。';
 			return null;
 		});
 	}
@@ -145,19 +168,26 @@
 
 	async function confirmed() {
 		if (!pending) return;
-		const { shown, writable } = pending;
+		const { shown, change } = pending;
 		pending = null;
 		notApplied = false;
-		await run(() => save(shown, writable));
+		await run(() => save(shown, change));
 		// 止めている間は `held` の文を出すので、同じ意味のエラーを重ねない（解けた後に残さない）。
 		if (notApplied && info?.held) error = '';
 	}
 
-	async function save(shown: GroupWritePermission, writable: boolean) {
+	async function save(shown: GroupWritePermission, change: Change) {
 		if (!canWrite) return;
 		error = '';
 		try {
-			info = await setGroupWritePermission(shown, writable, signal);
+			info =
+				'clear' in change
+					? await clearReadOnlyMarks(
+							shown,
+							change.clear.map((t) => t.id),
+							signal
+						)
+					: await setGroupWritePermission(shown, change.writable, signal);
 			if (!signal.aborted) toastStore.push('success', '書込みの許可を保存しました');
 		} catch (err) {
 			error = message(err, '書込みの許可を保存できませんでした');
@@ -212,6 +242,14 @@
 				<span aria-hidden="true"></span>{writePermissionStateLabel(info.writable)}
 			</button>
 		</div>
+		{#if info.readOnlyTags.length > 0}
+			<ReadOnlyTagsSection
+				tags={info.readOnlyTags}
+				{canWrite}
+				disabled={busy || !!pending || info.held}
+				onclear={askClear}
+			/>
+		{/if}
 	{:else if busy}<p>読み込み中…</p>{/if}
 </section>
 

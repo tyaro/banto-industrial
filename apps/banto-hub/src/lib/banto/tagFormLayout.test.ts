@@ -12,7 +12,6 @@ import {
 	hasAnyFieldValue,
 	buildConfirmExternalName,
 	environmentLabel,
-	writePermissionLabel,
 	fieldErrorsFromList,
 	displayTagKind,
 	tagKindOptionLabel
@@ -144,46 +143,6 @@ describe('environmentLabel', () => {
 
 	it('false は実機', () => {
 		expect(environmentLabel(false)).toBe('実機');
-	});
-});
-
-describe('writePermissionLabel', () => {
-	it('computed は writable=true でも常に不許可（演算タグは書き込み不可）', () => {
-		expect(writePermissionLabel('computed', true)).toBe('不許可（演算タグは書き込み不可）');
-	});
-
-	it('computed は writable=false でも不許可（演算タグは書き込み不可）', () => {
-		expect(writePermissionLabel('computed', false)).toBe('不許可（演算タグは書き込み不可）');
-	});
-
-	it('plc かつ writable=true は許可', () => {
-		expect(writePermissionLabel('plc', true)).toBe('許可');
-	});
-
-	it('plc かつ writable=false は不許可', () => {
-		expect(writePermissionLabel('plc', false)).toBe('不許可');
-	});
-
-	it('internal かつ writable=true は許可', () => {
-		expect(writePermissionLabel('internal', true)).toBe('許可');
-	});
-
-	it('internal かつ writable=false は不許可', () => {
-		expect(writePermissionLabel('internal', false)).toBe('不許可');
-	});
-
-	it('S3: db は writable=true でも常に不許可（読み取り専用）', () => {
-		expect(writePermissionLabel('db', true)).toBe('不許可（db タグは読み取り専用）');
-	});
-
-	it('S3: db は writable=false でも不許可（読み取り専用）', () => {
-		expect(writePermissionLabel('db', false)).toBe('不許可（db タグは読み取り専用）');
-	});
-
-	it('未確認は「未確認」。計算・db は理由を優先する', () => {
-		expect(writePermissionLabel('plc', undefined)).toBe('未確認');
-		expect(writePermissionLabel('computed', undefined)).toBe('不許可（演算タグは書き込み不可）');
-		expect(writePermissionLabel('db', undefined)).toBe('不許可（db タグは読み取り専用）');
 	});
 });
 

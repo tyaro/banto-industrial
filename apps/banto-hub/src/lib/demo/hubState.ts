@@ -25,11 +25,12 @@ import {
 	type PublicationSettings
 } from '#lib/banto/groupPublication.js';
 import type { GroupWritePermission } from '#lib/banto/groupWritePermission.js';
+import { hasClearableMark, type NotWritableReason } from '#lib/banto/tagWritePermission.js';
 import { demoDrivers } from './hubDrivers';
 import { seedConnections, seedGroups, seedTags } from './hubSeed';
 
-/** 持つ形。書込みの可否は印（`readOnlyMark`）だけを持ち、`writable` は返すときに計算する。 */
-export type StoredTag = Omit<Tag, 'writable'>;
+/** 持つ形。書込みの可否は印（`readOnlyMark`）だけを持ち、`writable` と理由は返すときに計算する。 */
+export type StoredTag = Omit<Tag, 'writable' | 'notWritableReason'>;
 
 /** 本物と同じく、入力の `writable` は値（`null` を含む）によらず断る。 */
 function writableFieldErrors(input: TagInput): FieldError[] {
@@ -185,13 +186,7 @@ export class HubRegistry {
 			switchedTags: named(
 				tags.filter((t) => this.tagWritable(t) !== this.tagWritable(t, opposite))
 			),
-			readOnlyTags: named(
-				tags.filter(
-					(t) =>
-						t.readOnlyMark &&
-						this.tagWritable({ ...t, readOnlyMark: false }, { ...group, writable: true })
-				)
-			),
+			readOnlyTags: named(tags.map((t) => this.tagView(t)).filter(hasClearableMark)),
 			heartbeatTags: tags.filter((t) => t.writeKind === 'heartbeat').map((t) => t.name),
 			writeRoutes: (['rest', 'grpc', 'mcp'] as const).filter((route) => configured[route]),
 			// ヘッダに載せるので ASCII にする。
@@ -199,19 +194,40 @@ export class HubRegistry {
 		};
 	}
 
-	setWritePermission(id: number, body: unknown, expected: string): GroupWritePermission {
+	#confirmedPermission(id: number, expected: string): GroupWritePermission {
 		const current = this.writePermission(id);
+		if (expected === current.confirmation) return current;
+		throw new DemoConflictError(
+			'書込みの許可か、対象のタグ・公開の設定が変わりました。最新の内容を確認してからやり直してください。'
+		);
+	}
+
+	/** 「以前の設定で読み取り専用」の印を外す（本物の `clear_read_only`）。 */
+	clearReadOnly(id: number, body: unknown, expected: string): GroupWritePermission {
+		const current = this.#confirmedPermission(id, expected);
+		const tagIds = (body as { tagIds?: unknown } | null)?.tagIds;
+		const known = new Set(current.readOnlyTags.map((t) => t.id));
+		if (!Array.isArray(tagIds) || tagIds.length === 0 || !tagIds.every((t) => known.has(t))) {
+			throw new DemoValidationError([
+				{ field: 'tagIds', message: '「以前の設定で読み取り専用」のタグから選んでください' }
+			]);
+		}
+		this.#apply({
+			tags: this.tags.map((t) =>
+				tagIds.includes(t.id) ? { ...t, readOnlyMark: false, revision: t.revision + 1 } : t
+			)
+		});
+		return this.writePermission(id);
+	}
+
+	setWritePermission(id: number, body: unknown, expected: string): GroupWritePermission {
 		const writable = (body as { writable?: unknown } | null)?.writable;
 		if (typeof writable !== 'boolean' || Object.keys(body as object).length !== 1) {
 			throw new DemoValidationError([
 				{ field: 'writable', message: 'writable だけを指定してください' }
 			]);
 		}
-		if (expected !== current.confirmation) {
-			throw new DemoConflictError(
-				'書込みの許可か、対象のタグ・公開の設定が変わりました。最新の内容を確認してからやり直してください。'
-			);
-		}
+		const current = this.#confirmedPermission(id, expected);
 		if (current.writable === writable) return current;
 		if (!writable && current.heartbeatTags.length > 0) {
 			throw new DemoValidationError([
@@ -318,20 +334,33 @@ export class HubRegistry {
 		if (errors.length > 0) throw new DemoValidationError(errors);
 	}
 
-	/** 実効の可否（グループの許可・タグの印・書ける種類。本物の `write_permission.rs`）。 */
-	tagWritable(tag: StoredTag, group = this.group(tag.collectionGroupId)): boolean {
-		if (tag.readOnlyMark || !group?.writable) return false;
-		if (tag.tagKind === 'internal') return true;
-		if (tag.tagKind !== 'plc' || this.connection(group.plcConnectionId)?.protocol === 'push') {
-			return false;
+	/**
+	 * 書けない理由（本物の `write_permission.rs`。書けるなら `null`）。デモには書込みに対応
+	 * しないドライバが無いので、`driver` は返さない。
+	 */
+	#notWritableReason(tag: StoredTag, group: CollectionGroup | undefined): NotWritableReason | null {
+		if (!group) return 'unknown';
+		if (tag.tagKind !== 'internal') {
+			if (tag.tagKind !== 'plc' || this.connection(group.plcConnectionId)?.protocol === 'push') {
+				return 'kind';
+			}
+			const parsed = this.parseAddress(group.plcConnectionId, tag);
+			if (!parsed.ok) return 'unknown';
+			if (parsed.writableArea !== true) return 'address';
 		}
-		const parsed = this.parseAddress(group.plcConnectionId, tag);
-		return parsed.ok && parsed.writableArea === true;
+		if (!group.writable) return 'group';
+		return tag.readOnlyMark ? 'readOnlyMark' : null;
+	}
+
+	/** 実効の可否。 */
+	tagWritable(tag: StoredTag, group = this.group(tag.collectionGroupId)): boolean {
+		return this.#notWritableReason(tag, group) === null;
 	}
 
 	/** 管理の口が返す形（`writable` は実効の値）。 */
 	tagView(tag: StoredTag): Tag {
-		return { ...tag, writable: this.tagWritable(tag) };
+		const notWritableReason = this.#notWritableReason(tag, this.group(tag.collectionGroupId));
+		return { ...tag, writable: notWritableReason === null, notWritableReason };
 	}
 
 	tagViews(): Tag[] {

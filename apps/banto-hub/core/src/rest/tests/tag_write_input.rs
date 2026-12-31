@@ -6,13 +6,22 @@ use super::common::*;
 use axum::http::StatusCode;
 use serde_json::{json, Value};
 
-/// 表の 4 行。(名前, 番地, 許可するグループか, 印, 実効の可否)
-const CASES: [(&str, &str, bool, bool, bool); 4] = [
-    ("off", "40001", false, false, false),
-    ("marked", "40002", true, true, false),
-    ("input", "30001", true, false, false),
-    ("ok", "40003", true, false, true),
+/// 表の 4 行。(名前, 番地, 許可するグループか, 印, 書けない理由)
+const CASES: [(&str, &str, bool, bool, Option<&str>); 4] = [
+    ("off", "40001", false, false, Some("group")),
+    ("marked", "40002", true, true, Some("readOnlyMark")),
+    ("input", "30001", true, false, Some("address")),
+    ("ok", "40003", true, false, None),
 ];
+
+/// 応答の (実効の可否, 印, 書けない理由)。
+fn shown(tag: &Value) -> (&Value, &Value, &Value) {
+    (
+        &tag["writable"],
+        &tag["readOnlyMark"],
+        &tag["notWritableReason"],
+    )
+}
 
 struct Fixture {
     env: TestEnv,
@@ -96,11 +105,11 @@ async fn get(env: &TestEnv, path: &str) -> Value {
 fn assert_cases(tags: &Value, route: &str) {
     let tags = tags.as_array().unwrap();
     assert_eq!(tags.len(), CASES.len(), "{route}: {tags:?}");
-    for (tag, (name, _, _, mark, writable)) in tags.iter().zip(CASES) {
+    for (tag, (name, _, _, mark, reason)) in tags.iter().zip(CASES) {
         assert_eq!(tag["name"], name, "{route}");
         assert_eq!(
-            (&tag["writable"], &tag["readOnlyMark"]),
-            (&json!(writable), &json!(mark)),
+            shown(tag),
+            (&json!(reason.is_none()), &json!(mark), &json!(reason)),
             "{route}: {name}"
         );
     }
@@ -113,11 +122,11 @@ async fn every_tag_response_has_the_effective_writable_and_the_mark() {
     let env = &fx.env;
     let created = fx.create_cases().await;
     // 作成の応答: 印の無いタグ（印の付くタグの写しもこれと同じ）。
-    for (tag, (name, _, _, mark, writable)) in created.iter().zip(CASES) {
-        let writable = writable || mark;
+    for (tag, (name, _, _, mark, reason)) in created.iter().zip(CASES) {
+        let reason = reason.filter(|_| !mark);
         assert_eq!(
-            (&tag["writable"], &tag["readOnlyMark"]),
-            (&json!(writable), &json!(false)),
+            shown(tag),
+            (&json!(reason.is_none()), &json!(false), &json!(reason)),
             "create: {name}"
         );
     }
@@ -162,11 +171,7 @@ async fn every_tag_response_has_the_effective_writable_and_the_mark() {
         let url = format!("/api/tags/{}", stale["id"]);
         let (status, reply) = admin_put(&env.router, &url, &env.admin_token, body).await;
         assert_eq!(status, StatusCode::CONFLICT, "{reply}");
-        assert_eq!(
-            (&reply["tag"]["writable"], &reply["tag"]["readOnlyMark"]),
-            (&stale["writable"], &stale["readOnlyMark"]),
-            "409: {reply}"
-        );
+        assert_eq!(shown(&reply["tag"]), shown(&stale), "409: {reply}");
     }
 
     // 一括作成。印の付いたタグの写し（`marked2`）は、許可したグループの書ける番地なら書ける。

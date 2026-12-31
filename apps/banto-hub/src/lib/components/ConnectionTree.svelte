@@ -44,6 +44,7 @@
 		type CollectionGroup,
 		type Tag
 	} from '#lib/banto/tagRegistryAdmin.js';
+	import { isReadOnlyGroup } from '#lib/banto/tagWritePermission.js';
 
 	interface Props {
 		connections: PlcConnection[];
@@ -109,7 +110,9 @@
 
 	function groupAccessibleName(group: CollectionGroup): string {
 		const base = `${group.name} (${tagCountForGroup(group.id)}) ${formatPeriod(group.periodMs)}`;
-		return group.querySql !== null ? `${base} SQL` : base;
+		if (group.querySql !== null) return `${base} SQL`;
+		// 名前に続けて件数を読む形を保つため、見た目の並びと違って最後に付ける。
+		return isReadOnlyGroup(group) ? `${base} 読み取り専用` : base;
 	}
 
 	const nodes = $derived.by((): TreeNode<NodeData>[] => {
@@ -268,6 +271,10 @@
 	{:else if node.data?.kind === 'group'}
 		<span class="icon" aria-hidden="true">⏱</span>
 		<span class="label">{node.data.group.name}</span>
+		{#if isReadOnlyGroup(node.data.group)}
+			<!-- 幅が足りないと行の後ろから切れるので、件数・周期より前に置く。 -->
+			<span class="badge">読み取り専用</span>
+		{/if}
 		<span class="count">({tagCountForGroup(node.data.group.id)})</span>
 		<span class="period">{formatPeriod(node.data.group.periodMs)}</span>
 		{#if node.data.group.querySql !== null}

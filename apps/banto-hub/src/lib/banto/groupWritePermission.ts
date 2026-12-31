@@ -38,6 +38,13 @@ export function writePermissionStateLabel(writable: boolean): string {
 	return writable ? '許可' : '読み取り専用';
 }
 
+function routesLine(info: GroupWritePermission): string {
+	return info.writeRoutes.length === 0
+		? '書込みに使える公開中の経路はありません。'
+		: '書込みに使える公開中の経路: ' +
+				info.writeRoutes.map((route) => writeRouteLabels[route]).join('・');
+}
+
 const SHOWN_NAMES = 5;
 
 function nameList(tags: PermissionTag[]): string {
@@ -49,6 +56,13 @@ function nameList(tags: PermissionTag[]): string {
 	return rest > 0 ? shown + ' ほか ' + rest + ' 件' : shown;
 }
 
+export interface PermissionConfirm {
+	title: string;
+	message: string;
+	confirmLabel: string;
+	danger: boolean;
+}
+
 /**
  * 許可を `writable` にする前の確認の見出し・本文・ボタン。`info` は変える前の内容。
  * 今と同じ値なら、止まったグループ（`held`）の設定し直し。
@@ -57,7 +71,7 @@ export function writePermissionConfirm(
 	groupName: string,
 	info: GroupWritePermission,
 	writable: boolean
-): { title: string; message: string; confirmLabel: string; danger: boolean } {
+): PermissionConfirm {
 	const again = writable === info.writable;
 	if (again && !writable) {
 		return {
@@ -76,12 +90,7 @@ export function writePermissionConfirm(
 			: '「' + groupName + '」で' + change + ' ' + tags.length + ' 件\n' + nameList(tags)
 	];
 	if (writable) {
-		lines.push(
-			info.writeRoutes.length === 0
-				? '書込みに使える公開中の経路はありません。'
-				: '書込みに使える公開中の経路: ' +
-						info.writeRoutes.map((route) => writeRouteLabels[route]).join('・')
-		);
+		lines.push(routesLine(info));
 		if (info.readOnlyTags.length > 0) {
 			lines.push(
 				'「以前の設定で読み取り専用」のタグ ' +
@@ -99,5 +108,26 @@ export function writePermissionConfirm(
 		message: lines.join('\n\n'),
 		confirmLabel: again ? '再開する' : writable ? '許可する' : '読み取り専用にする',
 		danger: !writable
+	};
+}
+
+/** `tags`（`info.readOnlyTags` から選んだもの）の印を外す前の確認。 */
+export function clearReadOnlyConfirm(
+	groupName: string,
+	info: GroupWritePermission,
+	tags: PermissionTag[]
+): PermissionConfirm {
+	const change = info.writable ? '書けるようになるタグ' : 'グループの設定に合わせるタグ';
+	return {
+		title: 'グループの設定に合わせますか？',
+		message: [
+			'「' + groupName + '」で' + change + ' ' + tags.length + ' 件\n' + nameList(tags),
+			info.writable
+				? routesLine(info)
+				: '今は読み取り専用のままです。グループの書込みを許可すると、書けるようになります。',
+			'この操作は元に戻せません。'
+		].join('\n\n'),
+		confirmLabel: '合わせる',
+		danger: true
 	};
 }

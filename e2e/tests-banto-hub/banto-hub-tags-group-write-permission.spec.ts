@@ -251,7 +251,7 @@ test.describe.serial('banto-hub タグ登録: グループの書込みの許可'
 
 		await switchElsewhere(false);
 		await reloadButton().click();
-		await expect(confirmRow.locator('dd')).toHaveText('不許可');
+		await expect(confirmRow.locator('dd')).toHaveText('不許可（グループが読み取り専用）');
 		await switchElsewhere(true);
 		await reloadButton().click();
 		await expect(confirmRow.locator('dd')).toHaveText('許可');

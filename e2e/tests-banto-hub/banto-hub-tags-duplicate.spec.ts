@@ -291,15 +291,15 @@ test.describe.serial('banto-hub タグ複製 (T18-3a)', () => {
 		const permission = edit.locator('.confirm-panel dd').last();
 		const address = edit.getByLabel('アドレス');
 
-		await expect(permission).toHaveText('不許可');
+		await expect(permission).toHaveText('不許可（番地が読み取り専用）');
 		await address.fill('40001');
 		await expect(permission).toHaveText('許可');
 		await address.fill('30001');
-		await expect(permission).toHaveText('不許可');
+		await expect(permission).toHaveText('不許可（番地が読み取り専用）');
 		await address.fill('40001');
 		await expect(permission).toHaveText('許可');
 		await address.fill('30002');
-		await expect(permission).toHaveText('不許可');
+		await expect(permission).toHaveText('不許可（番地が読み取り専用）');
 		await address.fill('40001');
 		await expect(permission).toHaveText('許可');
 

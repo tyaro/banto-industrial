@@ -237,7 +237,9 @@ test('Hub /tags: 右ペインの「値を書き込む」欄が模擬の write-ta
 	await create.getByLabel('アドレス').fill('30100');
 	await expect(writeKind).toBeDisabled();
 	await expect(writeKind).toHaveValue('normal');
-	await expect(create.locator('.confirm-panel dd').last()).toHaveText('不許可');
+	await expect(create.locator('.confirm-panel dd').last()).toHaveText(
+		'不許可（番地が読み取り専用）'
+	);
 	await create.getByLabel('名前').fill('demo_ro');
 	await create.getByRole('button', { name: '保存して閉じる' }).click();
 	await page.getByPlaceholder('外部名・名前・アドレスで検索').fill('demo_ro');
