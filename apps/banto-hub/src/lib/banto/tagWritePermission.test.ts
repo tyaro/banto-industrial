@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { copyBecomesWritable, isNeverWritable, predictedWritable } from './tagWritePermission';
+import {
+	copyBecomesWritable,
+	isNeverWritable,
+	keepsSavedWritable,
+	predictedWritable
+} from './tagWritePermission';
+import type { Tag } from './tagRegistryAdmin';
 
 const PLC = { tagKind: 'plc', protocol: 'slmp' } as const;
 
@@ -21,11 +27,66 @@ describe('isNeverWritable', () => {
 
 describe('predictedWritable', () => {
 	it('グループの許可・印・種類の全部を満たすときだけ書ける', () => {
-		expect(predictedWritable({ writable: true }, false, PLC)).toBe(true);
+		const parsed = { ...PLC, writableArea: true };
+		expect(predictedWritable({ writable: true }, false, parsed)).toBe(true);
 		expect(predictedWritable({ writable: false }, false, PLC)).toBe(false);
 		expect(predictedWritable({ writable: true }, true, PLC)).toBe(false);
 		expect(predictedWritable({ writable: true }, false, { ...PLC, tagKind: 'db' })).toBe(false);
 		expect(predictedWritable(undefined, false, PLC)).toBe(false);
+	});
+
+	it('番地の解析が無い PLC タグは未確認。番地なしで決まるものは偽', () => {
+		const on = { writable: true };
+		expect(predictedWritable(on, false, PLC)).toBeUndefined();
+		expect(predictedWritable({ writable: false }, false, PLC)).toBe(false);
+		expect(predictedWritable(on, true, PLC)).toBe(false);
+		expect(predictedWritable(on, false, { ...PLC, driverWritable: false })).toBe(false);
+		expect(predictedWritable(on, false, { tagKind: 'plc', protocol: 'push' })).toBe(false);
+		expect(predictedWritable(on, false, { tagKind: 'computed', protocol: 'virtual' })).toBe(false);
+		expect(predictedWritable(on, false, { tagKind: 'internal', protocol: 'virtual' })).toBe(true);
+	});
+});
+
+describe('keepsSavedWritable', () => {
+	const saved = {
+		tagKind: 'plc',
+		collectionGroupId: 3,
+		address: '300001',
+		dataType: 'i16',
+		stringLength: null,
+		stringEncoding: 'utf8'
+	} as Tag;
+	const form = {
+		tagKind: 'plc',
+		collectionGroupId: '3',
+		address: '300001',
+		dataType: 'i16',
+		stringLength: '',
+		stringEncoding: 'utf8'
+	} as const;
+
+	it('可否に効く欄が同じなら真。文字列でない型の文字列長・文字コードは見ない', () => {
+		expect(keepsSavedWritable(form, saved)).toBe(true);
+		expect(
+			keepsSavedWritable({ ...form, stringLength: '8', stringEncoding: 'shift_jis' }, saved)
+		).toBe(true);
+	});
+
+	it('種類・グループ・番地・型が変われば偽', () => {
+		expect(keepsSavedWritable({ ...form, tagKind: 'internal' }, saved)).toBe(false);
+		expect(keepsSavedWritable({ ...form, collectionGroupId: '4' }, saved)).toBe(false);
+		expect(keepsSavedWritable({ ...form, address: '400001' }, saved)).toBe(false);
+		expect(keepsSavedWritable({ ...form, dataType: 'u16' }, saved)).toBe(false);
+	});
+
+	it('文字列の型では文字列長と文字コードも見る', () => {
+		const stringSaved = { ...saved, dataType: 'string', stringLength: 8 } as Tag;
+		const stringForm = { ...form, dataType: 'string', stringLength: '8' } as const;
+		expect(keepsSavedWritable(stringForm, stringSaved)).toBe(true);
+		expect(keepsSavedWritable({ ...stringForm, stringLength: '9' }, stringSaved)).toBe(false);
+		expect(keepsSavedWritable({ ...stringForm, stringEncoding: 'shift_jis' }, stringSaved)).toBe(
+			false
+		);
 	});
 });
 
@@ -36,6 +97,10 @@ describe('copyBecomesWritable', () => {
 	it('書けない元から書けるタグができるときだけ真', () => {
 		expect(copyBecomesWritable(off, on, PLC)).toBe(true);
 		expect(copyBecomesWritable(on, on, PLC)).toBe(false);
+	});
+
+	it('写しの可否が未確認でも真（安全側）', () => {
+		expect(copyBecomesWritable(off, on, { ...PLC, writableArea: undefined })).toBe(true);
 	});
 
 	it('新しいタグが書けないなら偽', () => {

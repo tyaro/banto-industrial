@@ -72,6 +72,7 @@ describe('tagFormToInput', () => {
 		const heartbeat = form({ writeKind: 'heartbeat' });
 		expect(tagFormToInput(heartbeat, { ...SLMP, writableArea: false }).writeKind).toBe('normal');
 		expect(tagFormToInput(heartbeat, { protocol: 'push' }).writeKind).toBe('normal');
+		expect(tagFormToInput(heartbeat, { ...SLMP, driverWritable: false }).writeKind).toBe('normal');
 		expect(tagFormToInput({ ...heartbeat, tagKind: 'computed' }, SLMP).writeKind).toBe('normal');
 		expect(tagFormToInput({ ...heartbeat, tagKind: 'db' }, SLMP).writeKind).toBe('normal');
 	});

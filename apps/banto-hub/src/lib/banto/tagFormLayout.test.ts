@@ -179,6 +179,12 @@ describe('writePermissionLabel', () => {
 	it('S3: db は writable=false でも不許可（読み取り専用）', () => {
 		expect(writePermissionLabel('db', false)).toBe('不許可（db タグは読み取り専用）');
 	});
+
+	it('未確認は「未確認」。計算・db は理由を優先する', () => {
+		expect(writePermissionLabel('plc', undefined)).toBe('未確認');
+		expect(writePermissionLabel('computed', undefined)).toBe('不許可（演算タグは書き込み不可）');
+		expect(writePermissionLabel('db', undefined)).toBe('不許可（db タグは読み取り専用）');
+	});
 });
 
 describe('fieldErrorsFromList', () => {

@@ -272,6 +272,7 @@
 	import {
 		copyBecomesWritable,
 		isNeverWritable,
+		keepsSavedWritable,
 		predictedWritable,
 		type TagWriteTraits
 	} from '#lib/banto/tagWritePermission.js';
@@ -528,10 +529,9 @@
 		return { ...form, collectionGroupId: groupName(Number(form.collectionGroupId)) };
 	}
 
-	/** フォームの値を API の本文にする。`writableArea` は {@link createWritableArea}（編集では渡さない）。 */
+	/** フォームの値を API の本文にする。`writableArea` は {@link formWritableArea}（編集では渡さない）。 */
 	function toInput(form: FormState, writableArea?: boolean): TagInput {
-		const protocol = connectionForGroupId(form.collectionGroupId)?.protocol;
-		return tagFormToInput(form, { protocol, writableArea });
+		return tagFormToInput(form, writeTraits(form.tagKind, form.collectionGroupId, writableArea));
 	}
 
 	/**
@@ -590,11 +590,13 @@
 		const group = groups.find((g) => String(g.id) === form.collectionGroupId);
 		return writePermissionLabel(
 			form.tagKind,
-			predictedWritable(
-				group,
-				tag?.readOnlyMark === true,
-				writeTraits(form.tagKind, form.collectionGroupId, writableArea)
-			)
+			tag && keepsSavedWritable(form, tag)
+				? tag.writable
+				: predictedWritable(
+						group,
+						tag?.readOnlyMark === true,
+						writeTraits(form.tagKind, form.collectionGroupId, writableArea)
+					)
 		);
 	}
 
@@ -985,46 +987,14 @@
 	let createGroupLocked = $state(false);
 
 	/**
-	 * R2b-2d: create Drawer のアドレスが書き込める領域か（`POST /api/tags/parse-addresses`）。
-	 * 読み取り専用と分かったタグで生存信号を選べなくするのに使う。`undefined` は判定できない
-	 * （未着・通信の失敗・解析できない・`plc` 以外・未入力）で、選択は止めずサーバーに任せる。
+	 * R2b-2d: 開いているフォーム（作成か編集）のアドレスが書き込める領域か
+	 * （`POST /api/tags/parse-addresses`）。`undefined` は判定できない（未着・通信の失敗・
+	 * 解析できない・`plc` 以外・未入力）で、選択は止めずサーバーに任せる。
+	 * 作成では生存信号の選択と確認の表示に、編集では確認の表示だけに使う。
 	 * 入力に追従して呼ぶので 300ms 待ち、古い応答は世代番号で捨てる。
 	 */
-	let createWritableArea = $state<boolean | undefined>(undefined);
-	let createWritableAreaSeq = 0;
-	// 数値の `$derived` にして、一覧の再読み込み（`groups`・`connections` の付け替え）で
-	// 下の effect が再実行されないようにする。
-	const createConnectionId = $derived(connectionForGroupId(createForm.collectionGroupId)?.id);
-
-	$effect(() => {
-		const seq = ++createWritableAreaSeq;
-		// 入力が変わったら、結果が届く前に古い値で決めない。
-		createWritableArea = undefined;
-		const address = createForm.address.trim();
-		const connectionId = createConnectionId;
-		if (drawerMode !== 'create' || createForm.tagKind !== 'plc') return;
-		if (address === '' || connectionId === undefined) return;
-		const isString = createForm.dataType === 'string';
-		const item: ParseAddressItem = {
-			tagKind: createForm.tagKind,
-			address,
-			dataType: createForm.dataType,
-			stringLength: isString ? parseOptionalNumber(createForm.stringLength) : undefined,
-			stringEncoding: isString ? createForm.stringEncoding : undefined
-		};
-		const timer = setTimeout(() => {
-			parseTagAddresses(connectionId, [item]).then(
-				([first]) => {
-					if (seq !== createWritableAreaSeq) return;
-					createWritableArea = first?.ok ? (first.writableArea ?? undefined) : undefined;
-				},
-				() => {
-					// 通信の失敗は判定できない（`undefined` のまま）。
-				}
-			);
-		}, 300);
-		return () => clearTimeout(timer);
-	});
+	let formWritableArea = $state<boolean | undefined>(undefined);
+	let formWritableAreaSeq = 0;
 
 	/**
 	 * T18-3a（docs/hub/banto-hub-t18-design.md「T18-3a タグ複製」、TAG-UX-D
@@ -1064,7 +1034,7 @@
 			becomesWritableByCopy(duplicateSource, {
 				collectionGroupId: createForm.collectionGroupId,
 				tagKind: createForm.tagKind,
-				writableArea: createWritableArea
+				writableArea: formWritableArea
 			})
 	);
 
@@ -1147,7 +1117,7 @@
 		createErrors = {};
 		resetCreateExprCheck();
 		try {
-			const created = await createTag(toInput(createForm, createWritableArea));
+			const created = await createTag(toInput(createForm, formWritableArea));
 			toastStore.push('success', '作成しました');
 			confirmCtaHref = tagsFocusHref({
 				groupId: created.collectionGroupId,
@@ -1203,6 +1173,52 @@
 	let editSourceTag = $state.raw<Tag | null>(null);
 	let editErrors: Record<string, string> = $state({});
 	let saving = $state(false);
+
+	// {@link formWritableArea} を解析する（`createForm`・`editForm` の宣言より後に置く）。
+	// 編集で可否に効く欄が保存済みのままなら、サーバーの値を出すので解析しない。
+	const areaForm = $derived(
+		drawerMode === 'create'
+			? createForm
+			: drawerMode === 'edit' && selected && !keepsSavedWritable(editForm, selected)
+				? editForm
+				: null
+	);
+	// 数値の `$derived` にして、一覧の再読み込み（`groups`・`connections` の付け替え）で
+	// 下の effect が再実行されないようにする。
+	const areaConnectionId = $derived(
+		areaForm ? connectionForGroupId(areaForm.collectionGroupId)?.id : undefined
+	);
+
+	$effect(() => {
+		const seq = ++formWritableAreaSeq;
+		// 入力が変わったら、結果が届く前に古い値で決めない。
+		formWritableArea = undefined;
+		const form = areaForm;
+		const connectionId = areaConnectionId;
+		if (!form || form.tagKind !== 'plc') return;
+		const address = form.address.trim();
+		if (address === '' || connectionId === undefined) return;
+		const isString = form.dataType === 'string';
+		const item: ParseAddressItem = {
+			tagKind: form.tagKind,
+			address,
+			dataType: form.dataType,
+			stringLength: isString ? parseOptionalNumber(form.stringLength) : undefined,
+			stringEncoding: isString ? form.stringEncoding : undefined
+		};
+		const timer = setTimeout(() => {
+			parseTagAddresses(connectionId, [item]).then(
+				([first]) => {
+					if (seq !== formWritableAreaSeq) return;
+					formWritableArea = first?.ok ? (first.writableArea ?? undefined) : undefined;
+				},
+				() => {
+					// 通信の失敗は判定できない（`undefined` のまま）。
+				}
+			);
+		}, 300);
+		return () => clearTimeout(timer);
+	});
 
 	/** #342 段階A: `createExprPreview`/`createExprController` の edit Drawer 版。 */
 	let editExprPreview: ExpressionCheckResult | null = $state(null);
@@ -1386,7 +1402,12 @@
 		let result: BatchTagsResult | null;
 		try {
 			result = await createTagsBatch(
-				[toInput(form, target === 'create' ? createWritableArea : undefined)],
+				[
+					toInput(
+						form,
+						target === 'create' && drawerMode === 'create' ? formWritableArea : undefined
+					)
+				],
 				true
 			);
 		} catch {
@@ -6077,6 +6098,7 @@
 	onDescribeClick: () => void,
 	exprCheck: ExpressionCheckFieldHandlers,
 	writableArea: boolean | undefined,
+	confirmArea: boolean | undefined,
 	savedTag?: Tag,
 	savedDbDataType?: TagDataType
 )}
@@ -6804,11 +6826,9 @@
 	</details>
 	{#if form.tagKind !== 'computed' && form.tagKind !== DB_TAG_KIND}
 		<!-- 計算・db のタグは書けないので、この欄自体を出さない。 -->
-		{@const neverWritable = isNeverWritable({
-			tagKind: form.tagKind,
-			protocol: connectionForGroupId(form.collectionGroupId)?.protocol,
-			writableArea
-		})}
+		{@const neverWritable = isNeverWritable(
+			writeTraits(form.tagKind, form.collectionGroupId, writableArea)
+		)}
 		<details class="detail-group" bind:open={detailOpen.write}>
 			<summary>書き込み安全設定</summary>
 			<div class="form-grid">
@@ -6864,7 +6884,7 @@
 			</div>
 			<div class="confirm-row">
 				<dt>書き込み許可</dt>
-				<dd>{confirmWriteLabel(form, savedTag, writableArea)}</dd>
+				<dd>{confirmWriteLabel(form, savedTag, confirmArea)}</dd>
 			</div>
 		</dl>
 	</div>
@@ -7219,6 +7239,8 @@
 			editExprFieldHandlers(),
 			// 保存済みのタグの番地は解析しない（生存信号を黙って通常に変えないため）。
 			undefined,
+			// 確認の表示だけは、番地などを変えたら解析した結果を使う。
+			formWritableArea,
 			selected ?? undefined,
 			editSourceTag?.tagKind === DB_TAG_KIND ? editSourceTag.dataType : undefined
 		)}
@@ -8660,7 +8682,8 @@
 			() => void runDescribeGroup(createForm.collectionGroupId, 'create'),
 			createExprFieldHandlers(),
 			// R2b-2d: 解析の API が返した「書き込める領域か」（`undefined` = 判定不能）。
-			createWritableArea
+			formWritableArea,
+			formWritableArea
 		)}
 		<div class="actions">
 			<!--

@@ -266,4 +266,48 @@ test.describe.serial('banto-hub タグ複製 (T18-3a)', () => {
 		await expect(create.getByTestId('tag-duplicate-becomes-writable')).toBeVisible();
 		expect(await saveAndReadWritable(create, name)).toBe(true);
 	});
+
+	test('5. 編集の「書き込み許可」は、変えた番地の解析の結果を出す', async () => {
+		const name = `${SOURCE_TAG_NAME}_edit`;
+		const tagRes = await page.request.post('/api/tags', {
+			headers: authedHeaders,
+			data: {
+				name,
+				collectionGroupId: groupId,
+				address: '30001',
+				dataType: 'i16',
+				decimals: 0,
+				enabled: true,
+				tagKind: 'plc'
+			}
+		});
+		expect(tagRes.ok()).toBe(true);
+		const id = ((await tagRes.json()) as TagResponse).id;
+
+		await page.goto('/tags');
+		await page.getByPlaceholder('名前・アドレスで検索').fill(name);
+		await page.getByRole('gridcell', { name, exact: true }).click();
+		const edit = page.getByRole('complementary', { name: `${name} を編集` });
+		const permission = edit.locator('.confirm-panel dd').last();
+		const address = edit.getByLabel('アドレス');
+
+		await expect(permission).toHaveText('不許可');
+		await address.fill('40001');
+		await expect(permission).toHaveText('許可');
+		await address.fill('30001');
+		await expect(permission).toHaveText('不許可');
+		await address.fill('40001');
+		await expect(permission).toHaveText('許可');
+		await address.fill('30002');
+		await expect(permission).toHaveText('不許可');
+		await address.fill('40001');
+		await expect(permission).toHaveText('許可');
+
+		await edit.getByRole('button', { name: '保存', exact: true }).click();
+		await expect(page.getByText('更新しました')).toBeVisible();
+		const saved = await page.request.get(`/api/tags/${id}`, { headers: authedHeaders });
+		expect(saved.ok()).toBe(true);
+		expect(((await saved.json()) as TagResponse).writable).toBe(true);
+		await expect(permission).toHaveText('許可');
+	});
 });
