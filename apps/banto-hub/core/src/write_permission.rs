@@ -21,9 +21,9 @@
 //! - ドライバのレジストリは起動の後に変わらないので、同じ行からは同じ答えになる。
 
 use banto_collect::RegistrySnapshot;
-use banto_core::BantoError;
+use banto_core::{BantoError, FilterOp, FilterState, ListParams, ListResult};
 use banto_driver_api::DriverRegistry;
-use banto_tags::{CollectionGroup, PlcConnection, Tag};
+use banto_tags::{CollectionGroup, PlcConnection, Tag, TagService};
 use serde::Serialize;
 use sqlx::{SqliteConnection, SqlitePool};
 use std::collections::{HashMap, HashSet};
@@ -128,25 +128,32 @@ pub(crate) fn tag_response(
         .expect("one tag in, one response out")
 }
 
-/// ID が `ids` のタグを、グループ・接続と同じ 1 つの読取り transaction で読んで応答にする。
-/// 順は `ids` のまま。無い ID は飛ばす。
-pub(crate) async fn read_tag_responses(
+/// `params` のタグの行を読み、同じ 1 つの読取り transaction でグループ・接続を読んで応答に
+/// する。行・件数・実効値が 1 つの世代にそろう。接続の秘密の行は読まない。
+pub(crate) async fn read_tag_list(
     pool: &SqlitePool,
     registry: &DriverRegistry,
-    ids: &[i64],
-) -> Result<Vec<TagResponse>, BantoError> {
+    params: ListParams,
+) -> Result<ListResult<TagResponse>, BantoError> {
+    read_tag_list_between(pool, registry, params, || async {}).await
+}
+
+/// [`read_tag_list`]。`between` はタグを読んだ後・グループと接続を読む前に待つ
+/// （試験がそこで書込みを commit する）。
+async fn read_tag_list_between<F, Fut>(
+    pool: &SqlitePool,
+    registry: &DriverRegistry,
+    params: ListParams,
+    between: F,
+) -> Result<ListResult<TagResponse>, BantoError>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
     let storage = |err: sqlx::Error| BantoError::Storage(err.to_string());
     let mut tx = pool.begin().await.map_err(storage)?;
-    let mut rows: HashMap<i64, Tag> = sqlx::query_as::<_, Tag>(
-        "SELECT * FROM tags WHERE id IN (SELECT value FROM json_each(?1))",
-    )
-    .bind(serde_json::to_string(ids).map_err(|err| BantoError::Other(err.to_string()))?)
-    .fetch_all(&mut *tx)
-    .await
-    .map_err(storage)?
-    .into_iter()
-    .map(|tag| (tag.id, tag))
-    .collect();
+    let listed = TagService::list_tx(&mut tx, params).await?;
+    between().await;
     let connections = sqlx::query_as::<_, PlcConnection>("SELECT * FROM plc_connections")
         .fetch_all(&mut *tx)
         .await
@@ -156,18 +163,29 @@ pub(crate) async fn read_tag_responses(
         .await
         .map_err(storage)?;
     tx.rollback().await.map_err(storage)?;
-    let tags = ids.iter().filter_map(|id| rows.remove(id)).collect();
-    Ok(tag_responses(registry, &connections, &groups, tags))
+    Ok(ListResult {
+        rows: tag_responses(registry, &connections, &groups, listed.rows),
+        total_count: listed.total_count,
+    })
 }
 
-/// [`read_tag_responses`] の 1 件版。無ければ `NotFound`。
+/// [`read_tag_list`] の 1 件版。無ければ `NotFound`。
 pub(crate) async fn read_tag_response(
     pool: &SqlitePool,
     registry: &DriverRegistry,
     id: i64,
 ) -> Result<TagResponse, BantoError> {
-    read_tag_responses(pool, registry, &[id])
+    let params = ListParams {
+        filters: vec![FilterState {
+            field: "id".into(),
+            op: FilterOp::Eq,
+            value: id.into(),
+        }],
+        ..ListParams::default()
+    };
+    read_tag_list(pool, registry, params)
         .await?
+        .rows
         .pop()
         .ok_or_else(|| BantoError::NotFound {
             resource: "tags".into(),

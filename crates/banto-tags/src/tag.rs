@@ -2410,7 +2410,23 @@ impl TagService {
         AddressRules::of(self.registry.as_ref())
     }
 
+    /// 行と件数は 1 つの読取り transaction（rollback）で読む。
     pub async fn list(&self, params: ListParams) -> Result<ListResult<Tag>, BantoError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(banto_storage::storage_error)?;
+        let listed = Self::list_tx(&mut tx, params).await?;
+        tx.rollback().await.map_err(banto_storage::storage_error)?;
+        Ok(listed)
+    }
+
+    /// [`Self::list`] を呼び手の接続で行う。行と件数の世代をそろえるには transaction を渡す。
+    pub async fn list_tx(
+        connection: &mut SqliteConnection,
+        params: ListParams,
+    ) -> Result<ListResult<Tag>, BantoError> {
         let columns = column_map();
 
         let mut rows_builder: QueryBuilder<Sqlite> =
@@ -2418,7 +2434,7 @@ impl TagService {
         banto_storage::list_query::sqlite::apply_list_params(&mut rows_builder, &columns, &params)?;
         let rows: Vec<Tag> = rows_builder
             .build_query_as::<Tag>()
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *connection)
             .await
             .map_err(banto_storage::storage_error)?;
 
@@ -2431,7 +2447,7 @@ impl TagService {
         )?;
         let total_count: i64 = count_builder
             .build_query_scalar()
-            .fetch_one(&self.pool)
+            .fetch_one(&mut *connection)
             .await
             .map_err(banto_storage::storage_error)?;
 

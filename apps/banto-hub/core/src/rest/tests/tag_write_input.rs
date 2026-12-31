@@ -128,6 +128,8 @@ async fn every_tag_response_has_the_effective_writable_and_the_mark() {
     assert_cases(&listed["rows"], "POST /api/tags/list");
     let package = get(env, "/api/config-package/registry").await;
     assert_cases(&package["tags"], "config-package");
+    // 中身も順も一覧（id 順）と同じ。
+    assert_eq!(get(env, "/api/tags").await, package["tags"]);
     // 印の判断は保存値のまま。
     assert_eq!(
         package["blockedReadOnlyTags"].as_array().unwrap().len(),
