@@ -27,13 +27,13 @@ describe('newlyWritableView', () => {
 			count: 3,
 			groups: [
 				{
-					id: 1,
+					id: '["line1","g1"]',
 					name: 'line1.g1',
 					tags: 'start、speed',
 					routes: '書込みに使える公開中の経路: REST・MCP'
 				},
 				{
-					id: 2,
+					id: '["line1","g2"]',
 					name: 'line1.g2',
 					tags: 'start',
 					routes: '書込みに使える公開中の経路: REST・MCP'
@@ -64,9 +64,18 @@ describe('newlyWritableView', () => {
 	it('グループが多ければ先頭だけ出し、開くと全部出す', () => {
 		const many = [1, 2, 3, 4, 5].map((id) => group(id));
 		const closed = newlyWritableView(many, false)!;
-		expect(closed.groups.map((g) => g.id)).toEqual([1, 2, 3]);
+		expect(closed.groups.map((g) => g.name)).toEqual(['line1.g1', 'line1.g2', 'line1.g3']);
 		expect(closed).toMatchObject({ hiddenGroups: 2, expandable: true });
 		expect(newlyWritableView(many, true)).toMatchObject({ hiddenGroups: 0, expandable: true });
+	});
+});
+
+describe('newlyWritableView: まだ ID の無いグループ（構成パッケージの取り込み）', () => {
+	it('複数あっても、名前に「.」があっても、キーが重ならない', () => {
+		const fresh = (connectionName: string, groupName: string) =>
+			group(0, { groupId: null, connectionName, groupName });
+		const view = newlyWritableView([fresh('a.b', 'c'), fresh('a', 'b.c'), fresh('a', 'd')], true)!;
+		expect(new Set(view.groups.map((g) => g.id)).size).toBe(3);
 	});
 });
 

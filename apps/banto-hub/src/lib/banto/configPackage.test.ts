@@ -9,7 +9,6 @@ import {
 	parseConfigPackage,
 	planByKey,
 	planByName,
-	resolvePushSettings,
 	serializeConfigPackage,
 	type ConfigPackage,
 	type ConfigPackagePushSettings
@@ -1271,16 +1270,15 @@ describe('configPackage: R2a-2e push 接続の settings（dbConnectionName）', 
 		expect(parseConfigPackage(serializeConfigPackage(pkg))).toEqual(pkg);
 	});
 
-	it('取り込み先の id に付け直す（resolvePushSettings）。名前を引けなければ null', () => {
-		const pkg = makePushPackage();
-		const settings = pushSettingsOf(pkg, 'Bridge1');
-		const resolved = resolvePushSettings(settings, (name) => (name === 'pg-a' ? 77 : undefined));
-		expect(resolved?.bridge?.db_connection_id).toBe(77);
-		expect(resolved?.stale_timeout_ms).toBe(5000);
-		expect(resolved?.bridge?.queries).toEqual(settings.bridge!.queries);
-		expect(resolvePushSettings(settings, () => undefined)).toBeNull();
-		// ブリッジの無い settings は名前を引かない。
-		expect(resolvePushSettings({}, () => undefined)).toEqual({});
+	it('接続・グループ・タグの名前の前後の空白は、参照も含めて除く（サーバーの保存と同じ）', () => {
+		const raw = JSON.parse(serializeConfigPackage(makePushPackage())) as ConfigPackage;
+		const pad = (name: string) => ` ${name} `;
+		for (const c of raw.plcConnections) {
+			c.name = pad(c.name);
+			const bridge = (c.settings as ConfigPackagePushSettings).bridge;
+			if (bridge) bridge.dbConnectionName = pad(bridge.dbConnectionName);
+		}
+		expect(parseConfigPackage(JSON.stringify(raw))).toEqual(makePushPackage());
 	});
 
 	it('export の時点でブリッジの読む接続を引けなければ断る（壊れた参照を書き出さない）', () => {

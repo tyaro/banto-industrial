@@ -1,22 +1,10 @@
 /**
- * 監査③（2026-08-12）是正のユニットテスト: `applyConfigPackage`
- * （`configPackageAdmin.ts`）が、import ループ中に
- * `QueuedWhileRunningError`（収集稼働中に mutating エンドポイントが 202
- * queued を返した場合 - `tagRegistryAdmin.ts` 参照）を検知したとき、
- * 未解決の warning を積んで続行する（旧・サイレントスキップ）のではなく
- * `ConfigPackageImportAbortedError` で reject して import 全体を中断した
- * ことを呼び出し元に伝えることを固定する。
+ * 構成パッケージの書き出し・確認・取り込み（`configPackageAdmin.ts`）。
  *
- * `./tagRegistryAdmin`/`./grpcSettingsAdmin`/`./mqttSettingsAdmin` を
- * `vi.mock` で丸ごと差し替え、実 HTTP も `@banto/admin-core`（Svelte rune
- * 依存で最小 vitest 構成では読み込めない - `tagRegistryAdmin.test.ts` の
- * doc comment参照）も一切経由しない。`configPackageAdmin.ts` は
- * `isQueuedWhileRunningError` を `./tagRegistryAdmin` から import して自ら
- * 呼ぶため、モックの `isQueuedWhileRunningError` はモックの
- * `QueuedWhileRunningError` インスタンスだけを判別できれば十分
- * （このテストが検証したいのは `configPackageAdmin.ts` 自身の
- * catch/変換ロジックであって、`tagRegistryAdmin.ts` の型ガード実装その
- * ものは `tagRegistryAdmin.test.ts` 側で別途固定済み）。
+ * API のクライアントは `vi.mock` で丸ごと差し替え、実 HTTP も `@banto/admin-core`（Svelte rune
+ * 依存で最小 vitest 構成では読み込めない - `tagRegistryAdmin.test.ts` の doc comment参照）も
+ * 経由しない。接続・グループ・タグは 1 回の要求でまとめて送るので、送った本文を見る。名前から ID を
+ * 引いて保存するのはサーバーの仕事で、`core/src/rest/tests/config_package_import.rs` が確かめる。
  */
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import type { ConfigPackage } from './configPackage';
@@ -24,25 +12,7 @@ import { buildConfigPackage, parseConfigPackage, serializeConfigPackage } from '
 import type { BlockedReadOnlyTag, CollectionGroup, PlcConnection, Tag } from './tagRegistryAdmin';
 import { FAKE_SECRET_DRIVER, TEST_DRIVERS } from './configPackageTestDrivers';
 
-// `vi.mock` ファクトリはファイル先頭に hoist されるため、参照するクラスは
-// `vi.hoisted` で一緒に巻き上げる必要がある（通常の top-level const/class
-// 宣言だと TDZ で `Cannot access before initialization` になる）。
-const { MockQueuedWhileRunningError, isMockQueuedWhileRunningError } = vi.hoisted(() => {
-	class MockQueuedWhileRunningError extends Error {
-		constructor(message: string) {
-			super(message);
-			this.name = 'QueuedWhileRunningError';
-		}
-	}
-	function isMockQueuedWhileRunningError(error: unknown): error is MockQueuedWhileRunningError {
-		return error instanceof MockQueuedWhileRunningError;
-	}
-	return { MockQueuedWhileRunningError, isMockQueuedWhileRunningError };
-});
-
 vi.mock('./tagRegistryAdmin', () => ({
-	QueuedWhileRunningError: MockQueuedWhileRunningError,
-	isQueuedWhileRunningError: isMockQueuedWhileRunningError,
 	isVirtualConnection: (c: { protocol: string }) => c.protocol === 'virtual',
 	// 版 3: 本物と同じ判定（`configPackageAdmin.ts` がパスワードの状態を見るのに使う）。
 	isSecretStateWire: (value: unknown) =>
@@ -51,16 +21,11 @@ vi.mock('./tagRegistryAdmin', () => ({
 		Object.keys(value).length === 1 &&
 		Object.hasOwn(value, '$secret'),
 	getConfigPackageRegistry: vi.fn(),
+	importConfigPackageRegistry: vi.fn(),
 	listDrivers: vi.fn(),
 	listPlcConnections: vi.fn(),
-	createPlcConnection: vi.fn(),
-	updatePlcConnection: vi.fn(),
 	listCollectionGroups: vi.fn(),
-	createCollectionGroup: vi.fn(),
-	updateCollectionGroup: vi.fn(),
-	listTags: vi.fn(),
-	createTag: vi.fn(),
-	updateTag: vi.fn()
+	listTags: vi.fn()
 }));
 
 vi.mock('./grpcSettingsAdmin', () => ({
@@ -85,16 +50,11 @@ vi.mock('./sinkGroupsAdmin', () => ({
 
 import {
 	getConfigPackageRegistry,
+	importConfigPackageRegistry,
 	listDrivers,
 	listPlcConnections,
-	createPlcConnection,
-	updatePlcConnection,
 	listCollectionGroups,
-	createCollectionGroup,
-	updateCollectionGroup,
-	listTags,
-	createTag,
-	updateTag
+	listTags
 } from './tagRegistryAdmin';
 import { getGrpcSettings, saveGrpcSettings } from './grpcSettingsAdmin';
 import { getMqttSettings, saveMqttSettings } from './mqttSettingsAdmin';
@@ -104,12 +64,16 @@ import { listDbResources, saveDbResource, type DbResource } from './dbResourcesA
 import {
 	applyConfigPackage,
 	inspectConfigPackage,
-	isConfigPackageImportAbortedError,
-	ConfigPackageImportAbortedError,
+	ConfigPackageImportError,
 	configPackageExportFilename,
-	connectionImportOrder,
 	loadConfigPackage
 } from './configPackageAdmin';
+import {
+	ConfigPackageRegistryError,
+	type ConfigPackageItemError,
+	type ConfigPackageRegistryInput,
+	type ConfigPackageRegistryResult
+} from './configPackageRegistry';
 
 const pkg: ConfigPackage = {
 	schemaVersion: 4,
@@ -231,20 +195,85 @@ function registryTag(id: number, name: string, collectionGroupId: number): Tag {
 	};
 }
 
+/** 保存で付く ID。接続は名前、タグは「接続/グループ/タグ」。無ければ 900 から順に付ける。 */
+let savedIds: Record<string, number>;
+
+/** 全部を受け付ける Hub の応答。 */
+function accepted(input: ConfigPackageRegistryInput, dryRun: boolean): ConfigPackageRegistryResult {
+	let next = 900;
+	const id = (key: string) => savedIds[key] ?? next++;
+	const count = (items: unknown[]) => ({ created: items.length, updated: 0 });
+	const groups = new Map<string, NonNullable<typeof ids>['collectionGroups'][number]>();
+	const ids: ConfigPackageRegistryResult['ids'] = {
+		plcConnections: Object.fromEntries(input.plcConnections.map((c) => [c.name, id(c.name)])),
+		collectionGroups: []
+	};
+	for (const tag of input.tags) {
+		const key = `${tag.plcConnectionName}/${tag.collectionGroupName}`;
+		const group = groups.get(key) ?? {
+			plcConnectionName: tag.plcConnectionName,
+			name: tag.collectionGroupName,
+			id: id(key),
+			tags: {}
+		};
+		group.tags[tag.name] = id(`${key}/${tag.name}`);
+		groups.set(key, group);
+	}
+	ids.collectionGroups = [...groups.values()];
+	return {
+		ok: true,
+		dryRun,
+		counts: {
+			plcConnections: count(input.plcConnections),
+			collectionGroups: count(input.collectionGroups),
+			tags: count(input.tags)
+		},
+		errors: [],
+		...(dryRun ? { newlyWritable: { confirmation: 'shown', groups: [] } } : { ids })
+	};
+}
+
+function refused(errors: ConfigPackageItemError[], dryRun: boolean): ConfigPackageRegistryResult {
+	const none = { created: 0, updated: 0 };
+	return {
+		ok: false,
+		dryRun,
+		counts: { plcConnections: none, collectionGroups: none, tags: none },
+		errors
+	};
+}
+
+/** 画面と同じ流れ（確認してから、その結果で取り込む）。 */
+const apply = async (target: ConfigPackage) =>
+	applyConfigPackage(target, (await inspectConfigPackage(target)).checked!);
+/** 確認を通さずに取り込む。取り込みの側の検査と、保存の失敗を見る。 */
+const applyOnly = (target: ConfigPackage, confirmation = 'shown') => {
+	const { plcConnections, collectionGroups, tags } = target;
+	const input = { plcConnections, collectionGroups, tags };
+	return applyConfigPackage(target, { input, warnings: [], confirmation });
+};
+const bodies = (dryRun: boolean) =>
+	vi
+		.mocked(importConfigPackageRegistry)
+		.mock.calls.filter((call) => (call[1] as boolean) === dryRun)
+		.map(([body]) => body);
+/** 最後に保存で送った本文。 */
+const sent = () => bodies(false).at(-1)!;
+
 beforeEach(() => {
+	savedIds = {};
+	vi.mocked(importConfigPackageRegistry)
+		.mockReset()
+		.mockImplementation(async (input: ConfigPackageRegistryInput, dryRun: boolean) =>
+			accepted(input, dryRun)
+		);
 	vi.mocked(getConfigPackageRegistry).mockReset();
 	vi.mocked(listDbResources).mockReset().mockResolvedValue([]);
 	vi.mocked(saveDbResource).mockReset();
 	vi.mocked(listDrivers).mockReset().mockResolvedValue(TEST_DRIVERS);
 	vi.mocked(listPlcConnections).mockReset().mockResolvedValue([]);
-	vi.mocked(createPlcConnection).mockReset();
-	vi.mocked(updatePlcConnection).mockReset();
 	vi.mocked(listCollectionGroups).mockReset().mockResolvedValue([]);
-	vi.mocked(createCollectionGroup).mockReset();
-	vi.mocked(updateCollectionGroup).mockReset();
 	vi.mocked(listTags).mockReset().mockResolvedValue([]);
-	vi.mocked(createTag).mockReset();
-	vi.mocked(updateTag).mockReset();
 	vi.mocked(listSinkGroups).mockReset().mockResolvedValue([]);
 	vi.mocked(createSinkGroup).mockReset();
 	vi.mocked(updateSinkGroup).mockReset();
@@ -260,67 +289,204 @@ beforeEach(() => {
 		.mockResolvedValue({ ...currentMqtt, username: null });
 });
 
-describe('applyConfigPackage: 収集稼働中の QueuedWhileRunningError を検知した場合', () => {
-	it('createPlcConnection が QueuedWhileRunningError を投げたら ConfigPackageImportAbortedError で reject する（summary を resolve しない）', async () => {
-		vi.mocked(createPlcConnection).mockRejectedValue(
-			new MockQueuedWhileRunningError('収集稼働中のためキュー投入されました')
-		);
+const TAG_ERROR: ConfigPackageItemError = {
+	kind: 'tag',
+	index: 0,
+	plcConnectionName: 'plc1',
+	collectionGroupName: 'group1',
+	tagName: 'tag1',
+	fieldErrors: [{ field: 'address', message: '読めません' }]
+};
 
-		await expect(applyConfigPackage(pkg)).rejects.toSatisfy((err: unknown) => {
-			expect(isConfigPackageImportAbortedError(err)).toBe(true);
-			expect(err).toBeInstanceOf(ConfigPackageImportAbortedError);
-			expect((err as Error).message).toBe(
-				'収集が稼働中のため構成パッケージの取り込みを中断しました。収集を停止してから再実行してください。'
-			);
-			return true;
+describe('inspectConfigPackage: まとめて検査する dry run', () => {
+	it('送る本文は接続・グループ・タグだけで、件数・書けるようになるタグ・確認の値を返す', async () => {
+		const newlyWritable = {
+			confirmation: 'abc',
+			groups: [
+				{
+					groupId: null,
+					connectionName: 'plc1',
+					groupName: 'group1',
+					tags: ['tag1'],
+					writeRoutes: []
+				}
+			]
+		};
+		vi.mocked(importConfigPackageRegistry).mockImplementation(async (input, dryRun) => ({
+			...accepted(input, dryRun),
+			counts: {
+				plcConnections: { created: 0, updated: 1 },
+				collectionGroups: { created: 1, updated: 0 },
+				tags: { created: 1, updated: 2 }
+			},
+			newlyWritable
+		}));
+		const inspection = await inspectConfigPackage(pkg);
+		const { plcConnections, collectionGroups, tags } = pkg;
+		expect(bodies(true)).toEqual([{ plcConnections, collectionGroups, tags }]);
+		expect(bodies(false)).toEqual([]);
+		expect(inspection.newlyWritable).toEqual(newlyWritable);
+		expect(inspection.errors).toEqual([]);
+		expect(inspection.counts).toMatchObject({
+			plcConnections: { create: 0, update: 1 },
+			tags: { create: 1, update: 2 }
 		});
 	});
 
-	it('updateCollectionGroup が QueuedWhileRunningError を投げても同様に中断する（ループ中どこで起きても検知する）', async () => {
+	it('項目の誤りを返し、件数はファイルと今の設定から数える', async () => {
+		vi.mocked(importConfigPackageRegistry).mockResolvedValue(refused([TAG_ERROR], true));
+		const inspection = await inspectConfigPackage(pkg);
+		expect(inspection.errors).toEqual([TAG_ERROR]);
+		expect(inspection.newlyWritable).toBeUndefined();
+		expect(inspection.counts.tags).toEqual({ create: 1, update: 0 });
+	});
+
+	it('確認の値が無い応答では、確認できたことにしない', async () => {
+		vi.mocked(importConfigPackageRegistry).mockImplementation(async (input) => ({
+			...accepted(input, true),
+			newlyWritable: undefined
+		}));
+		await expect(inspectConfigPackage(pkg)).rejects.toThrow('確認の内容を取得できませんでした');
+	});
+
+	it('dry run の失敗はそのまま返す（確認できたことにしない）', async () => {
+		vi.mocked(importConfigPackageRegistry).mockRejectedValue(
+			new ConfigPackageRegistryError('refused', '大きすぎます')
+		);
+		await expect(inspectConfigPackage(pkg)).rejects.toThrow('大きすぎます');
+	});
+
+	it('仮想の接続は警告にして除き、その下のグループとタグは送る', async () => {
 		vi.mocked(listPlcConnections).mockResolvedValue([
-			{
-				id: 1,
-				name: 'plc1',
-				protocol: 'modbus-tcp',
-				enabled: true,
-				simulation: false,
-				settings: { host: '192.168.11.200', port: 502, unit_id: 1, word_order: 'low_high' }
-			}
+			{ ...plcConnection(1, 'calc'), protocol: 'virtual', settings: {} }
 		]);
-		vi.mocked(updatePlcConnection).mockResolvedValue({
-			id: 1,
-			name: 'plc1',
-			protocol: 'modbus-tcp',
-			enabled: true,
-			simulation: false,
-			settings: { host: '192.168.11.200', port: 502, unit_id: 1, word_order: 'low_high' }
-		});
-		vi.mocked(listCollectionGroups).mockResolvedValue([
-			{
-				id: 1,
-				name: 'group1',
-				plcConnectionId: 1,
-				periodMs: 500,
-				enabled: true,
-				writable: true,
-				querySql: null
-			}
-		]);
-		vi.mocked(updateCollectionGroup).mockRejectedValue(
-			new MockQueuedWhileRunningError('収集稼働中のためキュー投入されました')
-		);
-
-		await expect(applyConfigPackage(pkg)).rejects.toSatisfy((err: unknown) => {
-			expect(isConfigPackageImportAbortedError(err)).toBe(true);
-			return true;
-		});
+		const calc = { plcConnectionName: 'calc', collectionGroupName: 'group1' };
+		const virtual: ConfigPackage = {
+			...pkg,
+			plcConnections: [{ ...pkg.plcConnections[0], name: 'calc', protocol: 'virtual' }],
+			collectionGroups: [{ ...pkg.collectionGroups[0], plcConnectionName: 'calc' }],
+			tags: [{ ...pkg.tags[0], ...calc, tagKind: 'computed', address: '', expression: '1' }]
+		};
+		const warning = "virtual connection 'calc' は構成パッケージに含めません";
+		expect((await inspectConfigPackage(virtual)).warnings).toEqual([warning]);
+		expect((await apply(virtual)).warnings).toEqual([warning]);
+		for (const body of [...bodies(true), ...bodies(false)]) {
+			expect(body.plcConnections).toEqual([]);
+			expect(body.collectionGroups).toEqual(virtual.collectionGroups);
+			expect(body.tags).toEqual(virtual.tags);
+		}
 	});
 
-	it('QueuedWhileRunningError 以外のエラーはそのまま素通しする（無関係なエラーを誤って ConfigPackageImportAbortedError に変換しない）', async () => {
-		const boom = new Error('boom');
-		vi.mocked(createPlcConnection).mockRejectedValue(boom);
+	it('接続を解決できないグループとそのタグは、警告にして除く', async () => {
+		const lost: ConfigPackage = {
+			...pkg,
+			collectionGroups: [
+				...pkg.collectionGroups,
+				{ ...pkg.collectionGroups[0], plcConnectionName: 'none' }
+			],
+			tags: [...pkg.tags, { ...pkg.tags[0], plcConnectionName: 'none' }]
+		};
+		const warnings = [
+			"collection group 'group1' の接続 'none' を解決できませんでした",
+			"tag 'tag1' の接続 'none' のグループ 'group1' を解決できませんでした"
+		];
+		expect((await inspectConfigPackage(lost)).warnings).toEqual(warnings);
+		expect((await apply(lost)).warnings).toEqual(warnings);
+		expect(sent().collectionGroups).toEqual(pkg.collectionGroups);
+		expect(sent().tags).toEqual(pkg.tags);
+	});
+});
 
-		await expect(applyConfigPackage(pkg)).rejects.toBe(boom);
+describe('applyConfigPackage: 確かめた本文をそのまま送る', () => {
+	const group = (plcConnectionName: string) => ({ ...pkg.collectionGroups[0], plcConnectionName });
+	// `elsewhere` はパッケージに無く、今ある接続でだけ解決できる。
+	const target: ConfigPackage = {
+		...pkg,
+		collectionGroups: [...pkg.collectionGroups, group('elsewhere')]
+	};
+	const elsewhere = [plcConnection(7, 'elsewhere')];
+
+	it.each([
+		['増えた', [], elsewhere],
+		['消えた', elsewhere, []]
+	])('確認の後に接続が%s', async (_, before, after) => {
+		vi.mocked(listPlcConnections).mockResolvedValue(before);
+		const inspection = await inspectConfigPackage(target);
+		vi.mocked(listPlcConnections).mockResolvedValue(after);
+		const summary = await applyConfigPackage(target, inspection.checked!);
+		expect(sent()).toEqual(bodies(true)[0]);
+		expect(sent().collectionGroups).toHaveLength(before.length + 1);
+		expect(summary.warnings).toEqual(inspection.warnings);
+	});
+
+	it('誤りがある確認からは取り込めない', async () => {
+		vi.mocked(importConfigPackageRegistry).mockResolvedValue(refused([TAG_ERROR], true));
+		expect((await inspectConfigPackage(pkg)).checked).toBeUndefined();
+	});
+});
+
+describe('applyConfigPackage: 保存の失敗', () => {
+	const failure = async (target: ConfigPackage = pkg): Promise<ConfigPackageImportError> => {
+		const err = await applyOnly(target).catch((e: unknown) => e);
+		expect(err).toBeInstanceOf(ConfigPackageImportError);
+		return err as ConfigPackageImportError;
+	};
+	const nothingAfter = () => {
+		expect(saveDbResource).not.toHaveBeenCalled();
+		expect(createSinkGroup).not.toHaveBeenCalled();
+		expect(saveMqttSettings).not.toHaveBeenCalled();
+		expect(saveGrpcSettings).not.toHaveBeenCalled();
+	};
+	const NOT_SAVED = '続き（DB 定義・sink group・MQTT・gRPC）は保存していません';
+
+	it('見せた確認の値を付けて 1 回だけ保存する', async () => {
+		await applyOnly(pkg, 'abc');
+		expect(vi.mocked(importConfigPackageRegistry).mock.calls).toEqual([
+			[expect.anything(), false, 'abc']
+		]);
+	});
+
+	it.each([
+		['changed', '確認の後に設定が変わった', true],
+		['refused', 'サーバーの文', false],
+		['savedNotApplied', NOT_SAVED, true]
+	] as const)('%s: 続きを保存せずに伝える', async (reason, message, recheck) => {
+		vi.mocked(importConfigPackageRegistry).mockRejectedValue(
+			new ConfigPackageRegistryError(reason, 'サーバーの文')
+		);
+		const err = await failure();
+		expect(err.message).toContain(message);
+		expect(err.recheck).toBe(recheck);
+		nothingAfter();
+	});
+
+	it('ほかの失敗（通信など）は、保存されたか分からないと伝える', async () => {
+		const cause = new Error('切れました');
+		vi.mocked(importConfigPackageRegistry).mockRejectedValue(cause);
+		const err = await failure();
+		expect(err.message).toContain('保存できたかどうか分かりません');
+		expect(err.message).toContain(NOT_SAVED);
+		expect(err).toMatchObject({ recheck: true, cause });
+		nothingAfter();
+	});
+
+	it('項目の誤りは一覧で返す', async () => {
+		vi.mocked(importConfigPackageRegistry).mockResolvedValue(refused([TAG_ERROR], false));
+		const err = await failure();
+		expect(err.message).toContain('何も保存していません');
+		expect(err).toMatchObject({ recheck: false, errors: [TAG_ERROR] });
+		nothingAfter();
+	});
+
+	it('MQTT・gRPC で失敗したら、取り込み済みのものと止まった所を伝え、その先を保存しない', async () => {
+		const cause = new Error('だめ');
+		vi.mocked(saveMqttSettings).mockRejectedValueOnce(cause);
+		const mqtt = await failure();
+		expect(mqtt.message).toMatch(/接続・グループ・タグは取り込みましたが、MQTT の設定の保存に失敗/);
+		expect(mqtt).toMatchObject({ recheck: true, cause });
+		expect(saveGrpcSettings).not.toHaveBeenCalled();
+		vi.mocked(saveGrpcSettings).mockRejectedValueOnce(cause);
+		expect((await failure()).message).toContain('gRPC の設定の保存に失敗');
 	});
 });
 
@@ -392,26 +558,22 @@ describe('loadConfigPackage: 1 回で読んだ設定だけから書き出す', (
 });
 
 describe('applyConfigPackage: タグの writable は送らない', () => {
-	it('作成でも更新でも writable を載せない（今あるタグの印は保たれる）', async () => {
-		vi.mocked(listPlcConnections).mockResolvedValue([plcConnection(1, 'plc1')]);
-		vi.mocked(listCollectionGroups).mockResolvedValue([collectionGroup(1, 'group1', 1)]);
-		vi.mocked(updatePlcConnection).mockImplementation(async (id, input) =>
-			plcConnection(id, input.name)
-		);
-		vi.mocked(updateCollectionGroup).mockImplementation(async (id, input) =>
-			collectionGroup(id, input.name, input.plcConnectionId)
-		);
-		vi.mocked(createTag).mockImplementation(async (input) =>
-			registryTag(8, input.name, input.collectionGroupId)
-		);
-		vi.mocked(updateTag).mockImplementation(async (id, input) =>
-			registryTag(id, input.name, input.collectionGroupId)
-		);
-		await applyConfigPackage(pkg);
-		vi.mocked(listTags).mockResolvedValue([registryTag(7, 'tag1', 1)]);
-		await applyConfigPackage(pkg);
-		expect(vi.mocked(createTag).mock.calls[0][0]).not.toHaveProperty('writable');
-		expect(vi.mocked(updateTag).mock.calls[0][1]).not.toHaveProperty('writable');
+	it('書き出したパッケージの本文に、タグの writable・印・ID・版を載せない', async () => {
+		const exported = buildConfigPackage({
+			plcConnections: [plcConnection(1, 'plc1')],
+			collectionGroups: [collectionGroup(1, 'group1', 1)],
+			tags: [registryTag(7, 'tag1', 1)],
+			mqtt: currentMqtt,
+			grpc: pkg.grpc
+		});
+		await apply(parseConfigPackage(serializeConfigPackage(exported)));
+		const [tag] = sent().tags;
+		expect(tag.name).toBe('tag1');
+		for (const field of ['writable', 'readOnlyMark', 'notWritableReason', 'id', 'revision']) {
+			expect(tag).not.toHaveProperty(field);
+		}
+		expect(sent().plcConnections[0]).not.toHaveProperty('id');
+		expect(sent().collectionGroups[0]).not.toHaveProperty('plcConnectionId');
 	});
 });
 
@@ -437,118 +599,21 @@ describe('configPackageExportFilename（T19 S4、UX-42: settings/+page.svelte �
 
 describe('applyConfigPackage: 全件成功する通常の import（回帰ガード）', () => {
 	it('summary（ConfigPackageImportSummary）を resolve する', async () => {
-		vi.mocked(createPlcConnection).mockResolvedValue({
-			id: 1,
-			name: 'plc1',
-			protocol: 'modbus-tcp',
-			enabled: true,
-			simulation: false,
-			settings: { host: '192.168.11.200', port: 502, unit_id: 1, word_order: 'low_high' }
-		});
-		vi.mocked(createCollectionGroup).mockResolvedValue({
-			id: 1,
-			name: 'group1',
-			plcConnectionId: 1,
-			periodMs: 1000,
-			enabled: true,
-			writable: true,
-			querySql: null
-		});
-		vi.mocked(createTag).mockResolvedValue({
-			id: 1,
-			name: 'tag1',
-			comment: '',
-			collectionGroupId: 1,
-			address: 'D3000',
-			dataType: 'i16',
-			stringLength: null,
-			stringEncoding: 'utf8',
-			rawLo: null,
-			rawHi: null,
-			engLo: null,
-			engHi: null,
-			unit: null,
-			decimals: 0,
-			enabled: true,
-			writable: false,
-			readOnlyMark: false,
-			notWritableReason: 'group',
-			writeKind: 'normal',
-			tagKind: 'plc',
-			expression: null,
-			retain: false,
-			revision: 1
-		});
-
-		const summary = await applyConfigPackage(pkg);
+		const summary = await apply(pkg);
 		expect(summary.counts.plcConnections).toEqual({ create: 1, update: 0 });
 		expect(summary.counts.collectionGroups).toEqual({ create: 1, update: 0 });
 		expect(summary.counts.tags).toEqual({ create: 1, update: 0 });
-		expect(createTag).toHaveBeenCalledWith(expect.objectContaining({ comment: '' }), undefined);
+		expect(sent().tags[0].comment).toBe('');
 		expect(summary.mqttApplied).toBe(true);
 		expect(summary.grpcApplied).toBe(true);
 		expect(summary.warnings).toEqual([]);
 	});
 
-	// stringEncoding が config package のバックアップ/復元経路だけ未対応で、
-	// shift_jis のタグを復元すると暗黙的に utf8 へ戻ってしまう潜在バグの
-	// 回帰ガード（2026-09-05）: pkg.tags[].stringEncoding が createTag に渡す
-	// TagInput までそのまま伝播することを固定する。
-	it('tag の stringEncoding が createTag に渡す TagInput にそのまま伝播する（shift_jis が utf8 に落ちない）', async () => {
-		vi.mocked(createPlcConnection).mockResolvedValue({
-			id: 1,
-			name: 'plc1',
-			protocol: 'modbus-tcp',
-			enabled: true,
-			simulation: false,
-			settings: { host: '192.168.11.200', port: 502, unit_id: 1, word_order: 'low_high' }
-		});
-		vi.mocked(createCollectionGroup).mockResolvedValue({
-			id: 1,
-			name: 'group1',
-			plcConnectionId: 1,
-			periodMs: 1000,
-			enabled: true,
-			writable: true,
-			querySql: null
-		});
-		vi.mocked(createTag).mockResolvedValue({
-			id: 1,
-			name: 'tag1',
-			comment: '',
-			collectionGroupId: 1,
-			address: 'D3000',
-			dataType: 'i16',
-			stringLength: null,
-			stringEncoding: 'shift_jis',
-			rawLo: null,
-			rawHi: null,
-			engLo: null,
-			engHi: null,
-			unit: null,
-			decimals: 0,
-			enabled: true,
-			writable: false,
-			readOnlyMark: false,
-			notWritableReason: 'group',
-			writeKind: 'normal',
-			tagKind: 'plc',
-			expression: null,
-			retain: false,
-			revision: 1
-		});
-
-		const pkgWithShiftJis: ConfigPackage = {
-			...pkg,
-			tags: pkg.tags.map((tag) => ({ ...tag, stringEncoding: 'shift_jis' }))
-		};
-
-		await applyConfigPackage(pkgWithShiftJis);
-
-		expect(createTag).toHaveBeenCalledWith(
-			expect.objectContaining({ name: 'tag1', stringEncoding: 'shift_jis' }),
-			undefined
-		);
+	// 構成パッケージの経路だけ未対応で、shift_jis のタグが utf8 へ戻った不具合の回帰ガード
+	// （2026-09-05）。
+	it('tag の stringEncoding をそのまま送る（shift_jis が utf8 に落ちない）', async () => {
+		await apply({ ...pkg, tags: pkg.tags.map((t) => ({ ...t, stringEncoding: 'shift_jis' })) });
+		expect(sent().tags[0]).toMatchObject({ name: 'tag1', stringEncoding: 'shift_jis' });
 	});
 });
 
@@ -593,9 +658,9 @@ describe('DB 定義の取込', () => {
 		]
 	};
 	it('取込先の接続 ID で平文例外なしの下書きを作る', async () => {
-		vi.mocked(createPlcConnection).mockResolvedValue({ ...connection, id: 98 });
+		savedIds = { pg1: 98 };
 		expect((await inspectConfigPackage(incoming)).counts.dbResources).toEqual({ create: 1 });
-		const result = await applyConfigPackage(incoming);
+		const result = await apply(incoming);
 		expect(result.counts.dbResources).toEqual({ create: 1 });
 		expect(saveDbResource).toHaveBeenCalledWith(
 			null,
@@ -615,8 +680,8 @@ describe('DB 定義の取込', () => {
 			...incoming,
 			dbResources: incoming.dbResources?.map((r) => ({ ...r, mode: 'page', page }))
 		};
-		vi.mocked(createPlcConnection).mockResolvedValue({ ...connection, id: 98 });
-		await applyConfigPackage(pkg);
+		savedIds = { pg1: 98 };
+		await apply(pkg);
 		expect(saveDbResource).toHaveBeenCalledWith(
 			null,
 			'recipe',
@@ -650,8 +715,8 @@ describe('DB 定義の取込', () => {
 	it('確認後に同名の有効版ができた場合も接続を書き換える前に中止する', async () => {
 		await inspectConfigPackage(incoming);
 		vi.mocked(listDbResources).mockResolvedValue([active]);
-		await expect(applyConfigPackage(incoming)).rejects.toThrow('同名');
-		expect(createPlcConnection).not.toHaveBeenCalled();
+		await expect(applyOnly(incoming)).rejects.toThrow('同名');
+		expect(bodies(false)).toEqual([]);
 		expect(saveDbResource).not.toHaveBeenCalled();
 	});
 	it('旧形式でも有効版が使う接続の更新を検出し、その前の接続も書き込まない', async () => {
@@ -666,165 +731,59 @@ describe('DB 定義の取込', () => {
 		await inspectConfigPackage(legacy);
 		vi.mocked(listDbResources).mockResolvedValue([active]);
 		const conflict = /pg1.*recipe.*先に.*無効化/;
-		await expect(applyConfigPackage(legacy)).rejects.toThrow(conflict);
+		await expect(applyOnly(legacy)).rejects.toThrow(conflict);
 		await expect(inspectConfigPackage(legacy)).rejects.toThrow(conflict);
 		await expect(inspectConfigPackage({ ...legacy, dbResources: [] })).rejects.toThrow(conflict);
-		expect(updatePlcConnection).not.toHaveBeenCalled();
-		expect(createPlcConnection).not.toHaveBeenCalled();
+		expect(bodies(false)).toEqual([]);
+	});
+	it('保存に失敗したら、その定義の名前を伝え、続きを保存しない', async () => {
+		vi.mocked(saveDbResource).mockRejectedValue(new Error('だめ'));
+		await expect(apply(incoming)).rejects.toThrow(
+			/取り込みましたが、DB 定義「recipe」の保存に失敗/
+		);
+		expect(saveMqttSettings).not.toHaveBeenCalled();
 	});
 	it('同じ用途の下書きだけが使う接続は別接続の有効版に妨げられない', async () => {
 		vi.mocked(listPlcConnections).mockResolvedValue([{ ...connection, id: 21 }]);
 		vi.mocked(listDbResources).mockResolvedValue([{ ...active, name: 'other' }]);
-		vi.mocked(updatePlcConnection).mockResolvedValue({ ...connection, id: 21 });
-		expect((await inspectConfigPackage(incoming)).counts.plcConnections.update).toBe(1);
-		await applyConfigPackage(incoming);
-		expect(updatePlcConnection).toHaveBeenCalledOnce();
+		savedIds = { pg1: 21 };
+		await inspectConfigPackage(incoming);
+		await apply(incoming);
+		expect(saveDbResource).toHaveBeenCalledWith(
+			null,
+			'recipe',
+			'dataset',
+			expect.objectContaining({ connectionId: 21 })
+		);
 	});
 });
 
-describe('applyConfigPackage: postgres（DB Source）接続の import はパスワード無しで作成する', () => {
-	it('createPlcConnection にはパッケージの settings（host・port・database・username）だけを渡し、password キー自体を渡さない', async () => {
-		const pkgWithDbConnection: ConfigPackage = {
-			...pkg,
-			plcConnections: [
-				{
-					name: 'pg1',
-					protocol: 'postgres',
-					enabled: true,
-					simulation: false,
-					settings: { host: '10.0.0.5', port: 5432, database: 'appdb', username: 'appuser' }
-				}
-			],
-			// このパッケージの postgres 接続にグループを繋げると
-			// `applyConfigPackageInner`が接続解決に成功してしまい紛らわしい
-			// ので、この回帰テストでは接続だけを見る（グループ/タグは空）。
-			collectionGroups: [],
-			tags: []
+describe('applyConfigPackage: postgres（DB Source）接続とグループの本文', () => {
+	it('接続はパッケージの settings だけを送り、password を載せない（保存済みは保たれる）。グループの querySql はそのまま送る', async () => {
+		const connection = {
+			name: 'pg1',
+			protocol: 'postgres',
+			enabled: true,
+			simulation: false,
+			settings: { host: '10.0.0.5', port: 5432, database: 'appdb', username: 'appuser' }
 		};
-		vi.mocked(createPlcConnection).mockResolvedValue({
-			id: 1,
-			name: 'pg1',
-			protocol: 'postgres',
-			enabled: true,
-			simulation: false,
-			settings: { host: '10.0.0.5', port: 5432, database: 'appdb', username: 'appuser' }
-		});
-
-		await applyConfigPackage(pkgWithDbConnection);
-
-		expect(createPlcConnection).toHaveBeenCalledTimes(1);
-		const calledWith = vi.mocked(createPlcConnection).mock.calls[0][0];
-		expect(calledWith).toEqual({
-			name: 'pg1',
-			protocol: 'postgres',
-			enabled: true,
-			simulation: false,
-			settings: { host: '10.0.0.5', port: 5432, database: 'appdb', username: 'appuser' }
-		});
-		expect(calledWith).not.toHaveProperty('password');
-		expect(calledWith.settings).not.toHaveProperty('password');
-	});
-
-	it('既存の postgres 接続の更新も password を送らない（REST の「秘密のキーの省略は保つ」で保存済みを保つ）', async () => {
-		vi.mocked(listPlcConnections).mockResolvedValue([
-			{
-				id: 4,
-				name: 'pg1',
-				protocol: 'postgres',
-				enabled: true,
-				simulation: false,
-				settings: {
-					host: 'old',
-					port: 5432,
-					database: 'd',
-					username: 'u',
-					password: { $secret: 'set' }
-				}
-			}
-		]);
-		vi.mocked(updatePlcConnection).mockImplementation(async (id, input) => ({ id, ...input }));
-		await applyConfigPackage({
-			...pkg,
-			plcConnections: [
-				{
-					name: 'pg1',
-					protocol: 'postgres',
-					enabled: true,
-					simulation: false,
-					settings: { host: '10.0.0.5', port: 5432, database: 'appdb', username: 'appuser' }
-				}
-			],
-			collectionGroups: [],
-			tags: []
-		});
-		const [id, sent] = vi.mocked(updatePlcConnection).mock.calls[0];
-		expect(id).toBe(4);
-		expect(sent.settings).toEqual({
-			host: '10.0.0.5',
-			port: 5432,
-			database: 'appdb',
-			username: 'appuser'
-		});
-	});
-});
-
-// --- S3（docs/hub/banto-hub-external-db-design.md §7 row S3）: 収集グループの
-// `querySql`（postgres 配下限定）が import 経路（`applyConfigPackage`）で
-// `createCollectionGroup`/`updateCollectionGroup` へそのまま渡ることを固定
-// する - S1 の database/username と同じ「pkg の値を転記するだけ」の経路。
-
-describe('applyConfigPackage: postgres（DB Source）グループの querySql を CollectionGroupInput へ転記する', () => {
-	it('createCollectionGroup には querySql をそのまま渡す', async () => {
-		const pkgWithDbGroup: ConfigPackage = {
-			...pkg,
-			plcConnections: [
-				{
-					name: 'pg1',
-					protocol: 'postgres',
-					enabled: true,
-					simulation: false,
-					settings: { host: '10.0.0.5', port: 5432, database: 'appdb', username: 'appuser' }
-				}
-			],
-			collectionGroups: [
-				{
-					name: 'group-pg',
-					plcConnectionName: 'pg1',
-					periodMs: 1000,
-					enabled: true,
-					writable: false,
-					querySql: 'SELECT id, temperature FROM sensors'
-				}
-			],
-			tags: []
-		};
-		vi.mocked(createPlcConnection).mockResolvedValue({
-			id: 1,
-			name: 'pg1',
-			protocol: 'postgres',
-			enabled: true,
-			simulation: false,
-			settings: { host: '10.0.0.5', port: 5432, database: 'appdb', username: 'appuser' }
-		});
-		vi.mocked(createCollectionGroup).mockResolvedValue({
-			id: 1,
+		const group = {
 			name: 'group-pg',
-			plcConnectionId: 1,
+			plcConnectionName: 'pg1',
 			periodMs: 1000,
 			enabled: true,
 			writable: false,
 			querySql: 'SELECT id, temperature FROM sensors'
-		});
-
-		await applyConfigPackage(pkgWithDbGroup);
-
-		expect(createCollectionGroup).toHaveBeenCalledWith(
-			expect.objectContaining({
-				name: 'group-pg',
-				plcConnectionId: 1,
-				querySql: 'SELECT id, temperature FROM sensors'
-			})
-		);
+		};
+		vi.mocked(listPlcConnections).mockResolvedValue([
+			{
+				...connection,
+				id: 4,
+				settings: { ...connection.settings, password: { $secret: 'set' } }
+			}
+		]);
+		await apply({ ...pkg, plcConnections: [connection], collectionGroups: [group], tags: [] });
+		expect(sent()).toEqual({ plcConnections: [connection], collectionGroups: [group], tags: [] });
 	});
 });
 
@@ -1000,14 +959,7 @@ describe('applyConfigPackage: sink group は接続名・タグ名を id へ解�
 	function seedPgConnectionAndTag(): void {
 		vi.mocked(listPlcConnections).mockResolvedValue([plcConnection(2, 'plc1')]);
 		vi.mocked(listCollectionGroups).mockResolvedValue([collectionGroup(1, 'group1', 2)]);
-		vi.mocked(createPlcConnection).mockResolvedValue({
-			id: 1,
-			name: 'pg1',
-			protocol: 'postgres',
-			enabled: true,
-			simulation: false,
-			settings: { host: '10.0.0.5', port: 5432, database: 'appdb', username: 'appuser' }
-		});
+		savedIds = { pg1: 1 };
 		vi.mocked(listTags).mockResolvedValue([
 			{
 				id: 55,
@@ -1052,7 +1004,7 @@ describe('applyConfigPackage: sink group は接続名・タグ名を id へ解�
 			tagIds: [55]
 		});
 
-		await applyConfigPackage(pkgWithSinkGroup);
+		await apply(pkgWithSinkGroup);
 
 		expect(createSinkGroup).toHaveBeenCalledWith({
 			name: 'line1-log',
@@ -1094,7 +1046,7 @@ describe('applyConfigPackage: sink group は接続名・タグ名を id へ解�
 			tagIds: [55]
 		});
 
-		await applyConfigPackage(pkgWithSinkGroup);
+		await apply(pkgWithSinkGroup);
 
 		expect(updateSinkGroup).toHaveBeenCalledWith(9, {
 			name: 'line1-log',
@@ -1109,21 +1061,32 @@ describe('applyConfigPackage: sink group は接続名・タグ名を id へ解�
 		expect(createSinkGroup).not.toHaveBeenCalled();
 	});
 
-	it('接続を解決できない sink group は warning を積んで CRUD を呼ばない', async () => {
-		vi.mocked(listSinkGroups).mockResolvedValue([]);
-		// `createPlcConnection`をモックしないため接続は解決されない
-		// （pg1接続自体の作成は素通りするが `connectionByName` には乗らない）。
-		vi.mocked(createPlcConnection).mockResolvedValue({
-			id: 1,
-			name: 'different-name',
-			protocol: 'postgres',
-			enabled: true,
-			simulation: false,
-			settings: { host: '10.0.0.5', port: 5432, database: 'appdb', username: 'appuser' }
+	it('同じパッケージで取り込んだタグは、応答の ID で参照する', async () => {
+		savedIds = { pg1: 1, 'plc1/group1/tag1': 70, 'plc1/group2/tag1': 71 };
+		const ref = { plcConnectionName: 'plc1', collectionGroupName: 'group2', tagName: 'tag1' };
+		await apply({
+			...pkgWithSinkGroup,
+			plcConnections: [...pkg.plcConnections, ...pkgWithSinkGroup.plcConnections],
+			collectionGroups: [pkg.collectionGroups[0], { ...pkg.collectionGroups[0], name: 'group2' }],
+			tags: [pkg.tags[0], { ...pkg.tags[0], collectionGroupName: 'group2' }],
+			sinkGroups: [{ ...pkgWithSinkGroup.sinkGroups[0], tags: [ref] }]
 		});
+		expect(createSinkGroup).toHaveBeenCalledWith(
+			expect.objectContaining({ dbConnectionId: 1, tagIds: [71] })
+		);
+	});
 
-		const summary = await applyConfigPackage(pkgWithSinkGroup);
+	it('保存に失敗したら、その sink group の名前を伝え、続きを保存しない', async () => {
+		seedPgConnectionAndTag();
+		vi.mocked(createSinkGroup).mockRejectedValue(new Error('だめ'));
+		await expect(apply(pkgWithSinkGroup)).rejects.toThrow(
+			/取り込みましたが、sink group「line1-log」の保存に失敗/
+		);
+		expect(saveMqttSettings).not.toHaveBeenCalled();
+	});
 
+	it('接続を解決できない sink group は warning を積んで CRUD を呼ばない', async () => {
+		const summary = await apply({ ...pkgWithSinkGroup, plcConnections: [] });
 		expect(createSinkGroup).not.toHaveBeenCalled();
 		expect(updateSinkGroup).not.toHaveBeenCalled();
 		expect(summary.warnings.some((w) => w.includes('line1-log'))).toBe(true);
@@ -1195,43 +1158,26 @@ describe('applyConfigPackage / inspectConfigPackage: 版 3 の settings（欠け
 		await expect(inspectConfigPackage(missing)).rejects.toThrow(
 			/plcConnections\[0\]\.settings\.cpu_type がありません/
 		);
-		await expect(applyConfigPackage(missing)).rejects.toThrow(/settings\.cpu_type がありません/);
-		expect(createPlcConnection).not.toHaveBeenCalled();
-		expect(updatePlcConnection).not.toHaveBeenCalled();
+		await expect(applyOnly(missing)).rejects.toThrow(/settings\.cpu_type がありません/);
+		expect(importConfigPackageRegistry).not.toHaveBeenCalled();
 		expect(saveMqttSettings).not.toHaveBeenCalled();
 	});
 
-	it('パッケージの cpu_type（Q）を settings ごと更新に載せる（既存の Q 接続を R に戻さない）', async () => {
+	it('パッケージの settings をそのまま送る（既存の Q 接続を R に戻さない）', async () => {
 		vi.mocked(listPlcConnections).mockResolvedValue([slmpConn]);
-		vi.mocked(updatePlcConnection).mockResolvedValue(slmpConn);
-		await applyConfigPackage(slmpPackage('plcq', { ...slmpConn.settings }));
-		const [id, sent] = vi.mocked(updatePlcConnection).mock.calls[0];
-		expect(id).toBe(7);
-		expect(sent).toEqual({
-			name: 'plcq',
-			protocol: 'slmp',
-			enabled: true,
-			simulation: false,
-			settings: { host: '10.0.0.8', port: 5007, cpu_type: 'Q', word_order: 'low_high' }
-		});
-	});
-
-	it('新しい接続の作成にもパッケージの settings をそのまま載せる', async () => {
-		vi.mocked(createPlcConnection).mockImplementation(async (input) => ({ id: 8, ...input }));
-		await applyConfigPackage(
-			slmpPackage('plcnew', { host: '10.0.0.9', port: 5007, cpu_type: 'R', word_order: 'high_low' })
-		);
-		const sent = vi.mocked(createPlcConnection).mock.calls[0][0];
-		expect(sent.settings).toEqual({
-			host: '10.0.0.9',
-			port: 5007,
-			cpu_type: 'R',
-			word_order: 'high_low'
-		});
+		await apply(slmpPackage('plcq', { ...slmpConn.settings }));
+		expect(sent().plcConnections).toEqual([
+			{
+				name: 'plcq',
+				protocol: 'slmp',
+				enabled: true,
+				simulation: false,
+				settings: { host: '10.0.0.8', port: 5007, cpu_type: 'Q', word_order: 'low_high' }
+			}
+		]);
 	});
 
 	it('Secret の欄と既定の無い任意の欄が欠けた接続は通り、Secret の欄を送らない（保存済みを保つ）', async () => {
-		vi.mocked(createPlcConnection).mockImplementation(async (input) => ({ id: 9, ...input }));
 		const fake = parseConfigPackage(
 			JSON.stringify({
 				...pkg,
@@ -1249,8 +1195,8 @@ describe('applyConfigPackage / inspectConfigPackage: 版 3 の settings（欠け
 			})
 		);
 		await expect(inspectConfigPackage(fake)).resolves.toBeDefined();
-		await applyConfigPackage(fake);
-		expect(vi.mocked(createPlcConnection).mock.calls[0][0].settings).toEqual({ host: 'h' });
+		await apply(fake);
+		expect(sent().plcConnections[0].settings).toEqual({ host: 'h' });
 	});
 
 	it('取り込み先の Hub に無いドライバの接続は断る', async () => {
@@ -1270,189 +1216,59 @@ describe('applyConfigPackage / inspectConfigPackage: 版 3 の settings（欠け
 describe('applyConfigPackage / inspectConfigPackage: 版 2 のキーで突き合わせる', () => {
 	const tagTemplate = pkg.tags[0];
 
-	it('legacy JSON import preserves an existing comment and an empty comment clears it', async () => {
-		vi.mocked(listPlcConnections).mockResolvedValue([plcConnection(1, 'plc1')]);
-		vi.mocked(listCollectionGroups).mockResolvedValue([collectionGroup(1, 'group1', 1)]);
-		vi.mocked(listTags).mockResolvedValue([{ ...registryTag(7, 'tag1', 1), comment: '既存メモ' }]);
-		vi.mocked(updatePlcConnection).mockImplementation(async (id, input) =>
-			plcConnection(id, input.name)
-		);
-		vi.mocked(updateCollectionGroup).mockImplementation(async (id, input) =>
-			collectionGroup(id, input.name, input.plcConnectionId)
-		);
-		vi.mocked(updateTag).mockImplementation(async (id, input) =>
-			registryTag(id, input.name, input.collectionGroupId)
-		);
-
+	it('comment・writeKind: 旧いパッケージ（省略）では送らず（保存済みを保つ）、明示の値は送る（#1502）', async () => {
 		const legacy = parseConfigPackage(
-			JSON.stringify({ ...pkg, tags: [{ ...tagTemplate, comment: undefined }] })
+			JSON.stringify({
+				...pkg,
+				tags: [{ ...tagTemplate, comment: undefined, writeKind: undefined }]
+			})
 		);
-		await applyConfigPackage(legacy);
-		expect(vi.mocked(updateTag).mock.calls[0][1]).not.toHaveProperty('comment');
+		await apply(legacy);
+		expect(sent().tags[0]).not.toHaveProperty('comment');
+		expect(sent().tags[0]).not.toHaveProperty('writeKind');
 
-		vi.mocked(updateTag).mockClear();
-		await applyConfigPackage({ ...pkg, tags: [{ ...tagTemplate, comment: '' }] });
-		expect(vi.mocked(updateTag).mock.calls[0][1].comment).toBe('');
-
-		vi.mocked(listTags).mockResolvedValue([]);
-		vi.mocked(createTag).mockImplementation(async (input) =>
-			registryTag(8, input.name, input.collectionGroupId)
-		);
-		await applyConfigPackage(legacy);
-		expect(vi.mocked(createTag).mock.calls[0][0]).not.toHaveProperty('comment');
+		const explicit = { ...pkg, tags: [{ ...tagTemplate, comment: '', writeKind: 'normal' }] };
+		await apply(parseConfigPackage(JSON.stringify(explicit)));
+		expect(sent().tags[0]).toMatchObject({ comment: '', writeKind: 'normal' });
 	});
 
-	it('writeKind: 旧いパッケージ（省略）は更新・作成とも writeKind を送らず、明示の normal は送る（#1502）', async () => {
-		vi.mocked(listPlcConnections).mockResolvedValue([plcConnection(1, 'plc1')]);
-		vi.mocked(listCollectionGroups).mockResolvedValue([collectionGroup(1, 'group1', 1)]);
-		vi.mocked(listTags).mockResolvedValue([
-			{ ...registryTag(7, 'tag1', 1), writable: true, writeKind: 'heartbeat' }
-		]);
-		vi.mocked(updatePlcConnection).mockImplementation(async (id, input) =>
-			plcConnection(id, input.name)
-		);
-		vi.mocked(updateCollectionGroup).mockImplementation(async (id, input) =>
-			collectionGroup(id, input.name, input.plcConnectionId)
-		);
-		vi.mocked(updateTag).mockImplementation(async (id, input) =>
-			registryTag(id, input.name, input.collectionGroupId)
-		);
-		vi.mocked(createTag).mockImplementation(async (input) =>
-			registryTag(8, input.name, input.collectionGroupId)
-		);
-
-		const raw = JSON.parse(JSON.stringify({ ...pkg, tags: [tagTemplate] }));
-		delete raw.tags[0].writeKind;
-		const old = parseConfigPackage(JSON.stringify(raw));
-		expect(old.tags[0].writeKind).toBeUndefined();
-
-		await applyConfigPackage(old);
-		expect(vi.mocked(updateTag).mock.calls[0][1]).not.toHaveProperty('writeKind');
-
-		vi.mocked(updateTag).mockClear();
-		await applyConfigPackage({ ...pkg, tags: [{ ...tagTemplate, writeKind: 'normal' }] });
-		expect(vi.mocked(updateTag).mock.calls[0][1].writeKind).toBe('normal');
-
-		vi.mocked(listTags).mockResolvedValue([]);
-		await applyConfigPackage(old);
-		expect(vi.mocked(createTag).mock.calls[0][0]).not.toHaveProperty('writeKind');
-	});
-
-	it('2 つの接続の同名グループ・同名タグを別々に扱う（既存は更新、もう一方は作成）', async () => {
+	it('同名のグループ・タグは、接続・グループが違えば別のものとして全部送る', async () => {
 		vi.mocked(listPlcConnections).mockResolvedValue([
 			plcConnection(1, 'plc1'),
 			plcConnection(2, 'plc2')
 		]);
 		vi.mocked(listCollectionGroups).mockResolvedValue([collectionGroup(10, 'group1', 1)]);
 		vi.mocked(listTags).mockResolvedValue([registryTag(100, 'tag1', 10)]);
-		vi.mocked(updatePlcConnection).mockImplementation(async (id, input) =>
-			plcConnection(id, input.name)
-		);
-		vi.mocked(updateCollectionGroup).mockImplementation(async (id, input) =>
-			collectionGroup(id, input.name, input.plcConnectionId)
-		);
-		vi.mocked(createCollectionGroup).mockImplementation(async (input) =>
-			collectionGroup(20, input.name, input.plcConnectionId)
-		);
-		vi.mocked(updateTag).mockImplementation(async (id, input) =>
-			registryTag(id, input.name, input.collectionGroupId)
-		);
-		vi.mocked(createTag).mockImplementation(async (input) =>
-			registryTag(200, input.name, input.collectionGroupId)
-		);
-
-		const twoLines: ConfigPackage = {
+		const group = pkg.collectionGroups[0];
+		const same: ConfigPackage = {
 			...pkg,
 			plcConnections: [
 				{ ...pkg.plcConnections[0], name: 'plc1' },
 				{ ...pkg.plcConnections[0], name: 'plc2' }
 			],
 			collectionGroups: [
-				{ ...pkg.collectionGroups[0], plcConnectionName: 'plc1' },
-				{ ...pkg.collectionGroups[0], plcConnectionName: 'plc2' }
+				group,
+				{ ...group, name: 'group2' },
+				{ ...group, plcConnectionName: 'plc2' }
 			],
 			tags: [
-				{ ...tagTemplate, plcConnectionName: 'plc1' },
+				tagTemplate,
+				{ ...tagTemplate, collectionGroupName: 'group2' },
 				{ ...tagTemplate, plcConnectionName: 'plc2' }
 			]
 		};
-		// パッケージとして妥当（同じ名前でも接続が違えば重複ではない）。
-		expect(() => parseConfigPackage(JSON.stringify(twoLines))).not.toThrow();
+		// パッケージとして妥当（同じ名前でも接続・グループが違えば重複ではない）。
+		expect(() => parseConfigPackage(JSON.stringify(same))).not.toThrow();
+		expect((await inspectConfigPackage(same)).warnings).toEqual([]);
+		// 誤りがあるときの件数は、今の設定との突き合わせで数える。
+		vi.mocked(importConfigPackageRegistry).mockResolvedValueOnce(refused([TAG_ERROR], true));
+		const { counts } = await inspectConfigPackage(same);
+		expect(counts.collectionGroups).toEqual({ create: 2, update: 1 });
+		expect(counts.tags).toEqual({ create: 2, update: 1 });
 
-		const inspection = await inspectConfigPackage(twoLines);
-		expect(inspection.counts.collectionGroups).toEqual({ create: 1, update: 1 });
-		expect(inspection.counts.tags).toEqual({ create: 1, update: 1 });
-		expect(inspection.warnings).toEqual([]);
-
-		const summary = await applyConfigPackage(twoLines);
-
-		// plc1 の group1 は既存（id 10）を同じ接続のまま更新、plc2 の group1 は新規作成。
-		expect(updateCollectionGroup).toHaveBeenCalledTimes(1);
-		expect(updateCollectionGroup).toHaveBeenCalledWith(
-			10,
-			expect.objectContaining({ name: 'group1', plcConnectionId: 1 })
-		);
-		expect(createCollectionGroup).toHaveBeenCalledTimes(1);
-		expect(createCollectionGroup).toHaveBeenCalledWith(
-			expect.objectContaining({ name: 'group1', plcConnectionId: 2 })
-		);
-		// tag1 も同じ: plc1 側は既存（id 100）を更新、plc2 側は新しいグループ（id 20）に作成。
-		expect(updateTag).toHaveBeenCalledTimes(1);
-		expect(updateTag).toHaveBeenCalledWith(
-			100,
-			expect.objectContaining({ name: 'tag1', collectionGroupId: 10, expectedRevision: 3 }),
-			undefined
-		);
-		expect(createTag).toHaveBeenCalledTimes(1);
-		expect(createTag).toHaveBeenCalledWith(
-			expect.objectContaining({ name: 'tag1', collectionGroupId: 20 }),
-			undefined
-		);
-		expect(summary.counts.collectionGroups).toEqual({ create: 1, update: 1 });
-		expect(summary.counts.tags).toEqual({ create: 1, update: 1 });
-		expect(summary.warnings).toEqual([]);
-	});
-
-	it('1 つの接続の 2 つのグループに同名タグがあれば、グループごとに突き合わせる', async () => {
-		vi.mocked(listPlcConnections).mockResolvedValue([plcConnection(1, 'plc1')]);
-		vi.mocked(listCollectionGroups).mockResolvedValue([
-			collectionGroup(10, 'group1', 1),
-			collectionGroup(11, 'group2', 1)
-		]);
-		vi.mocked(listTags).mockResolvedValue([registryTag(100, 'tag1', 10)]);
-		vi.mocked(updatePlcConnection).mockImplementation(async (id, input) =>
-			plcConnection(id, input.name)
-		);
-		vi.mocked(updateCollectionGroup).mockImplementation(async (id, input) =>
-			collectionGroup(id, input.name, input.plcConnectionId)
-		);
-		vi.mocked(updateTag).mockImplementation(async (id, input) =>
-			registryTag(id, input.name, input.collectionGroupId)
-		);
-		vi.mocked(createTag).mockImplementation(async (input) =>
-			registryTag(101, input.name, input.collectionGroupId)
-		);
-
-		const twoGroups: ConfigPackage = {
-			...pkg,
-			collectionGroups: [pkg.collectionGroups[0], { ...pkg.collectionGroups[0], name: 'group2' }],
-			tags: [tagTemplate, { ...tagTemplate, collectionGroupName: 'group2' }]
-		};
-
-		const summary = await applyConfigPackage(twoGroups);
-
-		expect(updateTag).toHaveBeenCalledTimes(1);
-		expect(updateTag).toHaveBeenCalledWith(
-			100,
-			expect.objectContaining({ name: 'tag1', collectionGroupId: 10 }),
-			undefined
-		);
-		expect(createTag).toHaveBeenCalledTimes(1);
-		expect(createTag).toHaveBeenCalledWith(
-			expect.objectContaining({ name: 'tag1', collectionGroupId: 11 }),
-			undefined
-		);
-		expect(summary.counts.tags).toEqual({ create: 1, update: 1 });
+		expect((await apply(same)).warnings).toEqual([]);
+		expect(sent().collectionGroups).toEqual(same.collectionGroups);
+		expect(sent().tags).toEqual(same.tags);
 	});
 
 	it('sink group のタグ参照は、同名タグのうち接続・グループが一致するものへ解決する', async () => {
@@ -1497,7 +1313,7 @@ describe('applyConfigPackage / inspectConfigPackage: 版 2 のキーで突き合
 		const inspection = await inspectConfigPackage(sinkOnly);
 		expect(inspection.warnings).toEqual([]);
 
-		await applyConfigPackage(sinkOnly);
+		await apply(sinkOnly);
 		expect(createSinkGroup).toHaveBeenCalledWith(
 			expect.objectContaining({ dbConnectionId: 3, tagIds: [200] })
 		);
@@ -1534,10 +1350,9 @@ describe('applyConfigPackage / inspectConfigPackage: 版 2 のキーで突き合
 });
 
 // R2a-2e（docs/hub/banto-hub-ingest-design.md §3.1・§5.1・§10.2）: push 接続の
-// ブリッジは読む postgres 接続を id で持つので、取り込みは postgres 接続を先に
-// 作成・更新し、パッケージの名前（`dbConnectionName`）を取り込み先の id に付け
-// 直す。API キーは移らないので、結果に push 接続の新しい id を返す。
-describe('applyConfigPackage: R2a-2e push 接続のブリッジ（dbConnectionName の付け直し）', () => {
+// ブリッジは読む postgres 接続を名前（`dbConnectionName`）で送り、取り込み先の id に付け直すのは
+// サーバー。API キーは移らないので、結果に push 接続の新しい id を返す。
+describe('applyConfigPackage: R2a-2e push 接続のブリッジ', () => {
 	const PG_SETTINGS = { host: '10.0.0.5', port: 5432, database: 'appdb', username: 'appuser' };
 
 	function pushPackage(): ConfigPackage {
@@ -1593,61 +1408,26 @@ describe('applyConfigPackage: R2a-2e push 接続のブリッジ（dbConnectionNa
 		};
 	}
 
-	it('postgres 接続を先に作り、push のブリッジをその新しい id で作る。結果に push 接続の id を返す', async () => {
-		let nextId = 40;
-		vi.mocked(createPlcConnection).mockImplementation(async (input) =>
-			savedConnection(input, nextId++)
-		);
-		const summary = await applyConfigPackage(pushPackage());
-
-		const calls = vi.mocked(createPlcConnection).mock.calls.map(([input]) => input);
-		expect(calls.map((c) => c.name)).toEqual(['pg-a', 'Bridge1']);
-		expect(calls[0].settings).toEqual(PG_SETTINGS);
-		expect(calls[1].settings).toEqual({
-			stale_timeout_ms: 5000,
-			bridge: {
-				kind: 'db',
-				db_connection_id: 40,
-				queries: [
-					{
-						name: 'line1',
-						period_ms: 1000,
-						sql: 'SELECT temp FROM line1_now',
-						columns: [{ column: 'temp', key: 'line1.temp' }]
-					}
-				]
-			}
-		});
-		expect(JSON.stringify(calls[1])).not.toContain('dbConnectionName');
+	it('ブリッジは接続名のまま送り、結果に push 接続の id を返す', async () => {
+		savedIds = { 'pg-a': 40, Bridge1: 41 };
+		const target = pushPackage();
+		const summary = await apply(target);
+		expect(sent().plcConnections).toEqual(target.plcConnections);
 		expect(summary.ingestConnections).toEqual([{ name: 'Bridge1', id: 41 }]);
 		expect(summary.warnings).toEqual([]);
 	});
 
-	it('既存の postgres・push 接続を更新するときは、取り込み先の既存の id に付け直す', async () => {
-		vi.mocked(listPlcConnections).mockResolvedValue([
-			savedConnection({ name: 'pg-a', protocol: 'postgres' }, 7),
-			savedConnection({ name: 'Bridge1', protocol: 'push' }, 9)
-		]);
-		vi.mocked(updatePlcConnection).mockImplementation(async (id, input) =>
-			savedConnection(input, id)
-		);
-		const summary = await applyConfigPackage(pushPackage());
-		const calls = vi.mocked(updatePlcConnection).mock.calls;
-		expect(calls.map(([id]) => id)).toEqual([7, 9]);
-		expect(
-			(calls[1][1].settings.bridge as { db_connection_id: number } | undefined)?.db_connection_id
-		).toBe(7);
-		expect(summary.ingestConnections).toEqual([{ name: 'Bridge1', id: 9 }]);
-	});
-
-	it('ブリッジの読む接続を引けなければ、壊れた参照で作らず警告を積んで飛ばす', async () => {
-		vi.mocked(createPlcConnection).mockImplementation(async (input) => savedConnection(input, 50));
+	it('ブリッジの読む接続を引けなければ、警告を積んでその接続と子を除く', async () => {
 		const broken = pushPackage();
 		broken.plcConnections = broken.plcConnections.filter((c) => c.name !== 'pg-a');
-		const summary = await applyConfigPackage(broken);
-		expect(vi.mocked(createPlcConnection)).not.toHaveBeenCalled();
+		broken.collectionGroups = [{ ...pkg.collectionGroups[0], plcConnectionName: 'Bridge1' }];
+		broken.tags = [{ ...pkg.tags[0], plcConnectionName: 'Bridge1' }];
+		const summary = await apply(broken);
+		expect(sent()).toEqual({ plcConnections: [], collectionGroups: [], tags: [] });
 		expect(summary.warnings).toEqual([
-			"push 接続 'Bridge1' のブリッジが読む接続 'pg-a' を解決できませんでした"
+			"push 接続 'Bridge1' のブリッジが読む接続 'pg-a' を解決できませんでした",
+			"collection group 'group1' の接続 'Bridge1' を解決できませんでした",
+			"tag 'tag1' の接続 'Bridge1' のグループ 'group1' を解決できませんでした"
 		]);
 		expect(summary.ingestConnections).toEqual([]);
 	});
@@ -1701,65 +1481,24 @@ describe('applyConfigPackage: R2a-2e push 接続のブリッジ（dbConnectionNa
 		);
 	}
 
-	it('往復: 書き出した Hub の id（12 → 3）が、取り込み先の新しい id（81 → 80）に付け直される', async () => {
+	it('往復: 書き出した Hub の id・秘密の状態を送らず、ブリッジは名前で送る', async () => {
 		const exported = exportedFromSourceHub();
 		expect(exported).not.toContain('db_connection_id');
-		expect(JSON.stringify(JSON.parse(exported).plcConnections)).not.toContain('$secret');
-		let nextId = 80;
-		vi.mocked(createPlcConnection).mockImplementation(async (input) =>
-			savedConnection(input, nextId++)
-		);
-		const summary = await applyConfigPackage(parseConfigPackage(exported));
-		const calls = vi.mocked(createPlcConnection).mock.calls.map(([input]) => input);
-		expect(calls.find((input) => input.name === 'pg-a')?.settings).toEqual({
-			host: 'db',
-			port: 5432,
-			database: 'd',
-			username: 'u'
-		});
-		expect(calls.find((input) => input.name === 'Bridge1')?.settings).toEqual({
+		savedIds = { 'pg-a': 80, Bridge1: 81 };
+		const summary = await apply(parseConfigPackage(exported));
+		expect(JSON.stringify(sent())).not.toContain('$secret');
+		const settings = (name: string) => sent().plcConnections.find((c) => c.name === name)?.settings;
+		expect(settings('pg-a')).toEqual({ host: 'db', port: 5432, database: 'd', username: 'u' });
+		expect(settings('Bridge1')).toEqual({
 			bridge: {
 				kind: 'db',
-				db_connection_id: 80,
+				dbConnectionName: 'pg-a',
 				queries: [
 					{ name: 'q', period_ms: 500, sql: 'SELECT 1 AS v', columns: [{ column: 'v', key: 'k' }] }
 				]
 			}
 		});
 		expect(summary.ingestConnections).toEqual([{ name: 'Bridge1', id: 81 }]);
-	});
-
-	it('往復: 取り込み先で書き出し元の id（3）が関係のない postgres 接続のものでも、ブリッジは名前で引いた pg-a を読む', async () => {
-		// 取り込み先の Hub: id 3 は別の PostgreSQL（pg-other）。pg-a は id 21 で既にある。
-		vi.mocked(listPlcConnections).mockResolvedValue([
-			savedConnection(
-				{
-					name: 'pg-other',
-					protocol: 'postgres',
-					settings: { host: 'other', port: 5432, database: 'x', username: 'y' }
-				},
-				3
-			),
-			savedConnection({ name: 'pg-a', protocol: 'postgres' }, 21)
-		]);
-		vi.mocked(updatePlcConnection).mockImplementation(async (id, input) =>
-			savedConnection(input, id)
-		);
-		vi.mocked(createPlcConnection).mockImplementation(async (input) => savedConnection(input, 30));
-		const summary = await applyConfigPackage(parseConfigPackage(exportedFromSourceHub()));
-		expect(vi.mocked(updatePlcConnection).mock.calls.map(([id]) => id)).toEqual([21]);
-		const bridgeCall = vi.mocked(createPlcConnection).mock.calls[0][0];
-		expect(bridgeCall.name).toBe('Bridge1');
-		expect((bridgeCall.settings.bridge as { db_connection_id: number }).db_connection_id).toBe(21);
-		expect(summary.ingestConnections).toEqual([{ name: 'Bridge1', id: 30 }]);
-	});
-
-	it('connectionImportOrder はブリッジを持つ push 接続だけを後ろへ回す（他は元の順）', () => {
-		const order = connectionImportOrder([
-			...pushPackage().plcConnections,
-			{ ...pkg.plcConnections[0], name: 'plc-z' }
-		]);
-		expect(order.map((c) => c.name)).toEqual(['pg-a', 'plc-z', 'Bridge1']);
 	});
 
 	it('inspectConfigPackage は push 接続の名前を ingestConnections に出す（キーは移らない案内用）', async () => {
@@ -1798,7 +1537,7 @@ describe('秘密の欄が null のパッケージは書き込みの前に断る�
 	];
 
 	for (const connections of nullSecretConnections) {
-		it(`${connections[0].protocol}: inspect と apply が断り、作成・更新を 1 回も呼ばない`, async () => {
+		it(`${connections[0].protocol}: inspect と apply が断り、何も送らない`, async () => {
 			vi.mocked(listPlcConnections).mockResolvedValue([]);
 			const target: ConfigPackage = {
 				...pkg,
@@ -1808,10 +1547,9 @@ describe('秘密の欄が null のパッケージは書き込みの前に断る�
 			};
 
 			await expect(inspectConfigPackage(target)).rejects.toThrow(/は秘密の欄です/);
-			await expect(applyConfigPackage(target)).rejects.toThrow(/は秘密の欄です/);
+			await expect(applyOnly(target)).rejects.toThrow(/は秘密の欄です/);
 
-			expect(createPlcConnection).not.toHaveBeenCalled();
-			expect(updatePlcConnection).not.toHaveBeenCalled();
+			expect(importConfigPackageRegistry).not.toHaveBeenCalled();
 		});
 	}
 });
@@ -1834,10 +1572,8 @@ describe('applyConfigPackage / inspectConfigPackage: 接続名・グループ名
 		const expected =
 			/接続 'plc\.1': 接続名に「\.」は使えません.*収集グループ 'plc\.1 \/ fast\.1': グループ名に「\.」は使えません/;
 		await expect(inspectConfigPackage(dotted)).rejects.toThrow(expected);
-		await expect(applyConfigPackage(dotted)).rejects.toThrow(expected);
-		expect(createPlcConnection).not.toHaveBeenCalled();
-		expect(updatePlcConnection).not.toHaveBeenCalled();
-		expect(createCollectionGroup).not.toHaveBeenCalled();
+		await expect(applyOnly(dotted)).rejects.toThrow(expected);
+		expect(importConfigPackageRegistry).not.toHaveBeenCalled();
 	});
 
 	it('既存と同じ名前（規則より前の「.」を含む名前）の接続・グループは更新として通す', async () => {
@@ -1845,13 +1581,12 @@ describe('applyConfigPackage / inspectConfigPackage: 接続名・グループ名
 		const group = collectionGroup(2, 'fast.1', 1);
 		vi.mocked(listPlcConnections).mockResolvedValue([conn]);
 		vi.mocked(listCollectionGroups).mockResolvedValue([group]);
-		vi.mocked(updatePlcConnection).mockResolvedValue(conn);
-		vi.mocked(updateCollectionGroup).mockResolvedValue(group);
-		await applyConfigPackage(dottedPackage('plc.1', 'fast.1'));
-		expect(updatePlcConnection).toHaveBeenCalledTimes(1);
-		expect(updateCollectionGroup).toHaveBeenCalledTimes(1);
-		expect(createPlcConnection).not.toHaveBeenCalled();
-		expect(createCollectionGroup).not.toHaveBeenCalled();
+		const dotted = dottedPackage('plc.1', 'fast.1');
+		await apply(dotted);
+		expect(sent()).toMatchObject({
+			plcConnections: dotted.plcConnections,
+			collectionGroups: dotted.collectionGroups
+		});
 	});
 });
 
@@ -1861,8 +1596,6 @@ describe('applyConfigPackage / inspectConfigPackage: グループの書込みの
 		const group = collectionGroup(2, 'group1', 1);
 		vi.mocked(listPlcConnections).mockResolvedValue([conn]);
 		vi.mocked(listCollectionGroups).mockResolvedValue([group]);
-		vi.mocked(updatePlcConnection).mockResolvedValue(conn);
-		vi.mocked(updateCollectionGroup).mockResolvedValue(group);
 		const file = (writable: boolean): ConfigPackage => ({
 			...pkg,
 			collectionGroups: [{ ...pkg.collectionGroups[0], writable }],
@@ -1874,27 +1607,16 @@ describe('applyConfigPackage / inspectConfigPackage: グループの書込みの
 		expect((await inspectConfigPackage(file(false))).warnings).toEqual([
 			expect.stringMatching(notice)
 		]);
-		expect((await applyConfigPackage(file(false))).warnings).toEqual([
-			expect.stringMatching(notice)
-		]);
-		expect(vi.mocked(updateCollectionGroup).mock.calls[0][1]).not.toHaveProperty('writable');
-		expect((await applyConfigPackage(file(true))).warnings).toEqual([]);
+		expect((await apply(file(false))).warnings).toEqual([expect.stringMatching(notice)]);
+		expect((await apply(file(true))).warnings).toEqual([]);
 	});
 
-	it('新しいグループは、ファイルの値で作る', async () => {
-		const conn = plcConnection(1, 'plc1');
-		vi.mocked(listPlcConnections).mockResolvedValue([conn]);
-		vi.mocked(listCollectionGroups).mockResolvedValue([]);
-		vi.mocked(updatePlcConnection).mockResolvedValue(conn);
-		vi.mocked(createCollectionGroup).mockResolvedValue(collectionGroup(2, 'group1', 1));
-		await applyConfigPackage({
+	it('グループの許可はファイルの値を送る（新しいグループはこの値で作られる）', async () => {
+		await apply({
 			...pkg,
 			collectionGroups: [{ ...pkg.collectionGroups[0], writable: false }],
-			tags: [],
-			sinkGroups: []
+			tags: []
 		});
-		expect(createCollectionGroup).toHaveBeenCalledWith(
-			expect.objectContaining({ name: 'group1', writable: false })
-		);
+		expect(sent().collectionGroups[0]).toMatchObject({ name: 'group1', writable: false });
 	});
 });
