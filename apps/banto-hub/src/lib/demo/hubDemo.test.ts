@@ -69,24 +69,58 @@ describe('HubRegistry（模擬の登録）', () => {
 
 	it('更新で writeKind を省いても生存信号は残り、書き込み不可にする更新は断る', () => {
 		const r = new HubRegistry();
-		const hb = r.createTag({ ...NEW_TAG, writable: true, writeKind: 'heartbeat' });
-		const { writeKind: _omit, ...rest } = { ...NEW_TAG, writable: true };
+		const hb = r.createTag({ ...NEW_TAG, writeKind: 'heartbeat' });
+		const { writeKind: _omit, ...rest } = { ...NEW_TAG, writeKind: undefined };
 		void _omit;
 		expect(r.updateTag(hb.id, rest).writeKind).toBe('heartbeat');
 		expect(r.updateTagsBatch([{ ...rest, id: hb.id, unit: 'x' }], false).ok).toBe(true);
 		expect(r.tag(hb.id)?.writeKind).toBe('heartbeat');
-		expect(() => r.updateTag(hb.id, { ...rest, writable: false })).toThrow(DemoValidationError);
-		expect(r.updateTagsBatch([{ ...rest, id: hb.id, writable: false }], false).ok).toBe(false);
+		expect(() => r.updateTag(hb.id, { ...rest, address: '30100' })).toThrow(DemoValidationError);
+		expect(() => r.updateTagsBatch([{ ...rest, id: hb.id, address: '30100' }], false)).toThrow(
+			'生存信号'
+		);
 	});
 
-	it('writable を省くと、作成では印なし、更新では今の印を保つ', () => {
+	it('入力の writable は null でも断り、何も変えない', () => {
+		const r = new HubRegistry();
+		const current = r.tags[0];
+		const before = { tags: r.tags, revision: r.revision };
+		for (const writable of [true, false, null]) {
+			const input = { ...NEW_TAG, writable } as TagInput;
+			expect(() => r.createTag(input)).toThrow(DemoValidationError);
+			expect(() => r.updateTag(current.id, input)).toThrow(DemoValidationError);
+			for (const result of [
+				r.createTagsBatch([NEW_TAG, input], false),
+				r.updateTagsBatch([{ ...input, id: current.id }], true)
+			]) {
+				expect(result).toMatchObject({ ok: false, count: 0 });
+				expect(result.errors.map((e) => e.fieldErrors[0].field)).toEqual(['writable']);
+			}
+		}
+		expect(r).toMatchObject(before);
+	});
+
+	it('返すタグの writable は実効の値で、印は更新で保つ', () => {
 		const r = new HubRegistry();
 		const created = r.createTag(NEW_TAG);
-		expect(created.writable).toBe(true);
-		created.writable = false;
-		expect(r.updateTag(created.id, NEW_TAG).writable).toBe(false);
-		r.updateTagsBatch([{ ...NEW_TAG, id: created.id }], false);
-		expect(r.tag(created.id)?.writable).toBe(false);
+		expect(created).toMatchObject({ writable: true, readOnlyMark: false });
+		r.tag(created.id)!.readOnlyMark = true;
+		expect(r.updateTag(created.id, NEW_TAG)).toMatchObject({
+			writable: false,
+			readOnlyMark: true
+		});
+		expect(r.updateTagsBatch([{ ...NEW_TAG, id: created.id }], false).tags?.[0]).toMatchObject({
+			writable: false,
+			readOnlyMark: true
+		});
+		// 印のあるタグを生存信号にする変更は断る。
+		expect(() => r.updateTag(created.id, { ...NEW_TAG, writeKind: 'heartbeat' })).toThrow(
+			'生存信号'
+		);
+		// グループの許可を変えた後は、古い値を返さない。
+		r.tag(created.id)!.readOnlyMark = false;
+		r.group(NEW_TAG.collectionGroupId)!.writable = false;
+		expect(r.tagViews().find((t) => t.id === created.id)?.writable).toBe(false);
 	});
 
 	it('書けない生存信号が新しく生まれる変更だけを断り、何も変えない', () => {
@@ -199,7 +233,8 @@ describe('HubRegistry（模擬の登録）', () => {
 			writable: false
 		});
 		const a = r.tags.find((t) => t.collectionGroupId === r.groups[0].id)!;
-		const b = r.createTag({ ...NEW_TAG, name: a.name, collectionGroupId: r.groups[1].id });
+		const second = r.createTag({ ...NEW_TAG, name: a.name, collectionGroupId: r.groups[1].id });
+		const b = r.tag(second.id)!;
 		const toInput = (t: typeof a, groupId: number) =>
 			({ ...t, collectionGroupId: groupId }) as unknown as TagInput & { id: number };
 		const rows = [toInput(a, empty.id), toInput(b, empty.id)];
@@ -560,7 +595,6 @@ describe('/api/tags/:id/write の模擬（#1280 PR2）', () => {
 		const routes = createHubRoutes(registry);
 		const tag = registry.tags.find((t) => t.dataType === 'u16')!;
 		const group = registry.group(tag.collectionGroupId)!;
-		tag.writable = true;
 		group.writable = false;
 		const view = await (await call(routes, 'GET', `/api/tags/${tag.id}/write-target`)).json();
 		expect(view).toMatchObject({ writable: false, reason: 'not_writable' });
@@ -577,11 +611,11 @@ describe('/api/tags/:id/write の模擬（#1280 PR2）', () => {
 		const registry = new HubRegistry();
 		const routes = createHubRoutes(registry);
 		const tag = registry.tags.find((t) => t.dataType === 'u16')!;
-		tag.writable = false;
+		tag.readOnlyMark = true;
 		const closed = await (await call(routes, 'GET', `/api/tags/${tag.id}/write-target`)).json();
 		expect(closed).toMatchObject({ writable: false, reason: 'not_writable', target: '' });
 
-		tag.writable = true;
+		tag.readOnlyMark = false;
 		const view = await (await call(routes, 'GET', `/api/tags/${tag.id}/write-target`)).json();
 		expect(view).toMatchObject({ writable: true, destination: 'simulator' });
 		const stale = await call(routes, 'POST', `/api/tags/${tag.id}/write`, {
@@ -602,7 +636,6 @@ describe('/api/tags/:id/write の模擬（#1280 PR2）', () => {
 		const registry = new HubRegistry();
 		const routes = createHubRoutes(registry);
 		const tag = registry.tags.find((t) => t.dataType === 'string')!;
-		tag.writable = true;
 		const view = await (await call(routes, 'GET', `/api/tags/${tag.id}/write-target`)).json();
 		const ok = await call(routes, 'POST', `/api/tags/${tag.id}/write`, {
 			v: 'ABC-01',
@@ -640,7 +673,6 @@ describe('/api/heartbeats の模擬（#1502 段 2）', () => {
 			).json();
 		expect(await get()).toEqual([]);
 		const tag = registry.tags.find((t) => t.dataType === 'u16')!;
-		tag.writable = true;
 		tag.writeKind = 'heartbeat';
 		const rows = await get();
 		expect(rows).toHaveLength(1);

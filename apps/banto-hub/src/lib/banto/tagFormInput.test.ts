@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { tagFormToInput, type TagFormState } from './tagFormInput';
 import type { TagKind } from './tagRegistryAdmin';
+import { writeKindTraits } from './tagWritePermission';
 
 function form(overrides: Partial<TagFormState> = {}): TagFormState {
 	return {
@@ -68,10 +69,21 @@ describe('tagFormToInput', () => {
 		expect(tagFormToInput(heartbeat, { ...SLMP, writableArea: true }).writeKind).toBe('heartbeat');
 	});
 
+	it('編集では、番地やドライバが書けなくても保存済みの生存信号を保つ。新規は通常にする', () => {
+		const heartbeat = form({ writeKind: 'heartbeat' });
+		for (const limit of [{ driverWritable: false }, { writableArea: false }]) {
+			const traits = { ...SLMP, tagKind: 'plc' as const, ...limit };
+			const renamed = { ...heartbeat, name: 'renamed' };
+			expect(tagFormToInput(renamed, writeKindTraits(traits, true)).writeKind).toBe('heartbeat');
+			expect(tagFormToInput(heartbeat, writeKindTraits(traits, false)).writeKind).toBe('normal');
+		}
+	});
+
 	it('種類で書けないと分かるときだけ通常に揃える', () => {
 		const heartbeat = form({ writeKind: 'heartbeat' });
 		expect(tagFormToInput(heartbeat, { ...SLMP, writableArea: false }).writeKind).toBe('normal');
 		expect(tagFormToInput(heartbeat, { protocol: 'push' }).writeKind).toBe('normal');
+		expect(tagFormToInput(heartbeat, { ...SLMP, driverWritable: false }).writeKind).toBe('normal');
 		expect(tagFormToInput({ ...heartbeat, tagKind: 'computed' }, SLMP).writeKind).toBe('normal');
 		expect(tagFormToInput({ ...heartbeat, tagKind: 'db' }, SLMP).writeKind).toBe('normal');
 	});

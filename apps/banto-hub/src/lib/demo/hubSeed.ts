@@ -86,7 +86,7 @@ const ROWS: SeedRow[] = [
 	['pump_name', 'ポンプ名', 2, '40020', 'string', null, 0]
 ];
 
-export function seedTags(): Tag[] {
+export function seedTags(): Omit<Tag, 'writable'>[] {
 	return ROWS.map(([name, comment, group, address, dataType, unit, decimals], index) => ({
 		id: index + 1,
 		name,
@@ -103,7 +103,7 @@ export function seedTags(): Tag[] {
 		unit,
 		decimals,
 		enabled: true,
-		writable: true,
+		readOnlyMark: false,
 		writeKind: 'normal',
 		tagKind: 'plc',
 		expression: null,

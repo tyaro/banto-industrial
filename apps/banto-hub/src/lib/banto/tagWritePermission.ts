@@ -1,7 +1,10 @@
 /**
- * タグに書けるかの、画面の側の見込み（docs/simple-tag-setup-design.md §4.2）。
- * 一覧の列と、保存前の確認が同じ答えを使う。最終の判断はサーバー。
+ * まだ保存していない形（タグの追加・編集・複製・オフセットコピー）に書けるかの、画面の側の
+ * 見込み（docs/simple-tag-setup-design.md §4.2）。保存済みのタグの可否は、サーバーが返す
+ * `Tag.writable`（実効の値）をそのまま使う。最終の判断はサーバー。
  */
+import type { TagFormState } from './tagFormInput';
+import { parseOptionalNumber } from './tagFormNumeric';
 import type { CollectionGroup, Tag, TagKind } from './tagRegistryAdmin';
 
 export interface TagWriteTraits {
@@ -10,40 +13,75 @@ export interface TagWriteTraits {
 	protocol: string | undefined;
 	/** `POST /api/tags/parse-addresses` の `writableArea`。未着・失敗は `undefined`（判定しない）。 */
 	writableArea?: boolean;
+	/** ドライバが書込みに対応するか（`DriverInfo.capabilities.write`）。分からなければ `undefined`。 */
+	driverWritable?: boolean;
 }
 
-/** 種類だけで書けないと分かるタグか（計算・db・push・読み取り専用の番地）。 */
-export function isNeverWritable({ tagKind, protocol, writableArea }: TagWriteTraits): boolean {
+/** 種類だけで書けないと分かるタグか（計算・db・push・読み取り専用の番地とドライバ）。 */
+export function isNeverWritable({
+	tagKind,
+	protocol,
+	writableArea,
+	driverWritable
+}: TagWriteTraits): boolean {
 	if (tagKind === 'computed' || tagKind === 'db') return true;
-	return tagKind === 'plc' && (protocol === 'push' || writableArea === false);
+	return (
+		tagKind === 'plc' && (protocol === 'push' || writableArea === false || driverWritable === false)
+	);
 }
 
 /**
- * 仮の実効の可否（グループの許可・タグの印・種類）。保存済みのタグの読み取り専用の番地や
- * ドライバの能力は見ていない。管理の口の `writable` が実効の値になったら、その値に替える。
+ * 書込みの種類（通常・生存信号）を決める条件。編集では番地とドライバの「書けない」で
+ * 保存済みの種類を変えない（書けなくなる変更はサーバーが断る）。
  */
-export function provisionalWritable(
+export function writeKindTraits(traits: TagWriteTraits, editing: boolean): TagWriteTraits {
+	return editing ? { ...traits, writableArea: undefined, driverWritable: undefined } : traits;
+}
+
+/**
+ * 保存した後の実効の可否の見込み（グループの許可・印・種類）。新しいタグは印なし。
+ * `undefined` は未確認（ほかの条件では書けるが、PLC タグの番地が未解析・解析失敗）。
+ */
+export function predictedWritable(
 	group: Pick<CollectionGroup, 'writable'> | undefined,
-	tag: Pick<Tag, 'writable'> | undefined,
+	readOnlyMark: boolean,
 	traits: TagWriteTraits
+): boolean | undefined {
+	if (group?.writable !== true || readOnlyMark || isNeverWritable(traits)) return false;
+	return traits.tagKind === 'plc' && traits.writableArea === undefined ? undefined : true;
+}
+
+/**
+ * 編集で、書込みの可否に効く欄が保存済みのタグのままか。そのままならサーバーの
+ * `Tag.writable` を出せる。
+ */
+export function keepsSavedWritable(
+	form: Pick<
+		TagFormState,
+		'tagKind' | 'collectionGroupId' | 'address' | 'dataType' | 'stringLength' | 'stringEncoding'
+	>,
+	saved: Tag
 ): boolean {
-	return group?.writable === true && tag?.writable !== false && !isNeverWritable(traits);
+	return (
+		form.tagKind === saved.tagKind &&
+		form.collectionGroupId === String(saved.collectionGroupId) &&
+		form.address === saved.address &&
+		form.dataType === saved.dataType &&
+		// 文字列長と文字コードは文字列の型でだけ効く。
+		(form.dataType !== 'string' ||
+			(parseOptionalNumber(form.stringLength) === (saved.stringLength ?? undefined) &&
+				form.stringEncoding === saved.stringEncoding))
+	);
 }
 
 /**
  * 複製・オフセットコピーで、書けないタグから書けるタグができるか（§4.4。追加の前に示す）。
- * 新しいタグには印が付かない。
+ * 新しいタグには印が付かない。写しの可否が未確認の間も、安全側に倒して真にする。
  */
 export function copyBecomesWritable(
-	source: {
-		group: Pick<CollectionGroup, 'writable'> | undefined;
-		tag: Pick<Tag, 'writable'>;
-		traits: TagWriteTraits;
-	},
-	copy: { group: Pick<CollectionGroup, 'writable'> | undefined; traits: TagWriteTraits }
+	source: Pick<Tag, 'writable'>,
+	group: Pick<CollectionGroup, 'writable'> | undefined,
+	traits: TagWriteTraits
 ): boolean {
-	return (
-		!provisionalWritable(source.group, source.tag, source.traits) &&
-		provisionalWritable(copy.group, undefined, copy.traits)
-	);
+	return !source.writable && predictedWritable(group, false, traits) !== false;
 }

@@ -301,7 +301,7 @@ test('Hub /tags: 書けないタグの複製・オフセットコピーは、書
 	await page.goto(TAGS_URL);
 	await groupNode(page, 'pump').click();
 	await expect(page.getByRole('gridcell', { name: 'pump_flow', exact: true })).toBeVisible();
-	// 印のあるタグは画面から作れないので、模擬の口へ直接送る。
+	// 書けない元は、読み取り専用の番地に置く（本文の形は画面の追加と同じ）。
 	const status = await page.evaluate(async () => {
 		const tags: { name: string; collectionGroupId: number }[] = await (
 			await window.fetch('/api/tags')
@@ -310,13 +310,12 @@ test('Hub /tags: 書けないタグの複製・オフセットコピーは、書
 			method: 'POST',
 			headers: { 'Content-Type': 'application/json' },
 			body: JSON.stringify({
-				name: 'demo_marked',
+				name: 'demo_readonly',
 				collectionGroupId: tags.find((t) => t.name === 'pump_flow')!.collectionGroupId,
-				address: '40300',
+				address: '30300',
 				dataType: 'u16',
 				decimals: 0,
-				enabled: true,
-				writable: false
+				enabled: true
 			})
 		});
 		(window as unknown as { __tagPosts: string[] }).__tagPosts.length = 0;
@@ -324,26 +323,30 @@ test('Hub /tags: 書けないタグの複製・オフセットコピーは、書
 	});
 	expect(status).toBe(201);
 	const search = page.getByPlaceholder('外部名・名前・アドレスで検索');
-	await search.fill('demo_marked');
-	const marked = page.getByRole('gridcell', { name: 'demo_marked', exact: true });
+	await search.fill('demo_readonly');
+	const readOnly = page.getByRole('gridcell', { name: 'demo_readonly', exact: true });
 
-	// オフセットコピーのプレビュー。
+	// オフセットコピーは同じ領域に写るので、写しも書けない（注意は出ない）。
 	await page.getByTestId('tag-selection-mode-toggle').click();
-	await marked.click();
+	await readOnly.click();
 	await page.getByTestId('tag-bulk-offset-copy-open').click();
 	await page.getByTestId('tag-bulk-offset-copy-words').fill('10');
-	await expect(page.getByTestId('tag-bulk-offset-copy-becomes-writable')).toContainText(
-		'書き込み不可のタグ 1 件'
-	);
+	await expect(
+		page.locator('[data-testid="tag-bulk-offset-copy-preview-table"] tbody tr')
+	).toContainText('30');
+	await expect(page.getByTestId('tag-bulk-offset-copy-becomes-writable')).toHaveCount(0);
 	await page.getByTestId('tag-selection-mode-toggle').click();
 
-	// 単体の複製。読み取り専用の番地を入れると消える。
-	await marked.click();
+	// 単体の複製。書ける番地を入れると出て、読み取り専用の番地では消える。
+	await readOnly.click();
 	await page.getByTestId('tag-duplicate-button').click();
 	const create = page.getByRole('complementary', { name: '新規作成' });
 	const note = create.getByTestId('tag-duplicate-becomes-writable');
+	await expect(create.getByRole('heading', { name: '複製元との差分' })).toBeVisible();
+	await expect(note).toHaveCount(0);
+	await create.getByLabel('アドレス').fill('40310');
 	await expect(note).toBeVisible();
-	await create.getByLabel('アドレス').fill('30300');
+	await create.getByLabel('アドレス').fill('30310');
 	await expect(note).toHaveCount(0);
 	await create.getByLabel('アドレス').fill('40310');
 	await expect(note).toBeVisible();
@@ -361,12 +364,12 @@ test('Hub /tags: 書けないタグの複製・オフセットコピーは、書
 	// 番地の入力の後に走る検査だけの送信（dryRun）は、間に合えば混ざる。
 	for (const post of result.posts) expect(post).not.toContain('writable');
 	expect(result.posts.filter((post) => JSON.parse(post).dryRun !== true)).toHaveLength(1);
-	expect(result.tags.find((t) => t.name === 'demo_marked_copy')).toMatchObject({
+	expect(result.tags.find((t) => t.name === 'demo_readonly_copy')).toMatchObject({
 		address: '40310',
 		writable: true
 	});
-	expect(result.tags.find((t) => t.name === 'demo_marked')).toMatchObject({
-		address: '40300',
+	expect(result.tags.find((t) => t.name === 'demo_readonly')).toMatchObject({
+		address: '30300',
 		writable: false
 	});
 	expect(traffic.forbidden()).toEqual([]);

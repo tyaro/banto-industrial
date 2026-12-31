@@ -27,6 +27,22 @@ import {
 import { demoDrivers } from './hubDrivers';
 import { seedConnections, seedGroups, seedTags } from './hubSeed';
 
+/** 持つ形。書込みの可否は印（`readOnlyMark`）だけを持ち、`writable` は返すときに計算する。 */
+export type StoredTag = Omit<Tag, 'writable'>;
+
+/** 本物と同じく、入力の `writable` は値（`null` を含む）によらず断る。 */
+function writableFieldErrors(input: TagInput): FieldError[] {
+	return 'writable' in input
+		? [
+				{
+					field: 'writable',
+					message:
+						'タグの入力では書込みの可否を決められません。writable を省いて送ってください（可否はグループの書込みの許可と番地の種類で決まります）。'
+				}
+			]
+		: [];
+}
+
 export interface FieldError {
 	field: string;
 	message: string;
@@ -77,7 +93,7 @@ export type RegistryListener = (revision: number) => void;
 export class HubRegistry {
 	connections: PlcConnection[] = seedConnections();
 	groups: CollectionGroup[] = seedGroups();
-	tags: Tag[] = seedTags();
+	tags: StoredTag[] = seedTags();
 	readonly #publication = new Map<number, PublicationSettings>();
 	readonly drivers: DriverInfo[] = demoDrivers();
 	revision = 1;
@@ -156,7 +172,7 @@ export class HubRegistry {
 		return this.groups.find((g) => g.id === id);
 	}
 
-	tag(id: number): Tag | undefined {
+	tag(id: number): StoredTag | undefined {
 		return this.tags.find((t) => t.id === id);
 	}
 
@@ -246,9 +262,9 @@ export class HubRegistry {
 	}
 
 	/** 実効の可否（グループの許可・タグの印・書ける種類。本物の `write_permission.rs`）。 */
-	tagWritable(tag: Tag): boolean {
+	tagWritable(tag: StoredTag): boolean {
 		const group = this.group(tag.collectionGroupId);
-		if (!tag.writable || !group?.writable) return false;
+		if (tag.readOnlyMark || !group?.writable) return false;
 		if (tag.tagKind === 'internal') return true;
 		if (tag.tagKind !== 'plc' || this.connection(group.plcConnectionId)?.protocol === 'push') {
 			return false;
@@ -257,7 +273,16 @@ export class HubRegistry {
 		return parsed.ok && parsed.writableArea === true;
 	}
 
-	#unwritableHeartbeats(): Tag[] {
+	/** 管理の口が返す形（`writable` は実効の値）。 */
+	tagView(tag: StoredTag): Tag {
+		return { ...tag, writable: this.tagWritable(tag) };
+	}
+
+	tagViews(): Tag[] {
+		return this.tags.map((t) => this.tagView(t));
+	}
+
+	#unwritableHeartbeats(): StoredTag[] {
 		return this.tags.filter((t) => t.writeKind === 'heartbeat' && !this.tagWritable(t));
 	}
 
@@ -339,7 +364,7 @@ export class HubRegistry {
 	validateTag(
 		input: TagInput,
 		selfId: number | null,
-		pending: Tag[] = [],
+		pending: StoredTag[] = [],
 		checkNameDup = true
 	): FieldError[] {
 		const errors: FieldError[] = [];
@@ -379,10 +404,7 @@ export class HubRegistry {
 			input.writeKind ?? (selfId === null ? undefined : this.tag(selfId)?.writeKind) ?? 'normal';
 		const tagKind = input.tagKind ?? 'plc';
 		const push = group && this.connection(group.plcConnectionId)?.protocol === 'push';
-		if (
-			mergedKind === 'heartbeat' &&
-			(input.writable === false || tagKind === 'db' || tagKind === 'computed' || push)
-		) {
+		if (mergedKind === 'heartbeat' && (tagKind === 'db' || tagKind === 'computed' || push)) {
 			errors.push({
 				field: 'writeKind',
 				message: '生存信号（heartbeat）は書き込み可のタグにだけ設定できます'
@@ -391,7 +413,7 @@ export class HubRegistry {
 		return errors;
 	}
 
-	#buildTag(id: number, input: TagInput, revision: number, current?: Tag): Tag {
+	#buildTag(id: number, input: TagInput, revision: number, current?: StoredTag): StoredTag {
 		return {
 			id,
 			name: input.name.trim(),
@@ -409,8 +431,8 @@ export class HubRegistry {
 			unit: input.unit ?? null,
 			decimals: input.decimals,
 			enabled: input.enabled,
-			// 作成で省けば印なし、更新で省けば今の印を保つ。
-			writable: input.writable ?? current?.writable ?? true,
+			// 入力では変えられない。作成は印なし、更新は今の印を保つ。
+			readOnlyMark: current?.readOnlyMark ?? false,
 			writeKind: input.writeKind ?? current?.writeKind ?? 'normal',
 			tagKind: input.tagKind ?? 'plc',
 			expression: input.expression ?? null,
@@ -420,25 +442,29 @@ export class HubRegistry {
 	}
 
 	createTag(input: TagInput): Tag {
+		const rejected = writableFieldErrors(input);
+		if (rejected.length > 0) throw new DemoValidationError(rejected);
 		const errors = this.validateTag(input, null);
 		if (errors.length > 0) throw new DemoValidationError(errors);
 		const created = this.#buildTag(this.#nextTagId, input, 1);
 		this.#apply({ tags: [...this.tags, created] });
 		this.#nextTagId += 1;
-		return created;
+		return this.tagView(created);
 	}
 
 	updateTag(id: number, input: TagInput): Tag {
 		const current = this.tag(id);
 		if (!current) throw new DemoNotFoundError('tags', id);
+		const rejected = writableFieldErrors(input);
+		if (rejected.length > 0) throw new DemoValidationError(rejected);
 		if (input.expectedRevision !== undefined && input.expectedRevision !== current.revision) {
-			throw new DemoRevisionConflictError(current);
+			throw new DemoRevisionConflictError(this.tagView(current));
 		}
 		const errors = this.validateTag(input, id);
 		if (errors.length > 0) throw new DemoValidationError(errors);
 		const updated = this.#buildTag(id, input, current.revision + 1, current);
 		this.#apply({ tags: this.tags.map((t) => (t.id === id ? updated : t)) });
-		return updated;
+		return this.tagView(updated);
 	}
 
 	deleteTag(id: number): void {
@@ -449,8 +475,13 @@ export class HubRegistry {
 
 	/** 一括の作成。エラーがあれば 1 本も作らない。`dryRun` は検証だけ。 */
 	createTagsBatch(inputs: TagInput[], dryRun: boolean) {
+		const rejected = inputs.flatMap((input, index) => {
+			const fieldErrors = writableFieldErrors(input);
+			return fieldErrors.length > 0 ? [{ index, fieldErrors }] : [];
+		});
+		if (rejected.length > 0) return { ok: false, dryRun, count: 0, errors: rejected };
 		const errors: { index: number; fieldErrors: FieldError[] }[] = [];
-		const pending: Tag[] = [];
+		const pending: StoredTag[] = [];
 		let nextId = this.#nextTagId;
 		inputs.forEach((input, index) => {
 			const fieldErrors = this.validateTag(input, null, pending);
@@ -461,12 +492,23 @@ export class HubRegistry {
 		this.#apply({ tags: [...this.tags, ...pending] }, dryRun);
 		if (dryRun) return { ok: true, dryRun, count: inputs.length, errors };
 		this.#nextTagId = nextId;
-		return { ok: true, dryRun, count: pending.length, errors, tags: pending };
+		return {
+			ok: true,
+			dryRun,
+			count: pending.length,
+			errors,
+			tags: pending.map((t) => this.tagView(t))
+		};
 	}
 
 	updateTagsBatch(rows: (TagInput & { id: number })[], dryRun: boolean) {
+		const rejected = rows.flatMap((row, index) => {
+			const fieldErrors = writableFieldErrors(row);
+			return fieldErrors.length > 0 ? [{ index, id: row.id, fieldErrors }] : [];
+		});
+		if (rejected.length > 0) return { ok: false, dryRun, count: 0, errors: rejected };
 		const errors: { index: number; id: number; fieldErrors: FieldError[] }[] = [];
-		const updates: Tag[] = [];
+		const updates: StoredTag[] = [];
 		rows.forEach((row, index) => {
 			const current = this.tag(row.id);
 			if (!current) {
@@ -512,7 +554,13 @@ export class HubRegistry {
 		const byId = new Map(updates.map((t) => [t.id, t]));
 		this.#apply({ tags: this.tags.map((t) => byId.get(t.id) ?? t) }, dryRun);
 		if (dryRun) return { ok: true, dryRun, count: rows.length, errors };
-		return { ok: true, dryRun, count: updates.length, errors, tags: updates };
+		return {
+			ok: true,
+			dryRun,
+			count: updates.length,
+			errors,
+			tags: updates.map((t) => this.tagView(t))
+		};
 	}
 
 	deleteTagsBatch(ids: number[]) {
@@ -536,7 +584,7 @@ export class HubRegistry {
 	}
 
 	/** `接続名.グループ名.タグ名`（購読・値の `tag`）。 */
-	externalName(tag: Tag): string | null {
+	externalName(tag: StoredTag): string | null {
 		const group = this.group(tag.collectionGroupId);
 		const connection = group ? this.connection(group.plcConnectionId) : undefined;
 		return group && connection ? `${connection.name}.${group.name}.${tag.name}` : null;

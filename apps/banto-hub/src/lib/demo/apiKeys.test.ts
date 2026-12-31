@@ -71,7 +71,6 @@ describe('API キーのデモ', () => {
 	it('書込みの増分を確認できる。失効後はプレビューのみ可能', async () => {
 		const { call, registry } = setup();
 		const tag = registry.tags[0];
-		tag.writable = true;
 		await call('POST', '/1/revoke');
 		const p = await (await call('GET', '/1/upgrade-preview')).json();
 		expect(p.revokedAt).toBeTruthy();

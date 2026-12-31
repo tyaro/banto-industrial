@@ -45,7 +45,7 @@ export interface TagFormState {
  */
 export function tagFormToInput(
 	form: TagFormState,
-	target: Pick<TagWriteTraits, 'protocol' | 'writableArea'>
+	target: Pick<TagWriteTraits, 'protocol' | 'writableArea' | 'driverWritable'>
 ): TagInput {
 	const isString = form.dataType === 'string';
 	return {

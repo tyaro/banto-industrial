@@ -129,11 +129,13 @@ export function environmentLabel(simulation: boolean | undefined): string {
 
 /**
  * 保存前確認領域の「書き込み許可」行。`writable` は `tagWritePermission.ts` の
- * `provisionalWritable`。計算・db は、書けない理由を添える。
+ * `predictedWritable`（`undefined` は未確認）か、保存済みの `Tag.writable`。
+ * 計算・db は、書けない理由を添える。
  */
-export function writePermissionLabel(tagKind: TagKind, writable: boolean): string {
+export function writePermissionLabel(tagKind: TagKind, writable: boolean | undefined): string {
 	if (tagKind === 'computed') return '不許可（演算タグは書き込み不可）';
 	if (tagKind === 'db') return '不許可（db タグは読み取り専用）';
+	if (writable === undefined) return '未確認';
 	return writable ? '許可' : '不許可';
 }
 

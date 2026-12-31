@@ -31,6 +31,7 @@ function makeTag(overrides: Partial<Tag> = {}): Tag {
 		decimals: 1,
 		enabled: true,
 		writable: true,
+		readOnlyMark: false,
 		writeKind: 'normal',
 		tagKind: 'plc',
 		expression: null,

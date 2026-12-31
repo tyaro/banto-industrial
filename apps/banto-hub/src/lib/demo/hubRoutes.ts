@@ -399,7 +399,7 @@ export function createHubRoutes(registry: HubRegistry = new HubRegistry()): Demo
 		},
 
 		// --- タグ ---
-		{ method: 'GET', path: '/api/tags', handle: () => json(registry.tags) },
+		{ method: 'GET', path: '/api/tags', handle: () => json(registry.tagViews()) },
 		{
 			method: 'POST',
 			path: '/api/tags',
@@ -410,7 +410,18 @@ export function createHubRoutes(registry: HubRegistry = new HubRegistry()): Demo
 		{
 			method: 'POST',
 			path: '/api/tags/list',
-			handle: guarded(async (req) => json(listTags(registry.tags, await req.json<ListParams>())))
+			handle: guarded(async (req) => {
+				const params = await req.json<ListParams>();
+				if (
+					params.sort?.some((s) => s.field === 'writable') ||
+					params.filters?.some((f) => f.field === 'writable')
+				) {
+					throw new DemoValidationError([
+						{ field: 'writable', message: 'タグの一覧は writable で絞り込み・並べ替えできません。' }
+					]);
+				}
+				return json(listTags(registry.tagViews(), params));
+			})
 		},
 		{
 			method: 'GET',
@@ -495,7 +506,7 @@ export function createHubRoutes(registry: HubRegistry = new HubRegistry()): Demo
 			handle: guarded((req) => {
 				const tag = registry.tag(idOf(req));
 				if (!tag) throw new DemoNotFoundError('tags', idOf(req));
-				return json(tag);
+				return json(registry.tagView(tag));
 			})
 		},
 		{
