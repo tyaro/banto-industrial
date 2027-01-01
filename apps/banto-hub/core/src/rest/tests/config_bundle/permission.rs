@@ -2,8 +2,11 @@
 //! （docs/simple-tag-setup-design.md §4.3〜§4.5）。
 use super::super::group_write_permission::{send, start, switch, tag_id};
 use super::*;
+use crate::audit::AuditActor;
 use crate::config_bundle::{ownership::Carry, snapshot::Target};
+use crate::hub::group_write::{Request as PermissionRequest, SwitchError};
 use axum::http::Request;
+use banto_core::BantoError;
 
 const VALUE: &str = "/api/v1/values/line1.fast.count";
 
@@ -664,4 +667,79 @@ async fn a_failed_reflection_does_not_release_a_hold() {
     assert!(!env.manager.bundle_pending());
     assert_eq!(writable(&env, "line1.slow.aside"), Some(true));
     assert_eq!(writable(&env, "line1.fast.count"), Some(false));
+}
+
+/// 反映待ちになる前に入口を通り、鍵を待っていた専用の口の操作は、反映が失敗した後も断る。
+/// 停止は、版を指定した再反映で宣言した束が反映されるまで解けない。
+#[tokio::test]
+async fn a_queued_permission_change_is_refused_while_the_reflection_is_pending() {
+    let env = test_env().await;
+    let mut body = with_slow();
+    put(&env, &body).await;
+    hold(&env, "fast").await;
+    let (id, _) = permission_path(&env, "fast").await;
+    let shown = env.manager.group_write_permission(id).await.unwrap();
+    let shown = serde_json::to_value(shown).unwrap();
+    let request: PermissionRequest = serde_json::from_value(json!({"writable":true})).unwrap();
+
+    // `fast` は宣言に入れたまま変えず、`slow` の周期だけを変える。
+    body["groups"][1]["periodMs"] = json!(500);
+    execute(
+        &env,
+        "CREATE TRIGGER fail_reflect BEFORE DELETE ON hub_config_bundle_pending
+         BEGIN SELECT RAISE(ABORT,'fail'); END",
+    )
+    .await;
+    let reply = put(&env, &body).await;
+    assert_eq!(reply["applied"], false);
+
+    let audits = async || -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM audit_log WHERE resource='group_write_permission'")
+            .fetch_one(&env.pool)
+            .await
+            .unwrap()
+    };
+    let before = audits().await;
+    let refused = |error: SwitchError| match error {
+        SwitchError::Banto(BantoError::Conflict { message, .. }) => {
+            assert!(message.starts_with("設定の再反映が必要です。"), "{message}")
+        }
+        _ => panic!("反映待ちの Conflict ではない"),
+    };
+    refused(
+        env.manager
+            .replace_group_write_permission(
+                id,
+                request,
+                shown["confirmation"].as_str().unwrap(),
+                &AuditActor::account("testadmin", 1, None, "admin"),
+            )
+            .await
+            .expect_err("refused"),
+    );
+    let tag = tag_id(&env, "count").await;
+    refused(
+        env.manager
+            .clear_read_only_for_test(id, tag)
+            .await
+            .expect_err("refused"),
+    );
+    let current = env.manager.group_write_permission(id).await.unwrap();
+    assert_eq!(serde_json::to_value(current).unwrap()["held"], true);
+    assert_eq!(audits().await, before);
+
+    execute(&env, "DROP TRIGGER fail_reflect").await;
+    let mut reapply = session_request(
+        "POST",
+        "/api/collection/reapply",
+        Some(&env.admin_token),
+        None,
+    );
+    reapply.headers_mut().insert(
+        "x-banto-expected-saved-revision",
+        reply["savedRevision"].as_str().unwrap().parse().unwrap(),
+    );
+    let (status, _) = session_call(&env.router, reapply).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(writable(&env, "line1.fast.count"), Some(true));
 }

@@ -707,12 +707,17 @@ impl CollectorManager {
     }
 
     /// 確認した内容（`expected`）のグループを、変更のために読む。`rebuild_lock` を握って呼ぶ。
+    /// 反映待ちの間は断る。
     async fn read_confirmed(
         &self,
         tx: &mut sqlx::SqliteConnection,
         id: i64,
         expected: &str,
     ) -> Result<State, SwitchError> {
+        // 入口の検査の後に鍵を待った操作は、反映が失敗して鍵が空いた後にここへ来る。
+        if self.bundle_pending() {
+            return Err(conflict("設定の再反映が必要です。再反映か是正が済んでから、最新の内容を確認してやり直してください。"));
+        }
         let mut state = State::read(tx, self.registry(), id).await?;
         state.held = self.held_at(id);
         if state.confirmation() != expected {
