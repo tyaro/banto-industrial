@@ -105,6 +105,10 @@ async fn permission_path(env: &TestEnv, name: &str) -> (i64, String) {
 }
 
 async fn permission_audit(env: &TestEnv) -> Value {
+    last_audit(env).await["groupWritableChanges"].clone()
+}
+
+async fn last_audit(env: &TestEnv) -> Value {
     let detail: String = sqlx::query_scalar(
         "SELECT detail FROM audit_log WHERE resource='config_bundle' AND result='ok'
          ORDER BY id DESC LIMIT 1",
@@ -112,8 +116,7 @@ async fn permission_audit(env: &TestEnv) -> Value {
     .fetch_one(&env.pool)
     .await
     .unwrap();
-    let detail: Value = serde_json::from_str(&detail).unwrap();
-    detail["groupWritableChanges"].clone()
+    serde_json::from_str(&detail).unwrap()
 }
 
 #[tokio::test]
@@ -509,6 +512,18 @@ async fn hold(env: &TestEnv, name: &str) {
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
 }
 
+fn held(names: &[&str]) -> Value {
+    names
+        .iter()
+        .map(|name| json!({"connection":"line1","group":name}))
+        .collect()
+}
+
+/// `newlyWritable` の 1 グループ。経路は全部公開。
+fn newly(connection: &str, group: &str, tags: &[&str]) -> Value {
+    json!({"connection":connection,"group":group,"tags":tags,"writeRoutes":["rest","grpc","mcp"]})
+}
+
 fn writable(env: &TestEnv, tag: &str) -> Option<bool> {
     env.manager.tag_map().get(tag).map(|entry| entry.writable)
 }
@@ -654,6 +669,7 @@ async fn a_failed_reflection_does_not_release_a_hold() {
     .await;
     let reply = put(&env, &body).await;
     assert_eq!(reply["applied"], false);
+    assert_eq!(reply["heldGroups"], held(&["fast"]));
 
     execute(&env, "DROP TRIGGER fail_reflect").await;
     body["groups"] = json!([group("slow", true)]);
@@ -777,4 +793,167 @@ async fn a_queued_permission_change_is_refused_while_the_reflection_is_pending()
     let (status, _) = session_call(&env.router, reapply).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(writable(&env, "line1.fast.count"), Some(true));
+}
+
+/// 実効で書けるタグの外部名。
+async fn effective(env: &TestEnv) -> std::collections::BTreeSet<String> {
+    let mut conn = env.pool.acquire().await.unwrap();
+    let registry = env.manager.registry();
+    let ids = crate::write_permission::effective_writable_tags(&mut conn, registry, None)
+        .await
+        .unwrap();
+    sqlx::query_as::<_, (i64, String)>(
+        "SELECT t.id,c.name||'.'||g.name||'.'||t.name FROM tags t
+         JOIN collection_groups g ON g.id=t.collection_group_id
+         JOIN plc_connections c ON c.id=g.plc_connection_id",
+    )
+    .fetch_all(&mut *conn)
+    .await
+    .unwrap()
+    .into_iter()
+    .filter(|(id, _)| ids.contains(id))
+    .map(|(_, name)| name)
+    .collect()
+}
+
+/// 一覧は、適用の前後で実際に書けるようになるタグと一致する。確認の後に別の口で同じグループへ
+/// タグが足されたら、確認し直す。
+#[tokio::test]
+async fn newly_writable_tags_match_what_the_apply_opens() {
+    let env = test_env().await;
+    let in_group = |connection: &str, group: &str, name: &str, address: &str| {
+        let mut row = tag(name, address);
+        row["connection"] = json!(connection);
+        row["group"] = json!(group);
+        row
+    };
+    let mut body = with_slow();
+    body["groups"][0]["writable"] = json!(false);
+    let gone = tag("gone", "D105");
+    body["tags"].as_array_mut().unwrap().push(gone);
+    let reply = put(&env, &body).await;
+    assert_eq!(
+        reply["newlyWritable"],
+        json!([newly("line1", "slow", &["aside"])])
+    );
+    execute(&env, "UPDATE tags SET writable=0 WHERE name='other'").await;
+    execute(
+        &env,
+        "INSERT INTO tags(name,collection_group_id,address,data_type,enabled,tag_kind,expression)
+         SELECT 'sum',id,'','f64',0,'computed','1 + 1' FROM collection_groups WHERE name='fast'",
+    )
+    .await;
+
+    // `fast` を開き、`gone` を消し、`slow` にタグを、`line2` に新しいグループを足す。
+    let mut line2 = body["connections"][0].clone();
+    line2["name"] = json!("line2");
+    body["connections"].as_array_mut().unwrap().push(line2);
+    body["groups"][0]["writable"] = json!(true);
+    for (name, writable) in [("open", true), ("shut", false)] {
+        let mut row = group(name, writable);
+        row["connection"] = json!("line2");
+        body["groups"].as_array_mut().unwrap().push(row);
+    }
+    body["tags"] = json!([
+        tag("count", "D110"),
+        tag("other", "D101"),
+        in_group("line1", "slow", "aside", "D111"),
+        in_group("line1", "slow", "extra", "D112"),
+        in_group("line2", "open", "first", "D113"),
+        in_group("line2", "shut", "second", "D114"),
+    ]);
+    body["wordBlocks"] = json!([]);
+    body["prune"] = json!(true);
+    let expected = |fast: &[&str]| {
+        json!([
+            newly("line1", "fast", fast),
+            newly("line1", "slow", &["extra"]),
+            newly("line2", "open", &["first"])
+        ])
+    };
+    let (old, shown) = preview(&env, body.clone()).await;
+    assert_eq!(shown["newlyWritable"], expected(&["count"]));
+    assert_eq!(removed(&shown), [("tag".into(), "gone".into())]);
+
+    let (id, _) = permission_path(&env, "fast").await;
+    let manual = json!({"name":"manual","collectionGroupId":id,"address":"D115",
+        "dataType":"i16","writeKind":"normal"});
+    let (status, reply) = admin_post(&env.router, "/api/tags", &env.admin_token, manual).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    apply(&env, &body, &old, StatusCode::PRECONDITION_FAILED).await;
+
+    let before = effective(&env).await;
+    let (etag, shown) = preview(&env, body.clone()).await;
+    assert_eq!(shown["newlyWritable"], expected(&["count", "manual"]));
+    assert_eq!(shown["heldGroups"], json!([]));
+    let saved = apply(&env, &body, &etag, StatusCode::OK).await;
+    assert_eq!(saved["newlyWritable"], shown["newlyWritable"]);
+    let opened: Vec<String> = effective(&env).await.difference(&before).cloned().collect();
+    let listed: Vec<String> = shown["newlyWritable"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|g| {
+            let text = |v: &Value| v.as_str().unwrap().to_owned();
+            let prefix = format!("{}.{}", text(&g["connection"]), text(&g["group"]));
+            let tags = g["tags"].as_array().unwrap().iter();
+            tags.map(|t| format!("{prefix}.{}", text(t)))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(listed, opened);
+    assert_eq!(
+        last_audit(&env).await["newlyWritable"],
+        json!({"tagCount":4,"writeRoutes":["rest","grpc","mcp"]})
+    );
+
+    // 差分ゼロでも欄は出る。増えない適用の監査には残さない。
+    let (etag, _) = preview(&env, body.clone()).await;
+    let same = apply(&env, &body, &etag, StatusCode::OK).await;
+    assert_eq!(same["saved"], false);
+    assert_eq!(same["newlyWritable"], json!([]));
+    assert_eq!(same["heldGroups"], json!([]));
+    body["groups"][0]["periodMs"] = json!(500);
+    put(&env, &body).await;
+    assert_eq!(last_audit(&env).await.get("newlyWritable"), None);
+
+    // ドライバに書込みの能力が無ければ、許可しても書けない。
+    let env = test_env_with_drivers(crate::test_support::drivers_with_read_only_slmp()).await;
+    assert_eq!(put(&env, &plain(true)).await["newlyWritable"], json!([]));
+}
+
+/// 止まっているグループは `heldGroups` に出る。動き始めるのは、宣言して差分があるときだけ。
+#[tokio::test]
+async fn held_groups_are_named_until_the_bundle_releases_them() {
+    let env = test_env().await;
+    put(&env, &with_slow()).await;
+    for name in ["fast", "slow"] {
+        hold(&env, name).await;
+    }
+    let mut body = plain(true);
+    let mut only_tags = plain(true);
+    only_tags["groups"] = json!([]);
+    only_tags["tags"] = json!([tag("count", "D102")]);
+
+    // 差分ゼロと、タグだけの宣言では動き始めない。宣言に無い `slow` は出さない。
+    let (etag, _) = preview(&env, body.clone()).await;
+    let same = apply(&env, &body, &etag, StatusCode::OK).await;
+    let saved = put(&env, &only_tags).await;
+    for reply in [same, saved] {
+        assert_eq!(reply["applied"], false, "{reply}");
+        assert_eq!(reply["newlyWritable"], json!([]), "{reply}");
+        assert_eq!(reply["heldGroups"], held(&["fast"]), "{reply}");
+    }
+
+    body["groups"][0]["periodMs"] = json!(500);
+    let (etag, shown) = preview(&env, body.clone()).await;
+    let released = json!([newly("line1", "fast", &["count", "other"])]);
+    assert_eq!(shown["newlyWritable"], released);
+    assert_eq!(shown["heldGroups"], held(&["fast"]));
+    let reply = apply(&env, &body, &etag, StatusCode::OK).await;
+    assert_eq!(reply["applied"], true, "{reply}");
+    assert_eq!(reply["newlyWritable"], released);
+    assert_eq!(reply["heldGroups"], json!([]));
+    assert_eq!(writable(&env, "line1.fast.count"), Some(true));
+    assert_eq!(writable(&env, "line1.slow.aside"), Some(false));
 }

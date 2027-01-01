@@ -6,10 +6,13 @@ mod tests;
 use super::{
     error, external_name,
     snapshot::{tag_key, Snapshot},
-    Bundle, FieldError, Resource, Serialize, Value, ALLOWED, DUPLICATE,
+    Bundle, FieldError, Group, Resource, Serialize, Tag, Value, ALLOWED, DUPLICATE,
     MAX_COLLECTED_TAGS_PER_GROUP, SLMP, WRITE_KIND_HEARTBEAT,
 };
+use crate::hub::{group_write, publication::Route};
+use crate::write_permission::{blocked_only_by_mark, write_capability, WriteCapability};
 use serde_json::json;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Default, Serialize, Debug)]
@@ -62,6 +65,10 @@ fn fields(row: &impl Resource) -> BTreeMap<String, Value> {
 }
 
 impl Diff {
+    pub(crate) fn changed(&self) -> bool {
+        !self.add.is_empty() || !self.change.is_empty() || !self.remove.is_empty()
+    }
+
     pub(crate) fn prune_blocked(&self) -> bool {
         self.remove.iter().any(|v| v.get("blockedBy").is_some())
     }
@@ -170,13 +177,121 @@ pub(crate) struct ReadOnlyTag {
 /// 保存済みの、印があるすべてのタグを、名前の順で返す（番地の種類とグループの許可によらない）。
 pub(crate) fn read_only_marks(snapshot: &Snapshot) -> Vec<ReadOnlyTag> {
     snapshot
-        .marked
-        .keys()
-        .cloned()
-        .map(|(connection, group, name)| ReadOnlyTag {
-            connection,
-            group,
-            name,
+        .tag_rows
+        .iter()
+        .filter(|(_, row)| !row.stored_writable)
+        .map(|((connection, group, name), _)| ReadOnlyTag {
+            connection: connection.clone(),
+            group: group.clone(),
+            name: name.clone(),
+        })
+        .collect()
+}
+
+/// 適用した後に残るタグ。`declared` と `stored`（保存済みの行）の少なくとも一方がある。
+struct Remaining<'a> {
+    declared: Option<&'a Tag>,
+    stored: Option<&'a banto_tags::Tag>,
+    /// 宣言したグループと、保存済みのグループ。
+    new_group: Option<&'a Group>,
+    old_group: Option<&'a Group>,
+    protocol: &'a str,
+}
+
+impl Remaining<'_> {
+    /// 適用した後のグループの許可。宣言に無いグループは保存済みの値。
+    fn allowed(&self) -> bool {
+        self.new_group
+            .or(self.old_group)
+            .is_some_and(|g| g.writable)
+    }
+
+    /// 適用した後の行。印は保存済みのまま（新しいタグには付かない）。
+    fn row(&self) -> Cow<'_, banto_tags::Tag> {
+        match (self.declared, self.stored) {
+            (None, Some(row)) => Cow::Borrowed(row),
+            (Some(t), Some(row)) => Cow::Owned(banto_tags::Tag {
+                address: t.address.clone(),
+                data_type: t.data_type.clone(),
+                ..row.clone()
+            }),
+            (Some(t), None) => Cow::Owned(new_row(t)),
+            (None, None) => unreachable!("宣言か保存済みの行がある"),
+        }
+    }
+}
+
+/// 宣言で新しく作るタグの行。種類の判定に使わない欄は既定値。
+fn new_row(t: &Tag) -> banto_tags::Tag {
+    banto_tags::Tag {
+        id: 0,
+        name: t.name.clone(),
+        comment: String::new(),
+        collection_group_id: 0,
+        address: t.address.clone(),
+        data_type: t.data_type.clone(),
+        string_length: None,
+        string_encoding: "utf8".into(),
+        raw_lo: None,
+        raw_hi: None,
+        eng_lo: None,
+        eng_hi: None,
+        unit: None,
+        decimals: 0,
+        enabled: t.enabled,
+        stored_writable: true,
+        write_kind: t.write_kind.clone(),
+        tag_kind: banto_tags::PLC_TAG_KIND.into(),
+        expression: None,
+        retain: false,
+        revision: 0,
+    }
+}
+
+/// この適用で消える、宣言に無いタグか。
+fn removed(snapshot: &Snapshot, desired: &Bundle, t: &Tag) -> bool {
+    desired.prune && snapshot.ownership.removable(t, &desired.bundle).is_some()
+}
+
+/// 適用した後に残る全部のタグを、名前の順で返す。
+fn remaining<'a>(snapshot: &'a Snapshot, desired: &'a Bundle) -> Vec<(Key<'a>, Remaining<'a>)> {
+    let old_connections = index(&snapshot.saved.connections);
+    let new_connections = index(&desired.connections);
+    let old_groups = index(&snapshot.saved.groups);
+    let new_groups = index(&desired.groups);
+    let saved = index(&snapshot.saved.tags);
+    let mut tags: BTreeMap<Key<'_>, (Option<&Tag>, Option<&banto_tags::Tag>)> = snapshot
+        .tag_rows
+        .iter()
+        .map(|((connection, group, name), row)| {
+            let key = (connection.as_str(), group.as_str(), name.as_str());
+            (key, (None, Some(row)))
+        })
+        .collect();
+    for t in &desired.tags {
+        tags.entry(t.key()).or_default().0 = Some(t);
+    }
+    tags.into_iter()
+        .filter(|(key, (declared, _))| {
+            declared.is_some()
+                || !saved
+                    .get(key)
+                    .is_some_and(|t| removed(snapshot, desired, t))
+        })
+        .filter_map(|(key, (declared, stored))| {
+            let group = (key.0, "", key.1);
+            let connection = ("", "", key.0);
+            let tag = Remaining {
+                declared,
+                stored,
+                new_group: new_groups.get(&group).copied(),
+                old_group: old_groups.get(&group).copied(),
+                protocol: &new_connections
+                    .get(&connection)
+                    .or_else(|| old_connections.get(&connection))?
+                    .protocol,
+            };
+            Some((key, tag))
         })
         .collect()
 }
@@ -190,51 +305,110 @@ pub(crate) fn read_only_tags(
     snapshot: &Snapshot,
     desired: &Bundle,
 ) -> Vec<ReadOnlyTag> {
-    let groups = index(&desired.groups);
-    let declared = index(&desired.tags);
-    let saved_groups = index(&snapshot.saved.groups);
-    let saved = index(&snapshot.saved.tags);
-    snapshot
-        .marked
-        .iter()
-        .filter(|((connection, group, name), stored)| {
-            let key = (connection.as_str(), group.as_str(), name.as_str());
-            let group_key = (key.0, "", key.1);
-            let writable = match groups.get(&group_key) {
-                Some(g) => g.writable,
-                None => {
-                    declared.contains_key(&key)
-                        && saved_groups.get(&group_key).is_some_and(|g| g.writable)
-                }
-            };
-            if !writable {
-                return false;
-            }
-            let Some(conn) = snapshot.connection_rows.get(connection) else {
-                return false;
-            };
-            let blocked = |row| crate::write_permission::blocked_only_by_mark(registry, conn, row);
-            match declared.get(&key) {
-                Some(t) => blocked(&banto_tags::Tag {
-                    address: t.address.clone(),
-                    data_type: t.data_type.clone(),
-                    ..(*stored).clone()
-                }),
-                None => {
-                    let removed = desired.prune
-                        && saved.get(&key).is_some_and(|t| {
-                            snapshot.ownership.removable(*t, &desired.bundle).is_some()
-                        });
-                    !removed && blocked(stored)
-                }
-            }
+    remaining(snapshot, desired)
+        .into_iter()
+        .filter(|(_, tag)| {
+            (tag.new_group.is_some() || tag.declared.is_some())
+                && tag.allowed()
+                && blocked_only_by_mark(registry, tag.protocol, &tag.row())
         })
         .map(|((connection, group, name), _)| ReadOnlyTag {
-            connection: connection.clone(),
-            group: group.clone(),
-            name: name.clone(),
+            connection: connection.into(),
+            group: group.into(),
+            name: name.into(),
         })
         .collect()
+}
+
+/// 書込みを止めている（`crate::hub::group_write`）グループの名前。
+#[derive(Serialize, Debug, PartialEq)]
+pub(crate) struct HeldGroup {
+    pub(crate) connection: String,
+    pub(crate) group: String,
+}
+
+/// 適用で新しくほかのアプリから書けるようになるタグ（1 グループ分）。
+#[derive(Serialize, Debug)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct NewlyWritableGroup {
+    connection: String,
+    group: String,
+    tags: Vec<String>,
+    /// 適用した後に書込みに使える公開中の経路の全部。
+    write_routes: Vec<Route>,
+}
+
+/// 監査に残す、書けるようになるタグの数と経路。
+pub(crate) fn newly_writable_detail(groups: &[NewlyWritableGroup]) -> Value {
+    let groups = groups.iter();
+    group_write::newly_writable_detail(groups.map(|g| (g.tags.len(), g.write_routes.as_slice())))
+}
+
+fn write_routes(group: &Group) -> Vec<Route> {
+    let stops = group.publication.stops();
+    group_write::write_routes(|route| stops.contains(route))
+}
+
+/// 適用した後に実効で書けるタグのうち、次のどれかに当たるものを、グループ・名前の順で返す
+/// （設計 §4.5）。経路が無くても返す。
+///
+/// - 今は無い、または実効で書けない（宣言に無いタグも含む）。
+/// - 書込みに使える公開中の経路が、グループの公開の変更で増える。
+/// - グループの書込みが止まっていて（`held`）、この適用で動き始める。停止が解けるのは、差分の
+///   ある適用で宣言したグループだけ（反映の `release_held_groups`）。
+pub(crate) fn newly_writable(
+    registry: &banto_driver_api::DriverRegistry,
+    snapshot: &Snapshot,
+    desired: &Bundle,
+    diff: &Diff,
+    held: &[HeldGroup],
+) -> Vec<NewlyWritableGroup> {
+    // グループを宣言したときだけ、タグが今書けても、新しく書けるようになりうる。
+    let saved_groups = index(&snapshot.saved.groups);
+    let opened: HashSet<(&str, &str)> = index(&desired.groups)
+        .into_iter()
+        .filter(|(key, new)| {
+            let gains_route = saved_groups.get(key).is_some_and(|old| {
+                let old = write_routes(old);
+                write_routes(new).iter().any(|route| !old.contains(route))
+            });
+            let released = diff.changed()
+                && held
+                    .iter()
+                    .any(|h| (h.connection.as_str(), h.group.as_str()) == (key.0, key.2));
+            gains_route || released
+        })
+        .map(|(key, _)| (key.0, key.2))
+        .collect();
+    let mut out: Vec<NewlyWritableGroup> = Vec::new();
+    for ((connection, group, name), tag) in remaining(snapshot, desired) {
+        let key = (connection.into(), group.into(), name.into());
+        let candidate = tag.allowed()
+            && tag.stored.is_none_or(|row| row.stored_writable)
+            && (!snapshot.effective_writable.contains(&key)
+                || opened.contains(&(connection, group)));
+        if !candidate
+            || write_capability(registry, tag.protocol, &tag.row()) != WriteCapability::Writable
+        {
+            continue;
+        }
+        match out.last_mut() {
+            Some(last) if last.connection == connection && last.group == group => {
+                last.tags.push(name.into());
+            }
+            _ => out.push(NewlyWritableGroup {
+                connection: connection.into(),
+                group: group.into(),
+                tags: vec![name.into()],
+                write_routes: tag
+                    .new_group
+                    .or(tag.old_group)
+                    .map(write_routes)
+                    .unwrap_or_default(),
+            }),
+        }
+    }
+    out
 }
 
 pub(crate) fn compare(snapshot: &Snapshot, desired: &Bundle) -> Result<Diff, FieldError> {
@@ -292,9 +466,7 @@ pub(crate) fn compare(snapshot: &Snapshot, desired: &Bundle) -> Result<Diff, Fie
     // グループを不許可にすると書けなくなる、宣言に無い生存信号（設計 §4.5）。
     let mut stopped = HashMap::<_, Vec<&str>>::new();
     for t in &saved.tags {
-        if new_tags.contains_key(&t.key())
-            || (desired.prune && snapshot.ownership.removable(t, &desired.bundle).is_some())
-        {
+        if new_tags.contains_key(&t.key()) || removed(snapshot, desired, t) {
             continue;
         }
         external.insert(external_name(&t.connection, &t.group, &t.name));
@@ -352,7 +524,11 @@ pub(crate) fn compare(snapshot: &Snapshot, desired: &Bundle) -> Result<Diff, Fie
                 .is_some_and(|g| g.writable);
             let refusal = if !allowed {
                 Some("このグループは書込みを許可しないため、生存信号を置けません。書込みを許可するグループに置いてください")
-            } else if snapshot.marked.contains_key(&key) {
+            } else if snapshot
+                .tag_rows
+                .get(&key)
+                .is_some_and(|row| !row.stored_writable)
+            {
                 Some("このタグは「以前の設定で読み取り専用」のため、生存信号にできません。先に画面で「グループの設定に合わせる」を実行してください")
             } else {
                 None

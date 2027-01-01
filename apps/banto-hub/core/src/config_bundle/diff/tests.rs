@@ -23,6 +23,9 @@ fn tag(name: &str) -> Value {
 fn block() -> Value {
     json!({"name":"line.plan.rows","connection":"line","address":"ZR100","writable":true,"wordCount":32})
 }
+fn status_key(name: &str) -> (String, String, String) {
+    ("line".into(), "status".into(), name.into())
+}
 fn snapshot() -> Snapshot {
     Snapshot {
         references: Default::default(),
@@ -33,8 +36,7 @@ fn snapshot() -> Snapshot {
         ),
         non_plc: HashSet::new(),
         effective_writable: [("line".into(), "status".into(), "a".into())].into(),
-        marked: Default::default(),
-        connection_rows: Default::default(),
+        tag_rows: ["a", "b"].map(|name| (status_key(name), row(name))).into(),
         pending: false,
         revision: "41".into(),
     }
@@ -201,10 +203,7 @@ fn heartbeats_are_judged_by_the_permission_after_the_bundle() {
 
     // 許可しても印が残るタグ（`b`）は、生存信号にできない。印の無いタグはできる。
     let mut marked = snapshot();
-    let row = marked_row("b");
-    marked
-        .marked
-        .insert(("line".into(), "status".into(), "b".into()), row);
+    mark(&mut marked, "b");
     let body = |name| json!({"groups":[group_with(true)],"tags":[heartbeat(name)]});
     assert_eq!(field(&marked, body("b")), refused);
     assert_eq!(field(&marked, body("a")), None);
@@ -234,13 +233,102 @@ fn a_group_cannot_be_turned_off_under_an_undeclared_working_heartbeat() {
     compare(&saved, &off).unwrap();
 }
 
-/// 印のある `name` の行。
-fn marked_row(name: &str) -> banto_tags::Tag {
+/// 保存済みの `name` の行（印なし）。
+fn row(name: &str) -> banto_tags::Tag {
     serde_json::from_value(json!({
         "id":2,"name":name,"collectionGroupId":1,"address":"D10","dataType":"i16","enabled":true,
-        "writable":false,"writeKind":"heartbeat","tagKind":"plc","expression":null,"retain":false,
+        "writable":true,"writeKind":"normal","tagKind":"plc","expression":null,"retain":false,
         "stringLength":null,"stringEncoding":"utf8","rawLo":null,"rawHi":null,"engLo":null,
         "engHi":null,"unit":null,"decimals":0,"comment":"","revision":1
     }))
     .unwrap()
+}
+
+/// 「以前の設定で読み取り専用」の印を付ける。
+fn mark(snapshot: &mut Snapshot, name: &str) {
+    let row = snapshot.tag_rows.get_mut(&status_key(name)).unwrap();
+    row.stored_writable = false;
+}
+
+/// 新しく書けるようになるタグの 4 つの決まり（設計 §4.5）。`status` のタグは `a` と `b`。
+#[test]
+fn newly_writable_tags_follow_the_four_rules() {
+    let drivers = crate::test_support::test_drivers();
+    let shown = |snapshot: &Snapshot, body: Value, held: bool| {
+        let desired = declaration(body);
+        let diff = compare(snapshot, &desired).unwrap();
+        let held: Vec<_> = held
+            .then(|| HeldGroup {
+                connection: "line".into(),
+                group: "status".into(),
+            })
+            .into_iter()
+            .collect();
+        json!(newly_writable(
+            &drivers.registry,
+            snapshot,
+            &desired,
+            &diff,
+            &held
+        ))
+    };
+    let status = |tags: &[&str], routes: &[&str]| json!([{"connection":"line","group":"status","tags":tags,"writeRoutes":routes}]);
+    let publish = |routes: &[&str]| {
+        let mut row = group();
+        for route in routes {
+            row["publication"][*route] = json!(true);
+        }
+        row
+    };
+    let none = json!([]);
+    let mut on = snapshot();
+    on.effective_writable = ["a", "b"].map(status_key).into();
+
+    // 1: 新しいタグ。経路が無くても出す。グループが宣言に無ければ保存済みの許可で見る。
+    let added = json!({"tags":[tag("z"),tag("c"),tag("a")]});
+    assert_eq!(shown(&on, added.clone(), false), status(&["c", "z"], &[]));
+    let mut closed = added;
+    closed["groups"] = json!([group_with(false)]);
+    assert_eq!(shown(&on, closed, false), none);
+
+    // 2: 許可を開くと、宣言に無いタグも出る。印のあるタグと番地の無いタグは出ない。
+    let mut off = snapshot();
+    off.saved.groups = declaration(json!({"groups":[publish(&["rest", "opcua"])]})).groups;
+    off.saved.groups[0].writable = false;
+    off.effective_writable.clear();
+    let open = json!({"groups":[publish(&["rest", "opcua"])],"tags":[tag("a")]});
+    assert_eq!(
+        shown(&off, open.clone(), false),
+        status(&["a", "b"], &["rest"])
+    );
+    assert_eq!(shown(&off, json!({"tags":[tag("a")]}), false), none);
+    mark(&mut off, "a");
+    let computed = off.tag_rows.get_mut(&status_key("b")).unwrap();
+    computed.tag_kind = "computed".into();
+    computed.address.clear();
+    assert_eq!(shown(&off, open, false), none);
+
+    // 3: 書込みに使える経路が増えるときだけ。`writeRoutes` は増えた分でなく全部。
+    on.saved.groups = declaration(json!({"groups":[publish(&["grpc"])]})).groups;
+    for (routes, expected) in [
+        (vec!["grpc", "mcp"], status(&["a", "b"], &["grpc", "mcp"])),
+        (vec!["rest"], status(&["a", "b"], &["rest"])),
+        (vec!["grpc", "opcua", "mqtt"], none.clone()),
+        (vec![], none.clone()),
+    ] {
+        let body = json!({"groups":[publish(&routes)]});
+        assert_eq!(shown(&on, body, false), expected, "{routes:?}");
+    }
+
+    // 番地だけの変更は数えない。
+    let mut moved = tag("a");
+    moved["address"] = json!("D11");
+    let same = publish(&["grpc"]);
+    let body = json!({"groups":[same],"tags":[moved]});
+    assert_eq!(shown(&on, body.clone(), false), none);
+
+    // 4: 止まっているグループは、宣言して、何か差分があるときだけ動き始める。
+    assert_eq!(shown(&on, body, true), status(&["a", "b"], &["grpc"]));
+    assert_eq!(shown(&on, json!({"groups":[same]}), true), none);
+    assert_eq!(shown(&on, json!({"tags":[moved]}), true), none);
 }

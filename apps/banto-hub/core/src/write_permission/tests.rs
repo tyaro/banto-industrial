@@ -70,7 +70,7 @@ fn acceptance_4_a_tag_needs_the_group_the_flag_and_a_writable_kind() {
             let tag = tag(kind, address, data_type, stored);
             let case = format!("{protocol} {kind} {address:?} {data_type} stored={stored}");
             assert_eq!(
-                write_capability(&registry, &conn, &tag),
+                write_capability(&registry, &conn.protocol, &tag),
                 capability,
                 "{case}"
             );
@@ -98,7 +98,7 @@ fn a_driver_without_the_write_capability_makes_a_writable_address_read_only() {
         let conn = plc_conn(1, "modbus-tcp", 1);
         let tag_at = |address| tag("plc", address, "i16", true);
         assert_eq!(
-            write_capability(&registry, &conn, &tag_at("40001")),
+            write_capability(&registry, &conn.protocol, &tag_at("40001")),
             capability
         );
         assert_eq!(
@@ -107,7 +107,7 @@ fn a_driver_without_the_write_capability_makes_a_writable_address_read_only() {
         );
         for (address, capability) in [("30001", ReadOnly), ("bogus", Unknown)] {
             assert_eq!(
-                write_capability(&registry, &conn, &tag_at(address)),
+                write_capability(&registry, &conn.protocol, &tag_at(address)),
                 capability
             );
         }
@@ -158,7 +158,7 @@ fn the_reason_puts_what_the_group_cannot_fix_first() {
             );
             assert_eq!(
                 shown["readOnlyMark"] == true && matches!(reason, Some("group" | "readOnlyMark")),
-                !stored && write_capability(&drivers.registry, &conn, &tag) == Writable,
+                !stored && write_capability(&drivers.registry, &conn.protocol, &tag) == Writable,
                 "{case}"
             );
         }
