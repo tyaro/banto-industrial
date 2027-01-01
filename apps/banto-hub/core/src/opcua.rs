@@ -3016,7 +3016,8 @@ pub(crate) mod tests {
             .windows(7 + 32)
             .find(|bytes| bytes.starts_with(&[5, 0, 0, 32, 0, 0, 0]))
             .expect("AuthenticationToken");
-        // 応答は 1 通 1.5 KB ほど。30 MB 分は OS の送受信のバッファに収まらない。
+        // 応答は 1 通 1.5 KB ほど。30 MB 分は OS の送受信のバッファに収まらない。ただし詰まった後も、
+        // OS が少しずつ送ることはある。
         const LAST: u32 = 20_003;
         for request in 3..LAST {
             let message = message(request)
@@ -3047,76 +3048,119 @@ pub(crate) mod tests {
         stream
     }
 
+    /// 送信が詰まった回を引くまで、相手を作り直して試す回数の上限。
+    const STALL_ATTEMPTS: usize = 5;
+
+    /// 溜まっていた分を読み切ると、閉じられている。
+    async fn assert_closed(mut stream: tokio::net::TcpStream) {
+        use tokio::io::AsyncReadExt;
+        let drained = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut buffer = vec![0; 1 << 16];
+            while matches!(stream.read(&mut buffer).await, Ok(read) if read > 0) {}
+        })
+        .await;
+        assert!(drained.is_ok(), "接続が残っている");
+    }
+
     /// #1017: 応答を受け取らない相手がいても、起動し直しは上限のうちに済み、その接続も切れる。
+    ///
+    /// 推定: 詰まった後も OS はゼロウィンドウの確認を送り、空きができた瞬間に止めると、サーバーは
+    /// ERR を送れて [`STOP_LIMIT`] を待たずに閉じる（正しい動き）。その回は詰まりという前提が
+    /// 崩れているので、相手を作り直してやり直す。
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_restart_cuts_a_peer_that_stops_reading() {
-        use tokio::io::AsyncReadExt;
         let publisher = publisher_with(real_starter(None, None, None)).await;
         let port = free_port();
         publisher.apply(&enabled(port)).await;
         wait_state(&publisher, OpcUaState::Running).await;
-        let mut stalled = stalled_peer(&publisher, port).await;
 
-        assert_eq!(publisher.security_events().0, ConnectionLogState::Running);
-        let started = std::time::Instant::now();
-        // 停止を待つ間も、接続の記録は待たずに返り、停止の途中だと分かる。
-        let while_stopping = async {
-            while publisher.security_events().0 == ConnectionLogState::Running {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            let locked = publisher.inner.try_lock().is_err();
-            let first = publisher.security_events();
-            // 停止が終わるまで、一度も `Stopped` と言わない。
-            loop {
-                let state = publisher.security_events().0;
-                assert_ne!(state, ConnectionLogState::Stopped);
-                if state != ConnectionLogState::Stopping {
-                    break;
+        let mut took = Vec::new();
+        for _ in 0..STALL_ATTEMPTS {
+            let stalled = stalled_peer(&publisher, port).await;
+            assert_eq!(publisher.security_events().0, ConnectionLogState::Running);
+            let started = std::time::Instant::now();
+            let restarted = std::cell::Cell::new(false);
+            // 停止を待つ間も、接続の記録は待たずに返り、停止の途中だと分かる。
+            let while_stopping = async {
+                // すぐ済んだ回は、停止の途中を見ないまま次のサーバーの `Running` になりうる。
+                while publisher.security_events().0 == ConnectionLogState::Running
+                    && !restarted.get()
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                let locked = publisher.inner.try_lock().is_err();
+                let first = publisher.security_events();
+                // 停止が終わるまで、一度も `Stopped` と言わない。
+                loop {
+                    let state = publisher.security_events().0;
+                    assert_ne!(state, ConnectionLogState::Stopped);
+                    if state != ConnectionLogState::Stopping {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                (locked, first)
+            };
+            let restart = async {
+                let generation = publisher.restart().await;
+                restarted.set(true);
+                (generation, started.elapsed())
+            };
+            let both = async { tokio::join!(restart, while_stopping) };
+            let ((generation, elapsed), stopping) = tokio::time::timeout(STOP_LIMIT * 3, both)
+                .await
+                .expect("起動し直しか停止の見張りが終わらない");
+            assert!(generation.is_some());
+            assert_closed(stalled).await;
+            let result = publisher
+                .wait_restart(generation, Duration::from_secs(60))
+                .await;
+            assert_eq!(result, (OpcUaRestartResult::Running, None));
+            took.push(elapsed);
+            // 上限まで待ったのは、送信が詰まっていた印。
+            if elapsed >= STOP_LIMIT {
+                assert_eq!(stopping, (true, (ConnectionLogState::Stopping, Vec::new())));
+                break;
             }
-            (locked, first)
-        };
-        let restart = async { (publisher.restart().await, started.elapsed()) };
-        let ((generation, elapsed), stopping) = tokio::join!(restart, while_stopping);
-        assert!(generation.is_some());
-        assert_eq!(stopping, (true, (ConnectionLogState::Stopping, Vec::new())));
-        // 上限まで待ったのは、送信が詰まっていた印。
+        }
         assert!(
-            elapsed >= STOP_LIMIT && elapsed < STOP_LIMIT * 3,
-            "{elapsed:?}"
+            took.last().is_some_and(|elapsed| *elapsed >= STOP_LIMIT),
+            "送信が詰まった回が無い: {took:?}"
         );
-        // 溜まっていた分を読み切ると、閉じられている。
-        let drained = tokio::time::timeout(Duration::from_secs(10), async {
-            let mut buffer = vec![0; 1 << 16];
-            while matches!(stalled.read(&mut buffer).await, Ok(read) if read > 0) {}
-        })
-        .await;
-        assert!(drained.is_ok(), "接続が残っている");
-        let restarted = publisher
-            .wait_restart(generation, Duration::from_secs(60))
-            .await;
-        assert_eq!(restarted, (OpcUaRestartResult::Running, None));
 
         // 設定で無効にするときも、停止を待ち終えてから `Stopped` になる。
-        let _stalled = stalled_peer(&publisher, port).await;
-        let started = std::time::Instant::now();
-        let watch = async {
-            loop {
-                match publisher.security_events().0 {
-                    ConnectionLogState::Stopped => break started.elapsed(),
-                    ConnectionLogState::Running | ConnectionLogState::Stopping => {}
-                    state => panic!("{state:?}"),
+        let disabled = disabled(port);
+        let mut took = Vec::new();
+        for _ in 0..STALL_ATTEMPTS {
+            // 前の回で無効にしていれば、有効に戻す（1 回目は何もしない）。
+            publisher.apply(&enabled(port)).await;
+            wait_state(&publisher, OpcUaState::Running).await;
+            let stalled = stalled_peer(&publisher, port).await;
+            let started = std::time::Instant::now();
+            let watch = async {
+                loop {
+                    match publisher.security_events().0 {
+                        ConnectionLogState::Stopped => break started.elapsed(),
+                        ConnectionLogState::Running | ConnectionLogState::Stopping => {}
+                        state => panic!("{state:?}"),
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            let both = async { tokio::join!(publisher.apply(&disabled), watch) };
+            let ((), elapsed) = tokio::time::timeout(STOP_LIMIT * 3, both)
+                .await
+                .expect("無効化か停止の見張りが終わらない");
+            assert_closed(stalled).await;
+            took.push(elapsed);
+            if elapsed >= STOP_LIMIT {
+                break;
             }
-        };
-        let disabled = OpcUaSettings {
-            enabled: false,
-            ..enabled(port)
-        };
-        let ((), elapsed) = tokio::join!(publisher.apply(&disabled), watch);
-        assert!(elapsed >= STOP_LIMIT, "{elapsed:?}");
+        }
+        assert!(
+            took.last().is_some_and(|elapsed| *elapsed >= STOP_LIMIT),
+            "送信が詰まった回が無い: {took:?}"
+        );
         publisher.shutdown().await;
         assert_eq!(publisher.security_events().0, ConnectionLogState::Stopped);
         assert_eq!(publisher.restart().await, None, "終了の後は起動しない");
