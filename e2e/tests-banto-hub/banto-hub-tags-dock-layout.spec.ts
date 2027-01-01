@@ -98,7 +98,13 @@ test.describe.serial('banto-hub タグ登録のドックの枠 (#1253)', () => {
 
 	async function resetLayout(): Promise<void> {
 		await page.getByTestId('tag-view-menu').click();
+		// 保存は 500ms 後。待たずに読み直すと送られず、前の配置がサーバーに残る。
+		// 直前の変更の保存（送信済み）の応答を取り違えないよう、押した後の要求を待つ。
+		const sent = page.waitForRequest(
+			(req) => req.url().includes(DOCK_SETTING) && req.method() === 'PUT'
+		);
 		await page.getByRole('menuitem', { name: 'レイアウトを既定に戻す' }).click();
+		expect((await (await sent).response())?.ok()).toBe(true);
 	}
 
 	/** 保存した配置を消す（サーバーの値を空に・localStorage の写しを消す）= 部品の既定から始める。 */
@@ -135,6 +141,8 @@ test.describe.serial('banto-hub タグ登録のドックの枠 (#1253)', () => {
 		await injectAuthToken(page, token);
 		authedHeaders = { ...CSRF_HEADERS, Authorization: `Bearer ${token}` };
 		await cleanupFixtures(page.request, authedHeaders, CLEANUP_TARGET);
+		// retry が前の回の残した配置で落ちないように。
+		await clearSavedLayout();
 
 		const connectionRes = await page.request.post('/api/plc-connections', {
 			headers: authedHeaders,
@@ -198,11 +206,9 @@ test.describe.serial('banto-hub タグ登録のドックの枠 (#1253)', () => {
 		await expect(page.getByTestId('tag-attribute-empty')).toBeHidden();
 		await expect(page).toHaveURL(/\/tags$/);
 
-		const reset = dockSetting('PUT');
 		await resetLayout();
 		await expect(tree()).toBeVisible();
 		await expect(page.getByTestId('tag-attribute-empty')).toBeVisible();
-		expect((await reset).ok()).toBe(true);
 		await openTags();
 		await expect(tree()).toBeVisible();
 		await expect(attributeToggle()).toHaveAttribute('aria-pressed', 'true');
@@ -267,9 +273,7 @@ test.describe.serial('banto-hub タグ登録のドックの枠 (#1253)', () => {
 			await openTags();
 			await expect(treeToggle()).toHaveCount(0);
 
-			const reset = dockSetting('PUT');
 			await resetLayout();
-			expect((await reset).ok()).toBe(true);
 		} finally {
 			await page.setViewportSize(WIDE);
 		}
@@ -938,9 +942,7 @@ test.describe.serial('banto-hub タグ登録のドックの枠 (#1253)', () => {
 			expect(await savedLayout()).toBe(saved);
 
 			// 「既定に戻す」の後も畳み、保存するのは属性が開いた既定。
-			const reset = dockSetting('PUT');
 			await resetLayout();
-			expect((await reset).ok()).toBe(true);
 			await expectAutoCollapsed();
 			await page.waitForTimeout(800);
 			const restored = await savedLayout();
@@ -1003,9 +1005,7 @@ test.describe.serial('banto-hub タグ登録のドックの枠 (#1253)', () => {
 					await page.setViewportSize(WIDE);
 					await clearSavedLayout();
 					await openTags();
-					const saving = dockSetting('PUT');
 					await resetLayout();
-					expect((await saving).ok()).toBe(true);
 					const value = moveRight((await savedLayout())!, place);
 					const put = await page.request.put(DOCK_SETTING, {
 						headers: authedHeaders,
