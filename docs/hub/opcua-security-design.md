@@ -11,7 +11,7 @@ Hub のサーバーは暗号化したエンドポイントを開けるが、**�
 1. Hub の OPC UA サーバーで、暗号化したエンドポイントを開き、つないでよい相手を管理者が決める（§3・§4）。
 2. Hub と ChronoGazer の OPC UA クライアントで、暗号化・利用者名とパスワード・相手の証明書の確かめを使えるようにする（§5）。
 
-土台の `banto-opcua`（今は v0.4.1）は、署名と暗号化・UserName・信頼の一覧をサーバーとクライアントの両方で持っている（[ADR-0009](https://github.com/tyaro/banto-opcua/blob/main/docs/adr/0009-phase3-security.md)）。残るのは、設定・鍵の置き場・資格情報・画面。
+土台の `banto-opcua`（今は v0.5.0）は、署名と暗号化・UserName・信頼の一覧をサーバーとクライアントの両方で持っている（[ADR-0009](https://github.com/tyaro/banto-opcua/blob/main/docs/adr/0009-phase3-security.md)）。残るのは、設定・鍵の置き場・資格情報・画面。
 
 含めないもの:
 

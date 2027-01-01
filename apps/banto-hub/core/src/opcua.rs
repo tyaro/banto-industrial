@@ -1400,6 +1400,7 @@ pub(crate) mod tests {
     use super::*;
     use banto_opcua_client::{ClientConfig, Error as ClientError, OpcUaClient, ReconnectPolicy};
     use banto_opcua_server::{model::MappedValue, TrustList, TrustState};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use tokio::sync::{mpsc, oneshot};
 
@@ -2069,6 +2070,151 @@ pub(crate) mod tests {
         }
         task.abort();
         opened
+    }
+
+    /// `server` への TCP の中継。受けた接続の数と、サーバーが返した OPN（SecureChannel を
+    /// 開く・更新する要求への応答）の数を数える。メッセージの種類は、暗号化していても読める。
+    async fn counting_relay(
+        server: std::net::SocketAddr,
+    ) -> (std::net::SocketAddr, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind the relay");
+        let address = listener.local_addr().expect("relay address");
+        let (connections, opened) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let counts = (connections.clone(), opened.clone());
+        tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                counts.0.fetch_add(1, Ordering::SeqCst);
+                let upstream = tokio::net::TcpStream::connect(server)
+                    .await
+                    .expect("relay to the server");
+                let (mut from_client, mut to_client) = client.into_split();
+                let (mut from_server, mut to_server) = upstream.into_split();
+                tokio::spawn(async move {
+                    let _ = tokio::io::copy(&mut from_client, &mut to_server).await;
+                });
+                let opened = counts.1.clone();
+                tokio::spawn(async move {
+                    // 見出しは、種類 3 バイト・塊 1 バイト・全体の長さ（リトルエンディアン）。
+                    let mut header = [0u8; 8];
+                    while from_server.read_exact(&mut header).await.is_ok() {
+                        let size = u32::from_le_bytes(header[4..].try_into().expect("4 bytes"));
+                        let mut body = vec![0; size as usize - header.len()];
+                        if from_server.read_exact(&mut body).await.is_err() {
+                            break;
+                        }
+                        if &header[..3] == b"OPN" {
+                            opened.fetch_add(1, Ordering::SeqCst);
+                        }
+                        if to_client.write_all(&header).await.is_err()
+                            || to_client.write_all(&body).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        (address, connections, opened)
+    }
+
+    /// #653: 暗号化の接続が SecureChannel の更新（Renew）をまたいでも、同じセッションで
+    /// 読み続けられる（同じ接続・同じ方式と証明書の更新は、断らない）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_session_keeps_reading_across_secure_channel_renewals() {
+        use opcua::{
+            client::{ClientBuilder, IdentityToken},
+            types::{
+                MessageSecurityMode as Mode, NodeId, ReadValueId, TimestampsToReturn, UAString,
+            },
+        };
+        /// クライアントが要求するトークンの寿命。この 3/4 を過ぎた次の送信で更新する。
+        const LIFETIME_MS: u32 = 2_000;
+
+        let root = crate::test_support::TempDir::new("opcua-renew");
+        let pki = crate::opcua_pki::pki_dir(&root.path().join("data"));
+        let client_pki = tempfile::tempdir().expect("client PKI");
+        let publisher = publisher_with_pki(real_starter(None, None, None), Some(pki.clone())).await;
+        let port = free_port();
+        publisher.apply(&secure_only(port)).await;
+        let running = wait_state(&publisher, OpcUaState::Running).await;
+        let endpoint = running.endpoint.expect("endpoint");
+
+        // 1 回断られて鍵と証明書を作り、サーバー側で信頼する。
+        trust_server(client_pki.path(), &pki);
+        OpcUaClient::connect_with(client_config(
+            &endpoint,
+            client_pki.path(),
+            SecurityPolicy::Basic256Sha256,
+            MessageSecurityMode::SignAndEncrypt,
+        ))
+        .await
+        .expect_err("unknown certificate");
+        let list = TrustList::new(&pki);
+        let pending = list.certificates().expect("list");
+        list.trust(&pending[0].info.thumbprint).expect("trust");
+
+        let (relay, connections, opened) =
+            counting_relay(std::net::SocketAddr::from(([127, 0, 0, 1], port))).await;
+        let mut client = ClientBuilder::new()
+            .application_name("banto-hub-opcua-secure-test")
+            .application_uri("urn:banto:hub:opcua:secure")
+            .certificate_path("own/cert.der")
+            .private_key_path("private/private.pem")
+            .pki_dir(client_pki.path())
+            .trust_server_certs(true)
+            .verify_server_certs(false)
+            .session_retry_limit(0)
+            .channel_lifetime(LIFETIME_MS)
+            .client()
+            .expect("client");
+        let mut description = client
+            .get_server_endpoints_from_url(endpoint.as_str())
+            .await
+            .expect("GetEndpoints")
+            .into_iter()
+            .find(|e| {
+                e.security_policy_uri.as_ref() == SecurityPolicy::Basic256Sha256.uri()
+                    && e.security_mode == Mode::SignAndEncrypt
+            })
+            .expect("Basic256Sha256 / SignAndEncrypt");
+        description.endpoint_url = UAString::from(format!("opc.tcp://{relay}/"));
+        let (session, event_loop) = client
+            .connect_to_endpoint_directly(description, IdentityToken::Anonymous)
+            .expect("build the session");
+        let task = event_loop.spawn();
+        let connected =
+            tokio::time::timeout(Duration::from_secs(20), session.wait_for_connection()).await;
+        assert!(connected.expect("connect in time"), "connected");
+        assert_eq!(opened.load(Ordering::SeqCst), 1, "開いた直後は 1 回");
+
+        // 開いた 1 回と、更新 2 回（2 回目は、更新後のトークンからの更新）。
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let renewed_twice = opened.load(Ordering::SeqCst) >= 3;
+            // i=2259 は Server の State（0 が Running）。更新を見た後にも 1 回読む。
+            let values = session
+                .read(
+                    &[ReadValueId::from(NodeId::new(0, 2259u32))],
+                    TimestampsToReturn::Neither,
+                    0.0,
+                )
+                .await
+                .expect("read");
+            assert_eq!(values[0].value, Some(opcua::types::Variant::Int32(0)));
+            if renewed_twice {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "更新が起きない");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert_eq!(connections.load(Ordering::SeqCst), 1, "つなぎ直していない");
+
+        session.disconnect().await.expect("disconnect");
+        task.abort();
+        publisher.shutdown().await;
     }
 
     /// #1017: 署名だけも開くと、信頼した相手は Sign でもつながる。平文も選べば並べて開く。

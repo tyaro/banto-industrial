@@ -47,7 +47,7 @@ use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use banto_core::BantoError;
-use banto_opcua_server::model::{UserNameLogin, UserRejection};
+use banto_opcua_server::model::{AcceptedUser, UserNameLogin, UserRejection};
 use banto_opcua_server::{AuthenticateFuture, UserAuthenticator};
 use banto_tstore::Clock;
 use serde_json::json;
@@ -447,7 +447,7 @@ impl UserAuthenticator for KeyAuthenticator {
             drop(login);
             match checked {
                 Ok(ctx) => {
-                    let _ = reply.send(Ok(()));
+                    let _ = reply.send(Ok(AcceptedUser::new()));
                     // 表示用の時刻なので、答えを待たせずに書く。
                     if let Err(err) = keys
                         .keys

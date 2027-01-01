@@ -227,8 +227,8 @@ percent-encoding = "2.3.2"
 banto-opcua-client = { workspace = true }
 # 土台の tracing の行に秘密が無いことを見る試験（`src/rest/tests/opcua_keys.rs`、#1017）。
 tracing = { workspace = true }
-# banto-opcua v0.4.1 の固定と同じ rev に揃える（#1046）
-async-opcua = { git = "https://github.com/tyaro/async-opcua", rev = "87b1280c80465e4f7e9b791a3596ab7f6b974435", default-features = false, features = ["client"] }
+# banto-opcua v0.5.0 の固定と同じ rev に揃える（#1046）
+async-opcua = { git = "https://github.com/tyaro/async-opcua", rev = "8eb1fddf247e19add747ef16b4671225203b62f1", default-features = false, features = ["client"] }
 # T3（docs/hub/tag-server-design.md §5.3）: `net`は元は tests/mqtt.rs のポート探索
 # （空きポートへ bind → drop → その番号で rumqttd を起動）と起動確認用の
 # TCP プローブ接続のため - `axum`側の推移的依存で実質的にはこれまでも
