@@ -34,9 +34,24 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
-    /// 宣言したグループのうち、保存済みのものの内部 ID。
+    /// 宣言したグループと、宣言したタグの所属グループのうち、保存済みのものの内部 ID（重複なし）。
     pub(crate) fn group_ids<'a>(&'a self, desired: &'a Bundle) -> impl Iterator<Item = i64> + 'a {
-        desired.groups.iter().filter_map(|g| self.ownership.id(g))
+        let declared: HashSet<(&str, &str)> = desired
+            .groups
+            .iter()
+            .map(|g| (g.connection.as_str(), g.name.as_str()))
+            .chain(
+                desired
+                    .tags
+                    .iter()
+                    .map(|t| (t.connection.as_str(), t.group.as_str())),
+            )
+            .collect();
+        self.saved
+            .groups
+            .iter()
+            .filter(move |g| declared.contains(&(g.connection.as_str(), g.name.as_str())))
+            .filter_map(|g| self.ownership.id(g))
     }
 }
 

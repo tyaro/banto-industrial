@@ -288,13 +288,13 @@ fn comparison(
             .filter(|(_, generation)| *generation == admin.manager.configured_revision())
             .map(|(revision, _)| revision.clone())
     };
-    // 宣言したグループのうち、書込みを止めているもの（`hub::group_write`）。
+    // 宣言したグループと、宣言したタグのグループのうち、書込みを止めているもの（`hub::group_write`）。
     let held = admin.manager.held_among(saved.group_ids(desired));
     let reply = Preview {
         dry_run: true,
         saved: false,
         saved_revision: saved.revision.clone(),
-        // 宣言したグループの書込みを止めている間は、宣言どおりに動いていない。
+        // そのグループの書込みを止めている間は、宣言どおりに動いていない。
         applied: pending.is_none()
             && applied_revision.as_ref() == Some(&saved.revision)
             && held.is_empty(),
@@ -484,13 +484,16 @@ async fn apply(
     let _ = admin.events.send(ServerEvent::ResourceChanged {
         resource: "config_bundle".into(),
     });
+    // 反映で解ける停止は宣言したグループだけ。タグだけを宣言したグループが止まっていれば、
+    // 反映が済んでも宣言どおりには書けない。
+    let held = !manager.held_among(after.group_ids(&desired)).is_empty();
     reply.saved_revision = after.revision.clone();
     if reflected {
         reply.applied_revision = Some(after.revision);
     } else {
         reply.blockers.push("reflectionPending");
     }
-    reply.applied = reflected;
+    reply.applied = reflected && !held;
     reply.saved = true;
     Ok((cache, Json(reply)).into_response())
 }

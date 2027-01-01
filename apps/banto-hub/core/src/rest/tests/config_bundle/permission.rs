@@ -669,6 +669,41 @@ async fn a_failed_reflection_does_not_release_a_hold() {
     assert_eq!(writable(&env, "line1.fast.count"), Some(false));
 }
 
+/// 宣言したタグのグループが止まっていれば、グループを宣言しなくても、反映が済んでも反映済みと
+/// 言わない。停止は解かない。関係の無いグループの停止では偽にしない。
+#[tokio::test]
+async fn a_hold_on_a_declared_tags_group_is_not_reported_as_applied() {
+    let env = test_env().await;
+    let mut body = with_slow();
+    put(&env, &body).await;
+    hold(&env, "fast").await;
+
+    body["connections"] = json!([]);
+    body["groups"] = json!([]);
+    body["tags"] = json!([tag("count", "D102")]);
+    let reply = put(&env, &body).await;
+    assert_eq!(reply["applied"], false, "{reply}");
+    assert_eq!(reply["appliedRevision"], reply["savedRevision"], "{reply}");
+    assert!(
+        !reply["blockers"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("reflectionPending")),
+        "{reply}"
+    );
+    assert_eq!(writable(&env, "line1.fast.count"), Some(false));
+    let (_, same) = preview(&env, body.clone()).await;
+    assert_eq!(same["change"], json!([]), "{same}");
+    assert_eq!(same["applied"], false, "{same}");
+
+    let mut row = tag("aside", "D104");
+    row["group"] = json!("slow");
+    body["tags"] = json!([row]);
+    let reply = put(&env, &body).await;
+    assert_eq!(reply["applied"], true, "{reply}");
+    assert_eq!(writable(&env, "line1.fast.count"), Some(false));
+}
+
 /// 反映待ちになる前に入口を通り、鍵を待っていた専用の口の操作は、反映が失敗した後も断る。
 /// 停止は、版を指定した再反映で宣言した束が反映されるまで解けない。
 #[tokio::test]
