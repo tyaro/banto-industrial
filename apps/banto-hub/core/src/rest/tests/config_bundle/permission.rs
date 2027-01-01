@@ -957,3 +957,93 @@ async fn held_groups_are_named_until_the_bundle_releases_them() {
     assert_eq!(writable(&env, "line1.fast.count"), Some(true));
     assert_eq!(writable(&env, "line1.slow.aside"), Some(false));
 }
+
+/// 止まっているグループを宣言せずにタグを足すと、そのタグは一覧に出るが、停止は解けず書けない。
+#[tokio::test]
+async fn a_tag_added_to_a_held_group_is_listed_but_stays_unwritable() {
+    let env = test_env().await;
+    put(&env, &with_slow()).await;
+    hold(&env, "fast").await;
+    let mut body = plain(true);
+    body["connections"] = json!([]);
+    body["groups"] = json!([]);
+    body["tags"] = json!([tag("added", "D106")]);
+    let added = json!([newly("line1", "fast", &["added"])]);
+
+    let (etag, shown) = preview(&env, body.clone()).await;
+    assert_eq!(shown["newlyWritable"], added);
+    assert_eq!(shown["heldGroups"], held(&["fast"]));
+    let reply = apply(&env, &body, &etag, StatusCode::OK).await;
+    assert_eq!(reply["newlyWritable"], added);
+    assert_eq!(reply["heldGroups"], held(&["fast"]));
+    assert_eq!(reply["saved"], true, "{reply}");
+    assert_eq!(reply["applied"], false, "{reply}");
+    assert_eq!(reply["appliedRevision"], reply["savedRevision"], "{reply}");
+    assert!(
+        !reply["blockers"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("reflectionPending")),
+        "{reply}"
+    );
+    assert_eq!(writable(&env, "line1.fast.added"), Some(false));
+
+    let (_, same) = preview(&env, body).await;
+    for field in ["add", "change", "remove", "newlyWritable"] {
+        assert_eq!(same[field], json!([]), "{same}");
+    }
+    assert_eq!(same["heldGroups"], held(&["fast"]));
+}
+
+/// 反映に失敗した版で開いた許可は保存済みなので、是正の一覧には出ない。解けていない停止の分は、
+/// 差分のある是正で出て、適用すると両方とも書ける。
+#[tokio::test]
+async fn a_correction_lists_only_what_the_failed_version_has_not_saved() {
+    let env = test_env().await;
+    let mut body = with_slow();
+    body["groups"][0]["writable"] = json!(false);
+    put(&env, &body).await;
+    hold(&env, "slow").await;
+
+    body["groups"][0]["writable"] = json!(true);
+    body["groups"][1]["periodMs"] = json!(500);
+    execute(
+        &env,
+        "CREATE TRIGGER fail_reflect BEFORE DELETE ON hub_config_bundle_pending
+         BEGIN SELECT RAISE(ABORT,'fail'); END",
+    )
+    .await;
+    let reply = put(&env, &body).await;
+    assert_eq!(reply["applied"], false, "{reply}");
+    assert_eq!(reply["blockers"], json!(["reflectionPending"]));
+    assert_eq!(
+        reply["newlyWritable"],
+        json!([
+            newly("line1", "fast", &["count", "other"]),
+            newly("line1", "slow", &["aside"])
+        ])
+    );
+
+    let (_, same) = preview(&env, body.clone()).await;
+    assert_eq!(same["change"], json!([]), "{same}");
+    assert_eq!(same["blockers"], json!(["reflectionPending"]));
+    assert_eq!(same["applied"], false, "{same}");
+    assert_eq!(same["newlyWritable"], json!([]), "{same}");
+    assert_eq!(same["heldGroups"], held(&["slow"]));
+
+    execute(&env, "DROP TRIGGER fail_reflect").await;
+    body["groups"][0]["periodMs"] = json!(500);
+    let correction = json!({"expectedSavedRevision":reply["savedRevision"],
+        "reason":"周期を修正","configuration":body});
+    let (etag, shown) = recovery::check_reply(&env, &correction).await;
+    let released = json!([newly("line1", "slow", &["aside"])]);
+    assert_eq!(shown["newlyWritable"], released);
+    assert_eq!(shown["heldGroups"], held(&["slow"]));
+    let reply = recovery::correct(&env, &correction, &etag, StatusCode::OK).await;
+    assert_eq!(reply["applied"], true, "{reply}");
+    assert_eq!(reply["newlyWritable"], released);
+    assert_eq!(reply["heldGroups"], json!([]));
+    for name in ["line1.fast.count", "line1.fast.other", "line1.slow.aside"] {
+        assert_eq!(writable(&env, name), Some(true), "{name}");
+    }
+}
