@@ -31,8 +31,9 @@ export interface PendingChange {
 // 判別する `isPendingApplyConflictBody` / `mapApplyConflict` /
 // `isPendingApplyConflictError` があったが、サーバー側がその 409 を返さなく
 // なったので丸ごと撤去した（適用は収集を止めずに通る）。適用時に残る 409 は
-// `pending_apply_*`（対象の不一致・確認の値の不一致・古い形）で、サーバーの文を
-// そのまま表示する（下の `mapApplyError`）。
+// `pending_apply_*`（対象の不一致・確認の値の不一致・古い形）と、状態違い
+// （`kind: 'conflict'`。適用済みなど。取り消し・再試行にもある）で、どれもサーバーの文を
+// そのまま表示する（下の `mapPendingError`）。
 
 const NETWORK_ERROR_MESSAGE = 'サーバーに接続できません';
 
@@ -109,15 +110,19 @@ export async function listPendingChanges(limit = 100): Promise<PendingChange[]> 
 }
 
 /**
- * 適用の 409（`pending_apply_unconfirmed`・`pending_apply_conflict`・`pending_apply_old_form`）は
- * `{error, message}` の形なので、サーバーの文（どうすればよいか）をそのまま出す。
+ * 適用の 409（`pending_apply_*`、`{error, message}` の形）と、適用・取り消し・再試行の状態違い
+ * （`{kind: 'conflict', message}`）は、サーバーの文（どうすればよいか）をそのまま出す。
+ * `ProviderError` は `kind: 'conflict'` の文を汎用の文に替えるので、`other` にする。
  */
-function mapApplyError(body: unknown, status: number): Error | undefined {
-	const { error, message } = (body ?? {}) as { error?: unknown; message?: unknown };
+function mapPendingError(body: unknown, status: number): Error | undefined {
+	const { error, kind, message } = (body ?? {}) as {
+		error?: unknown;
+		kind?: unknown;
+		message?: unknown;
+	};
 	if (
 		status === 409 &&
-		typeof error === 'string' &&
-		error.startsWith('pending_apply_') &&
+		(kind === 'conflict' || (typeof error === 'string' && error.startsWith('pending_apply_'))) &&
 		typeof message === 'string'
 	) {
 		return new ProviderError({ kind: 'other', message });
@@ -128,18 +133,20 @@ function mapApplyError(body: unknown, status: number): Error | undefined {
 export async function applyPendingChange(id: number): Promise<PendingChange> {
 	return httpRequest<PendingChange>(`/api/pending-changes/${id}/apply`, {
 		method: 'POST',
-		mapErrorBody: mapApplyError
+		mapErrorBody: mapPendingError
 	});
 }
 
 export async function cancelPendingChange(id: number): Promise<PendingChange> {
 	return httpRequest<PendingChange>(`/api/pending-changes/${id}/cancel`, {
-		method: 'POST'
+		method: 'POST',
+		mapErrorBody: mapPendingError
 	});
 }
 
 export async function requeuePendingChange(id: number): Promise<PendingChange> {
 	return httpRequest<PendingChange>(`/api/pending-changes/${id}/requeue`, {
-		method: 'POST'
+		method: 'POST',
+		mapErrorBody: mapPendingError
 	});
 }
