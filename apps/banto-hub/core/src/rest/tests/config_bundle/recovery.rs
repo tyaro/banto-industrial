@@ -49,6 +49,11 @@ fn correction(revision: &str, period: u64) -> Value {
 }
 
 pub(super) async fn check(env: &TestEnv, body: &Value) -> String {
+    check_reply(env, body).await.0
+}
+
+/// `check` と同じ確認で、応答の本体も返す。
+pub(super) async fn check_reply(env: &TestEnv, body: &Value) -> (String, Value) {
     let request = session_request("PUT", CHECK, Some(&env.admin_token), Some(body.clone()));
     let response = env.router.clone().oneshot(request).await.unwrap();
     let (parts, body) = response.into_parts();
@@ -57,7 +62,8 @@ pub(super) async fn check(env: &TestEnv, body: &Value) -> String {
     let reply: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(reply["applied"], false);
     assert_eq!(reply["blockers"], json!([]));
-    parts.headers["etag"].to_str().unwrap().to_owned()
+    let etag = parts.headers["etag"].to_str().unwrap().to_owned();
+    (etag, reply)
 }
 
 pub(super) async fn correct(env: &TestEnv, body: &Value, tag: &str, expected: StatusCode) -> Value {
