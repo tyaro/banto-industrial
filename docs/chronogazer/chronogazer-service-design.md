@@ -305,7 +305,7 @@ stopsはinstaller由来の1行のみ）。INSTDIRのhashと名前の集合は不
 | B3-4 インストーラ                       | `apps/chronogazer/installer`、共通 nsh、`build-release-chronogazer.ps1`。PR-A（共通 nsh）・PR-B（シェルの `--quit-for-update`）・PR-E（elev の使用中の扱い）・PR-C（インストーラ本体）は **2026-10-31 実装済み**（下の B3-4 PR-B・PR-C の実装メモ。実機確認は未）                                                                                                      | 実機で新規・稼働中の上書き・アンインストール（ProgramData は残る）・再インストール                                                                                                                                                                                      |
 | B3-5 実機確認と docs                    | OS 再起動・サインアウト・シャットダウン・Hub と同居・24h → 72h soak                                                                                                                                                                                                                                                                                                    | R0 §4（72h で欠測ゼロ、メモリ増加なし）、結果を docs に                                                                                                                                                                                                                 |
 
-B3-5 の 24h・72h 運転では、停止後に [連続運転の集計手順](../testing/soak-report.md) で欠測・重複・時刻差・切断と復帰を確認する。
+B3-5 の 24h・72h 運転では、停止後に [連続運転の集計手順](../testing/soak-report.md) で欠測・重複・時刻差・切断と復帰を確認する。24 時間は 2026-12-24、72 時間は 2027-01-01 に合格した（[記録](../testing/kt-j4125-soak-record-2026-12.md)）。OS の再起動・サインアウト・シャットダウンは未確認。
 
 **B1-1 の実装メモ（2026-10-12、実装済み）**:
 

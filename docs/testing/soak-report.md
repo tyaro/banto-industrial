@@ -1,6 +1,6 @@
 # Hub・ChronoGazer の連続運転の集計手順
 
-対象は [Hub の 72 時間運転 B](hub-soak-72h-record-template.md)（#210）と [ChronoGazer の B3-5](../chronogazer/chronogazer-service-design.md)（#392、24 時間 → 72 時間）。[集計ツール](../../scripts/soak_report/) は停止後の記録を読み、欠測・重複・時刻差と接続イベントを集計する。**実運転と合否判定は未実施**。以下の数値は入力例。
+対象は [Hub の 72 時間運転 B](hub-soak-72h-record-template.md)（#210）と [ChronoGazer の B3-5](../chronogazer/chronogazer-service-design.md)（#392、24 時間 → 72 時間）。[集計ツール](../../scripts/soak_report/) は停止後の記録を読み、欠測・重複・時刻差と接続イベントを集計する。実運転の結果は [KT-J4125 での記録](kt-j4125-soak-record-2026-12.md)。出荷の判定（#210）は未実施。以下の数値は入力例。
 
 KT-J4125 で両製品を同時に 1 秒周期で記録する場合は、[24 時間運転キットの手順](kt-j4125-soak.md) を使う。資源監視と停止後の回収、D10001 の変化を含む製品別の集計ができる。
 
