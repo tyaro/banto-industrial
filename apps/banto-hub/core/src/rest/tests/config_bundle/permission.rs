@@ -2,7 +2,7 @@
 //! （docs/simple-tag-setup-design.md §4.3〜§4.5）。
 use super::super::group_write_permission::{send, start, switch, tag_id};
 use super::*;
-use crate::config_bundle::{ownership::Carry, snapshot::Kind};
+use crate::config_bundle::{ownership::Carry, snapshot::Target};
 use axum::http::Request;
 
 const VALUE: &str = "/api/v1/values/line1.fast.count";
@@ -53,9 +53,14 @@ async fn execute(env: &TestEnv, sql: &'static str) {
 }
 
 /// 前の版の束が書込み不可で作ったタグの形にする（印があり、管理元の指紋はその内容と合う）。
-async fn mark(env: &TestEnv, sql: &'static str) {
+pub(super) async fn mark(env: &TestEnv, sql: &'static str) {
     let mut tx = env.pool.begin().await.unwrap();
-    let carry = Carry::before(&mut tx, Kind::Tag).await.unwrap();
+    let ids = sqlx::query_scalar("SELECT id FROM tags")
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+    let target = Target::tags(&ids.into_iter().collect());
+    let carry = Carry::before(&mut tx, target).await.unwrap();
     sqlx::query(sql).execute(&mut *tx).await.unwrap();
     carry.after(&mut tx).await.unwrap();
     tx.commit().await.unwrap();
@@ -425,9 +430,26 @@ async fn rows_of_the_previous_version_stay_owned_after_the_upgrade() {
 #[tokio::test]
 async fn clearing_a_mark_keeps_the_ownership_of_untouched_rows() {
     let env = test_env().await;
-    put(&env, &plain(true)).await;
+    let mut body = plain(true);
+    body["tags"]
+        .as_array_mut()
+        .unwrap()
+        .push(tag("kept", "D102"));
+    put(&env, &body).await;
     mark(&env, "UPDATE tags SET writable=0").await;
     execute(&env, "UPDATE tags SET comment='edited' WHERE name='other'").await;
+    let owners = async || {
+        sqlx::query_as::<_, (String, i64, String, String)>(
+            "SELECT kind,resource_id,bundle,definition_hash FROM hub_config_bundle_owners
+             WHERE kind<>'tag' OR resource_id<>(SELECT id FROM tags WHERE name='count')
+             ORDER BY kind,resource_id",
+        )
+        .fetch_all(&env.pool)
+        .await
+        .unwrap()
+    };
+    let before = owners().await;
+    assert_eq!(before.len(), 4);
     let (id, path) = permission_path(&env, "fast").await;
     let shown = env.manager.group_write_permission(id).await.unwrap();
     let shown = serde_json::to_value(shown).unwrap();
@@ -441,11 +463,19 @@ async fn clearing_a_mark_keeps_the_ownership_of_untouched_rows() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{reply}");
+    // 対象外の `kept` と、手で変えた `other` の記録は変わらない。
+    assert_eq!(owners().await, before);
     let mut empty = prune_all();
     empty["connections"] = plain(true)["connections"].clone();
     empty["groups"] = plain(true)["groups"].clone();
     let (etag, shown) = preview(&env, empty.clone()).await;
-    assert_eq!(removed(&shown), [("tag".into(), "count".into())]);
+    assert_eq!(
+        removed(&shown),
+        [
+            ("tag".into(), "count".into()),
+            ("tag".into(), "kept".into())
+        ]
+    );
     let reply = apply(&env, &empty, &etag, StatusCode::OK).await;
     assert_eq!(reply["applied"], true);
     let left: Vec<String> = sqlx::query_scalar("SELECT name FROM tags")
@@ -455,11 +485,8 @@ async fn clearing_a_mark_keeps_the_ownership_of_untouched_rows() {
     assert_eq!(left, ["other"]);
 }
 
-/// 確定できずに止めたグループは、宣言した束が反映まで済んだときだけ、宣言した許可で動き始める。
-/// 反映に失敗している間は、どのタグも外に見えない。
-#[tokio::test]
-async fn a_held_group_follows_the_bundle_only_after_it_is_reflected() {
-    let env = test_env().await;
+/// `plain(true)` に、`slow` グループとそのタグ `aside`（D103）を足したもの。
+fn with_slow() -> Value {
     let mut body = plain(true);
     body["groups"]
         .as_array_mut()
@@ -468,16 +495,32 @@ async fn a_held_group_follows_the_bundle_only_after_it_is_reflected() {
     let mut row = tag("aside", "D103");
     row["group"] = json!("slow");
     body["tags"].as_array_mut().unwrap().push(row);
+    body
+}
+
+/// 切り替えの確定を失敗させて、グループの書込みを止める。DB は許可のまま。
+async fn hold(env: &TestEnv, name: &str) {
+    env.manager.roll_back_next_permission_for_test();
+    let (_, path) = permission_path(env, name).await;
+    let (status, _) = switch(env, &path, false).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+}
+
+fn writable(env: &TestEnv, tag: &str) -> Option<bool> {
+    env.manager.tag_map().get(tag).map(|entry| entry.writable)
+}
+
+/// 確定できずに止めたグループは、宣言した束が反映まで済んだときだけ、宣言した許可で動き始める。
+/// 反映に失敗している間は、どのタグも外に見えない。
+#[tokio::test]
+async fn a_held_group_follows_the_bundle_only_after_it_is_reflected() {
+    let env = test_env().await;
+    let mut body = with_slow();
     put(&env, &body).await;
     for name in ["fast", "slow"] {
-        // DB は許可のまま、切り替えの確定だけが失敗する。
-        env.manager.roll_back_next_permission_for_test();
-        let (_, path) = permission_path(&env, name).await;
-        let (status, _) = switch(&env, &path, false).await;
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        hold(&env, name).await;
     }
-    let writable = |tag: &str| env.manager.tag_map().get(tag).map(|entry| entry.writable);
-    assert_eq!(writable("line1.fast.count"), Some(false));
+    assert_eq!(writable(&env, "line1.fast.count"), Some(false));
 
     // 差分が無ければ解けず、反映済みとも言わない。
     let revision = preview(&env, body.clone()).await.1["savedRevision"].clone();
@@ -493,7 +536,7 @@ async fn a_held_group_follows_the_bundle_only_after_it_is_reflected() {
     );
     let (status, _) = session_call(&env.router, reapply).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(writable("line1.fast.count"), Some(false));
+    assert_eq!(writable(&env, "line1.fast.count"), Some(false));
     let (_, shown) = preview(&env, body.clone()).await;
     assert_eq!(shown["appliedRevision"], revision);
     assert_eq!(shown["applied"], false);
@@ -534,7 +577,91 @@ async fn a_held_group_follows_the_bundle_only_after_it_is_reflected() {
     );
     let (status, _) = session_call(&env.router, reapply).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(writable("line1.fast.count"), Some(true));
-    assert_eq!(writable("line1.slow.aside"), Some(false));
+    assert_eq!(writable(&env, "line1.fast.count"), Some(true));
+    assert_eq!(writable(&env, "line1.slow.aside"), Some(false));
     assert_eq!(preview(&env, body).await.1["applied"], true);
+}
+
+/// 確認の後に起きた停止と、起き直した停止は、確認し直すまで解けない。止めると `appliedRevision` は
+/// null になり、起動の直後も null なので、応答の中身だけでは区別できない。
+#[tokio::test]
+async fn a_confirmation_does_not_release_a_later_hold() {
+    let env = test_env().await;
+    // 起動してから一度も適用していない Hub にある設定。
+    for sql in [
+        "INSERT INTO plc_connections(name,protocol,enabled,simulation,settings)
+         VALUES('line1','slmp',1,0,'{\"host\":\"192.0.2.10\",\"port\":5007}')",
+        "INSERT INTO collection_groups(name,plc_connection_id,period_ms,enabled,writable)
+         SELECT 'fast',id,1000,1,1 FROM plc_connections WHERE name='line1'",
+        "INSERT INTO tags(name,collection_group_id,address,data_type,enabled,writable,write_kind)
+         SELECT n.column1,g.id,n.column2,'i16',1,1,'normal' FROM collection_groups g,
+           (VALUES('count','D100'),('other','D101')) n WHERE g.name='fast'",
+    ] {
+        execute(&env, sql).await;
+    }
+    let saved = banto_collect::RegistrySnapshot::load(&env.pool)
+        .await
+        .unwrap();
+    env.manager.commit_catalog(&saved).await.unwrap();
+    assert_eq!(writable(&env, "line1.fast.count"), Some(true));
+
+    let confirm = async |body: &Value| {
+        let (etag, shown) = preview(&env, body.clone()).await;
+        assert_eq!(shown["appliedRevision"], Value::Null);
+        assert_eq!(shown["applied"], false);
+        etag
+    };
+    let refuse = async |body: &Value, etag: &str| {
+        let (status, _) = submit(&env, body, etag).await;
+        assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+        assert_eq!(writable(&env, "line1.fast.count"), Some(false));
+    };
+    let mut body = plain(true);
+    body["groups"][0]["periodMs"] = json!(500);
+    let unheld = confirm(&body).await;
+    hold(&env, "fast").await;
+    refuse(&body, &unheld).await;
+    // 1 回目は起動の直後、2 回目は適用が済んだ後の停止。
+    for period in [500, 200] {
+        body["groups"][0]["periodMs"] = json!(period);
+        hold(&env, "fast").await;
+        let old = confirm(&body).await;
+        hold(&env, "fast").await;
+        refuse(&body, &old).await;
+        let etag = confirm(&body).await;
+        let reply = apply(&env, &body, &etag, StatusCode::OK).await;
+        assert_eq!(reply["applied"], true, "{reply}");
+        assert_eq!(writable(&env, "line1.fast.count"), Some(true));
+    }
+}
+
+/// 反映に失敗した適用では停止は解けない。そのグループを宣言しない是正が成功しても、止めたまま。
+#[tokio::test]
+async fn a_failed_reflection_does_not_release_a_hold() {
+    let env = test_env().await;
+    let mut body = with_slow();
+    put(&env, &body).await;
+    hold(&env, "fast").await;
+    body["groups"][0]["periodMs"] = json!(500);
+    execute(
+        &env,
+        "CREATE TRIGGER fail_reflect BEFORE DELETE ON hub_config_bundle_pending
+         BEGIN SELECT RAISE(ABORT,'fail'); END",
+    )
+    .await;
+    let reply = put(&env, &body).await;
+    assert_eq!(reply["applied"], false);
+
+    execute(&env, "DROP TRIGGER fail_reflect").await;
+    body["groups"] = json!([group("slow", true)]);
+    body["groups"][0]["periodMs"] = json!(500);
+    body["tags"].as_array_mut().unwrap().drain(..2);
+    let correction = json!({"expectedSavedRevision":reply["savedRevision"],
+        "reason":"周期を修正","configuration":body});
+    let etag = recovery::check(&env, &correction).await;
+    let reply = recovery::correct(&env, &correction, &etag, StatusCode::OK).await;
+    assert_eq!(reply["applied"], true, "{reply}");
+    assert!(!env.manager.bundle_pending());
+    assert_eq!(writable(&env, "line1.slow.aside"), Some(true));
+    assert_eq!(writable(&env, "line1.fast.count"), Some(false));
 }

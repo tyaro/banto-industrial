@@ -1,6 +1,6 @@
 //! 所有権の正本は種別と内部 ID。名前は今回の宣言と照合するときだけ使う。
 use super::{
-    snapshot::{self, Kind, Snapshot},
+    snapshot::{self, Snapshot, Target},
     Bundle, Resource,
 };
 use banto_core::BantoError;
@@ -125,36 +125,42 @@ pub(crate) async fn claim(
 /// 取引で、前に [`Carry::before`]、後に [`Carry::after`] を呼ぶ。付け替えないと、束の行が「手動で
 /// 変更」扱いになり、`prune` の対象から外れたまま戻せない。
 pub(crate) struct Carry {
-    kind: Kind,
-    /// 束の記録と指紋が合っている行。前から合わない行（手動の変更）は入れない。
+    target: Target,
+    /// 対象のうち、束の記録と指紋が合っている行。前から合わない行（手動の変更）は入れない。
     matching: HashMap<i64, String>,
 }
 
 impl Carry {
     pub(crate) async fn before(
         conn: &mut SqliteConnection,
-        kind: Kind,
+        target: Target,
     ) -> Result<Self, sqlx::Error> {
-        let mut matching: HashMap<i64, String> = sqlx::query_as::<_, (i64, String)>(
-            "SELECT resource_id,definition_hash FROM hub_config_bundle_owners WHERE kind=?",
-        )
-        .bind(kind.name())
-        .fetch_all(&mut *conn)
-        .await?
-        .into_iter()
-        .collect();
+        let owners = match &target {
+            Target::AllGroups => sqlx::query_as::<_, (i64, String)>(
+                "SELECT resource_id,definition_hash FROM hub_config_bundle_owners WHERE kind=?",
+            )
+            .bind(target.kind()),
+            Target::Tags(ids) => sqlx::query_as(
+                "SELECT resource_id,definition_hash FROM hub_config_bundle_owners
+                 WHERE kind=? AND resource_id IN (SELECT value FROM json_each(?))",
+            )
+            .bind(target.kind())
+            .bind(ids),
+        };
+        let mut matching: HashMap<i64, String> =
+            owners.fetch_all(&mut *conn).await?.into_iter().collect();
         if !matching.is_empty() {
-            let now = snapshot::digests(conn, kind).await?;
+            let now = snapshot::digests(conn, &target).await?;
             matching.retain(|id, hash| now.get(id) == Some(hash));
         }
-        Ok(Self { kind, matching })
+        Ok(Self { target, matching })
     }
 
     pub(crate) async fn after(self, conn: &mut SqliteConnection) -> Result<(), sqlx::Error> {
         if self.matching.is_empty() {
             return Ok(());
         }
-        let changes: Vec<_> = snapshot::digests(conn, self.kind)
+        let changes: Vec<_> = snapshot::digests(conn, &self.target)
             .await?
             .into_iter()
             .filter(|(id, hash)| self.matching.get(id).is_some_and(|before| before != hash))
@@ -168,7 +174,7 @@ impl Carry {
              WHERE hub_config_bundle_owners.kind=? AND resource_id=json_extract(j.value,'$[0]')",
         )
         .bind(serde_json::to_string(&changes).map_err(|e| sqlx::Error::Encode(Box::new(e)))?)
-        .bind(self.kind.name())
+        .bind(self.target.kind())
         .execute(conn)
         .await?;
         Ok(())

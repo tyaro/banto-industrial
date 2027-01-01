@@ -288,14 +288,16 @@ fn comparison(
             .filter(|(_, generation)| *generation == admin.manager.configured_revision())
             .map(|(revision, _)| revision.clone())
     };
+    // 宣言したグループのうち、書込みを止めているもの（`hub::group_write`）。
+    let held = admin.manager.held_among(saved.group_ids(desired));
     let reply = Preview {
         dry_run: true,
         saved: false,
         saved_revision: saved.revision.clone(),
-        // 宣言したグループの書込みを止めている間（`hub::group_write`）は、宣言どおりに動いていない。
+        // 宣言したグループの書込みを止めている間は、宣言どおりに動いていない。
         applied: pending.is_none()
             && applied_revision.as_ref() == Some(&saved.revision)
-            && !admin.manager.any_group_held(saved.group_ids(desired)),
+            && held.is_empty(),
         applied_revision,
         diff,
         read_only_tags,
@@ -303,9 +305,12 @@ fn comparison(
     };
     let bytes = serde_json::to_vec(&reply).map_err(|_| unavailable())?;
     // 固定長の起動識別子と宣言ダイジェストに、保存版を含む実際の応答バイト列を結び付ける。
+    // 適用は停止を解くので、確認の後に起きた（起き直した）停止でも変わるように、停止の版も入れる。
+    // 版が重ならないのは 1 回の起動の中だけだが、起動識別子も入るので足りる。
     let canonical = serde_json::to_vec(&(
         desired,
         correction.map(|c| ("correct", &c.expected_saved_revision, &c.reason)),
+        &held,
     ))
     .map_err(|_| unavailable())?;
     let digest = Sha256::new()

@@ -159,7 +159,7 @@ fn new_name(key: &str, exists: bool, path: String) -> Result<(), FieldError> {
     Ok(())
 }
 
-/// 適用した後も、「以前の設定で読み取り専用」の印だけが理由で書けないタグ（許可の条件は [`read_only_tags`]）。
+/// 「以前の設定で読み取り専用」の印があるタグの名前。
 #[derive(Serialize, Debug)]
 pub(crate) struct ReadOnlyTag {
     connection: String,
@@ -167,7 +167,21 @@ pub(crate) struct ReadOnlyTag {
     name: String,
 }
 
-/// 適用した後に書込みを許可しているグループの中の [`ReadOnlyTag`] を、名前の順で返す。
+/// 保存済みの、印があるすべてのタグを、名前の順で返す（番地の種類とグループの許可によらない）。
+pub(crate) fn read_only_marks(snapshot: &Snapshot) -> Vec<ReadOnlyTag> {
+    snapshot
+        .marked
+        .keys()
+        .cloned()
+        .map(|(connection, group, name)| ReadOnlyTag {
+            connection,
+            group,
+            name,
+        })
+        .collect()
+}
+
+/// 適用した後に書込みを許可しているグループの中の、印だけが理由で書けないタグを、名前の順で返す。
 /// 宣言にあるグループは宣言の許可を見て、宣言に無いタグも含む。
 /// 宣言に無いグループは保存済みの許可を見て、宣言したタグだけを含む。
 /// 束は印を外せないので、許可しても書けないままのタグとして示す。

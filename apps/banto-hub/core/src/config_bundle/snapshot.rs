@@ -7,7 +7,7 @@ use banto_tags::{PlcConnection, PLC_TAG_KIND};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-use sqlx::{Error, Row, SqliteConnection};
+use sqlx::{Error, QueryBuilder, Row, Sqlite, SqliteConnection};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// タグの（接続・グループ・名前）。
@@ -155,17 +155,24 @@ struct TagRow {
     digest: String,
 }
 
-async fn tag_rows(conn: &mut SqliteConnection) -> Result<Vec<TagRow>, Error> {
-    let mut rows = Vec::new();
-    for r in sqlx::query("SELECT t.id,c.name AS conn,g.name AS grp,t.name,t.address,t.data_type,t.enabled,t.expression,
+/// `ids`（ID の JSON 配列）があれば、その行だけを読む。
+async fn tag_rows(conn: &mut SqliteConnection, ids: Option<&str>) -> Result<Vec<TagRow>, Error> {
+    let mut query = QueryBuilder::<Sqlite>::new("SELECT t.id,c.name AS conn,g.name AS grp,t.name,t.address,t.data_type,t.enabled,t.expression,
                          t.writable,t.write_kind,t.tag_kind,
                          json_array(t.id,t.collection_group_id,t.revision,t.tag_kind,t.expression,t.retain,
                            t.string_length,t.string_encoding,t.raw_lo,t.raw_hi,t.eng_lo,t.eng_hi,
                            t.unit,t.decimals,t.comment) AS extra
                          FROM tags t JOIN collection_groups g ON g.id=t.collection_group_id
-                         JOIN plc_connections c ON c.id=g.plc_connection_id
-                         ORDER BY c.name,g.name,t.name,t.id")
-        .fetch_all(&mut *conn).await? {
+                         JOIN plc_connections c ON c.id=g.plc_connection_id");
+    if let Some(ids) = ids {
+        query
+            .push(" WHERE t.id IN (SELECT value FROM json_each(")
+            .push_bind(ids)
+            .push("))");
+    }
+    query.push(" ORDER BY c.name,g.name,t.name,t.id");
+    let mut rows = Vec::new();
+    for r in query.build().fetch_all(&mut *conn).await? {
         let id = r.try_get::<i64, _>("id")?;
         let tag = Tag {
             connection: r.try_get("conn")?,
@@ -198,34 +205,38 @@ async fn tag_rows(conn: &mut SqliteConnection) -> Result<Vec<TagRow>, Error> {
     Ok(rows)
 }
 
-/// 書込みの可否に関わる変更で指紋の変わる行の種別。
-#[derive(Clone, Copy)]
-pub(crate) enum Kind {
-    Group,
-    Tag,
+/// 書込みの可否に関わる変更で指紋の変わる行。
+pub(crate) enum Target {
+    AllGroups,
+    /// 内部 ID の JSON 配列。
+    Tags(String),
 }
 
-impl Kind {
-    pub(super) fn name(self) -> &'static str {
+impl Target {
+    pub(crate) fn tags(ids: &HashSet<i64>) -> Self {
+        Self::Tags(serde_json::to_string(ids).expect("ids serialize"))
+    }
+
+    pub(super) fn kind(&self) -> &'static str {
         match self {
-            Self::Group => Group::KIND,
-            Self::Tag => Tag::KIND,
+            Self::AllGroups => Group::KIND,
+            Self::Tags(_) => Tag::KIND,
         }
     }
 }
 
-/// 今の行の指紋（内部 ID ごと）。
+/// 対象の行の今の指紋（内部 ID ごと）。
 pub(super) async fn digests(
     conn: &mut SqliteConnection,
-    kind: Kind,
+    target: &Target,
 ) -> Result<HashMap<i64, String>, Error> {
-    Ok(match kind {
-        Kind::Group => group_rows(conn)
+    Ok(match target {
+        Target::AllGroups => group_rows(conn)
             .await?
             .into_iter()
             .map(|r| (r.id, r.digest))
             .collect(),
-        Kind::Tag => tag_rows(conn)
+        Target::Tags(ids) => tag_rows(conn, Some(ids))
             .await?
             .into_iter()
             .map(|r| (r.id, r.digest))
@@ -313,7 +324,7 @@ pub(crate) async fn load(
     let mut effective_writable = HashSet::new();
     let mut marked = BTreeMap::new();
     let mut expressions = Vec::new();
-    for row in tag_rows(&mut *conn).await? {
+    for row in tag_rows(&mut *conn, None).await? {
         let TagRow { id, tag, .. } = row;
         if !row.plc {
             let name = external_name(&tag.connection, &tag.group, &tag.name);

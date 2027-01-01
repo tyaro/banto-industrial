@@ -23,7 +23,7 @@
 //! DB を開く処理（`crate::db`）が失敗して Hub は起動しない。書込みの受付も始まらない。
 
 use super::{write_capability, WriteCapability};
-use crate::config_bundle::{ownership::Carry, snapshot::Kind};
+use crate::config_bundle::{ownership::Carry, snapshot::Target};
 use banto_driver_api::DriverRegistry;
 use banto_tags::{CollectionGroup, PlcConnection, Tag};
 use sqlx::SqlitePool;
@@ -80,7 +80,7 @@ pub(crate) async fn run(
             tags.entry(tag.collection_group_id).or_default().push(tag);
         }
         // 値を決めるのは移行で、束の設定の手動の変更ではない。
-        let carry = Carry::before(&mut tx, Kind::Group).await?;
+        let carry = Carry::before(&mut tx, Target::AllGroups).await?;
         for group in groups {
             let Some(conn) = connections.get(&group.plc_connection_id) else {
                 continue;

@@ -23,8 +23,8 @@
 //!   書けなくし、失敗を返す。ほかの設定の反映で catalog が作り直されても、ここで外した
 //!   可否は戻らない（`Inner::apply_held_groups`）。**解けるのは、同じ口でもう一度許可を
 //!   決めて成功したとき**（DB と同じ値への PUT でもよい。監査に残る）と、Hub を起動し直した
-//!   とき（DB の値で始まる）と、そのグループを宣言した一括適用の変更が反映まで済んだとき
-//!   （宣言が許可を決め直す。`release_held_groups`）。止める前に読んだ確認の値では解けない。
+//!   とき（DB の値で始まる）と、そのグループを宣言した一括適用の変更の反映が確定したとき
+//!   （宣言が許可を決め直す。`release_held_groups`。反映に失敗した間は解けない）。止める前に読んだ確認の値では解けない。
 //!   この間、GET の `held` は真、`applied` は偽。
 //!   停止の識別に使う乱数を取れなかったときは、取り直せるまで PUT を断る（[`HoldId`]）。
 //!
@@ -38,7 +38,7 @@
 use super::publication::{self, Route, Settings};
 use super::CollectorManager;
 use crate::audit::{record_on_sqlite, AuditActor, AuditEntry};
-use crate::config_bundle::{ownership::Carry, snapshot::Kind};
+use crate::config_bundle::{ownership::Carry, snapshot::Target};
 use crate::write_path::SettingRows;
 use crate::write_permission::{blocked_only_by_mark, effective_writable, newly_writable_tags};
 use crate::write_target::TAG_EXCLUDED_FIELDS;
@@ -621,14 +621,26 @@ impl CollectorManager {
         Some(*held)
     }
 
-    /// 止めたままのグループが `groups` にあるか。
-    pub(crate) fn any_group_held(&self, mut groups: impl Iterator<Item = i64>) -> bool {
+    /// `groups` のうち止めたままのものの（グループ ID, 停止の版）。ID 順。停止の版は 1 回の
+    /// 起動の中では重ならない。起動をまたいで比べるときは、起動の識別子と合わせて使う
+    /// （乱数は要らない）。
+    pub(crate) fn held_among(&self, groups: impl Iterator<Item = i64>) -> Vec<(i64, u64)> {
         let inner = self.inner.lock().expect("hub state lock poisoned");
-        groups.any(|id| inner.held_groups.contains_key(&id))
+        let mut held: Vec<_> = groups
+            .filter_map(|id| {
+                inner
+                    .held_groups
+                    .get(&id)
+                    .map(|(revision, _)| (id, *revision))
+            })
+            .collect();
+        held.sort_unstable();
+        held
     }
 
     /// 一括適用の宣言が許可を決め直したグループの停止を解く。呼び手は `rebuild_lock` を握り、
-    /// 反映待ち（`bundle_pending`）で外部利用を閉じたまま、続けて DB の値の catalog を公開する。
+    /// 反映の記録を確定した後に、反映待ち（`bundle_pending`）で外部利用を閉じたまま呼び、続けて
+    /// （await なしで）DB の値の catalog を公開する。
     pub(crate) fn release_held_groups(&self, groups: &[i64]) {
         let mut inner = self.inner.lock().expect("hub state lock poisoned");
         for group in groups {
@@ -819,7 +831,7 @@ impl CollectorManager {
             .into());
         }
         // 印は前の版の名残で、外しても束の設定の手動の変更ではない。
-        let carry = Carry::before(&mut tx, Kind::Tag)
+        let carry = Carry::before(&mut tx, Target::tags(ids))
             .await
             .map_err(storage_error)?;
         sqlx::query(
