@@ -934,10 +934,13 @@ async fn a_save_is_refused_while_the_stopped_state_cannot_be_held() {
     refused("collection_busy").await;
     drop(other);
 
+    // 構成が空だと開始はすぐ終わりうるので、構成の鍵を握って「開始中」で止めておく。
+    let rebuilding = env.manager.lock_publication_update().await;
     let mut starting = std::pin::pin!(env.controller.start(RunMode::Configured));
     assert!(futures_util::poll!(starting.as_mut()).is_pending());
     assert_eq!(env.controller.status().state, CollectionState::Starting);
     refused("collection_running").await;
+    drop(rebuilding);
     assert_eq!(starting.await.unwrap().state, CollectionState::Running);
     refused("collection_running").await;
 
