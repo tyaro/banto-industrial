@@ -90,6 +90,7 @@ struct Preview {
     applied: bool,
     #[serde(flatten)]
     diff: diff::Diff,
+    read_only_tags: Vec<diff::ReadOnlyTag>,
     blockers: Vec<&'static str>,
 }
 
@@ -255,6 +256,7 @@ fn comparison(
     correction: Option<&Correction>,
 ) -> Result<(Preview, String), ApiError> {
     let diff = diff::compare(saved, desired).map_err(invalid)?;
+    let read_only_tags = diff::read_only_tags(admin.manager.registry(), saved, desired);
     let mut blockers = Vec::new();
     if admin.controller.status().state != CollectionState::Stopped {
         blockers.push("collectionRunning");
@@ -286,20 +288,29 @@ fn comparison(
             .filter(|(_, generation)| *generation == admin.manager.configured_revision())
             .map(|(revision, _)| revision.clone())
     };
+    // 宣言したグループと、宣言したタグのグループのうち、書込みを止めているもの（`hub::group_write`）。
+    let held = admin.manager.held_among(saved.group_ids(desired));
     let reply = Preview {
         dry_run: true,
         saved: false,
         saved_revision: saved.revision.clone(),
-        applied: pending.is_none() && applied_revision.as_ref() == Some(&saved.revision),
+        // そのグループの書込みを止めている間は、宣言どおりに動いていない。
+        applied: pending.is_none()
+            && applied_revision.as_ref() == Some(&saved.revision)
+            && held.is_empty(),
         applied_revision,
         diff,
+        read_only_tags,
         blockers,
     };
     let bytes = serde_json::to_vec(&reply).map_err(|_| unavailable())?;
     // 固定長の起動識別子と宣言ダイジェストに、保存版を含む実際の応答バイト列を結び付ける。
+    // 適用は停止を解くので、確認の後に起きた（起き直した）停止でも変わるように、停止の版も入れる。
+    // 版が重ならないのは 1 回の起動の中だけだが、起動識別子も入るので足りる。
     let canonical = serde_json::to_vec(&(
         desired,
         correction.map(|c| ("correct", &c.expected_saved_revision, &c.reason)),
+        &held,
     ))
     .map_err(|_| unavailable())?;
     let digest = Sha256::new()
@@ -427,6 +438,10 @@ async fn apply(
         "changeCount": reply.diff.change.len(),
         "removeCount": reply.diff.remove.len()
     });
+    let permissions = reply.diff.group_permission_changes();
+    if !permissions.is_empty() {
+        detail["groupWritableChanges"] = json!(permissions);
+    }
     if let Some(c) = &correction {
         detail["reason"] = json!(c.reason);
     }
@@ -469,13 +484,16 @@ async fn apply(
     let _ = admin.events.send(ServerEvent::ResourceChanged {
         resource: "config_bundle".into(),
     });
+    // 反映で解ける停止は宣言したグループだけ。タグだけを宣言したグループが止まっていれば、
+    // 反映が済んでも宣言どおりには書けない。
+    let held = !manager.held_among(after.group_ids(&desired)).is_empty();
     reply.saved_revision = after.revision.clone();
     if reflected {
         reply.applied_revision = Some(after.revision);
     } else {
         reply.blockers.push("reflectionPending");
     }
-    reply.applied = reflected;
+    reply.applied = reflected && !held;
     reply.saved = true;
     Ok((cache, Json(reply)).into_response())
 }

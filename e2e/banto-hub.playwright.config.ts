@@ -129,7 +129,9 @@ const LOCKED_DOWN_SPECS = [
 // `BANTO_HUB_E2E_DB_DIR` — chronogazer の `BANTO_E2E_DB_DIR` と衝突しない
 // 別名にして、`global-teardown-banto-hub.ts` が誤って chronogazer 側の一時
 // ディレクトリを消してしまわないようにする。
-const dbDir = fs.mkdtempSync(path.join(os.tmpdir(), 'banto-hub-e2e-'));
+// worker もこの設定を読み直す。Hub が使う DB を spec から開けるよう、作り直さずに引き継ぐ。
+const inheritedDbDir = process.env.TEST_WORKER_INDEX ? process.env.BANTO_HUB_E2E_DB_DIR : undefined;
+const dbDir = inheritedDbDir ?? fs.mkdtempSync(path.join(os.tmpdir(), 'banto-hub-e2e-'));
 const dbPath = path.join(dbDir, 'banto-hub-e2e.sqlite3');
 process.env.BANTO_HUB_E2E_DB_DIR = dbDir;
 

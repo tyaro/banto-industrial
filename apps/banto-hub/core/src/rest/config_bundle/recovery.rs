@@ -13,6 +13,15 @@ pub(super) struct Correction {
     pub(super) configuration: serde_json::Value,
 }
 
+/// 是正の前の保全に入れる設定。宣言で扱う項目と、宣言には無い「以前の設定で読み取り専用」の印。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Archived<'a> {
+    #[serde(flatten)]
+    saved: &'a Bundle,
+    read_only_marks: Vec<diff::ReadOnlyTag>,
+}
+
 impl Correction {
     pub(super) fn decode(body: &[u8]) -> Result<Self, ApiError> {
         let bad = || {
@@ -44,7 +53,11 @@ impl Correction {
         before: &snapshot::Snapshot,
     ) -> Result<(), ApiError> {
         // スナップショットは許可項目だけの投影。秘密表や生の settings は保存しない。
-        let saved = serde_json::to_string(&before.saved).map_err(|_| unavailable())?;
+        let saved = serde_json::to_string(&Archived {
+            saved: &before.saved,
+            read_only_marks: diff::read_only_marks(before),
+        })
+        .map_err(|_| unavailable())?;
         // 是正で行が消えても ID と外部名を突き合わせられるように親名も残す。
         let result = sqlx::query(
             "WITH names(kind,id,connection,grp,name) AS (
@@ -219,16 +232,26 @@ impl Admin {
             .await
             .map_err(|_| unavailable())?;
         }
+        // 宣言したグループは、宣言が許可を決め直した。反映待ちが無ければ空。
+        let declared: Vec<i64> = sqlx::query_scalar(
+            "SELECT g.id FROM hub_config_bundle_pending p, json_each(p.declaration,'$.groups') d
+             JOIN plc_connections c ON c.name=json_extract(d.value,'$.connection')
+             JOIN collection_groups g ON g.plc_connection_id=c.id
+               AND g.name=json_extract(d.value,'$.name')",
+        )
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|_| unavailable())?;
         if pending.is_some() {
-            // 公開はゲート内。反映記録の確定に失敗しても外部利用を許さない。
-            manager.publish_catalog(&catalog, prepared);
             Pending::clear(&mut tx, revision).await?;
-            tx.commit().await.map_err(|_| unavailable())?;
-        } else {
-            // 通常の版指定再反映はゲート外。MQTT 予約・監査の確定後だけ公開する。
-            tx.commit().await.map_err(|_| unavailable())?;
-            manager.publish_catalog(&catalog, prepared);
         }
+        // 失敗を返したのに確定していたときは、反映待ちの行だけが消える。再反映は通るが、停止は
+        // 解けずに残る（安全側。専用の口で許可を設定し直す）。
+        tx.commit().await.map_err(|_| unavailable())?;
+        // 停止は確定の後に解く（前に解くと、反映に失敗しても解けたままになる）。ここから
+        // `set_bundle_pending(false)` までに、失敗しうる処理と await を入れない。
+        manager.release_held_groups(&declared);
+        manager.publish_catalog(&catalog, prepared);
         manager.set_bundle_pending(false);
         *self.applied.lock().unwrap_or_else(|e| e.into_inner()) =
             Some((revision.to_owned(), manager.configured_revision()));

@@ -1315,7 +1315,8 @@ pub struct CollectorManager {
     dispatch_epochs: HashMap<Route, Arc<std::sync::atomic::AtomicU64>>,
     /// グループの書込みの許可の世代（`group_write`）。管理画面の書込みは確認済みの固定の一組へ
     /// 送るので catalog の更新では取り消さないが、許可の切り替えの後に待機中のものを送らない
-    /// ように、この世代だけを照合する。
+    /// ように、この世代だけを照合する。許可を変えうる一括適用も進める
+    /// （`set_bundle_pending`）。
     write_permission_epoch: Arc<std::sync::atomic::AtomicU64>,
 }
 
@@ -1429,7 +1430,8 @@ impl CollectorManager {
 
     /// #1525: 適用済みの catalog・公開設定・送信待ちの検証用世代・生存信号の
     /// 状態用世代を一緒に取る。同一経路なら別グループの公開変更でも再試行とする。
-    /// `None`（管理画面）の検証用世代は、グループの書込みの許可の切り替えだけで進む。
+    /// `None`（管理画面）の検証用世代は、グループの書込みの許可の切り替えと、
+    /// 一括適用だけで進む。
     pub(crate) fn write_catalog(
         &self,
         route: Option<Route>,

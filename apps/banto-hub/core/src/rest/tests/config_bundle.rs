@@ -14,7 +14,7 @@ const PATH: &str = "/api/config-bundle?dryRun=true";
 const APPLY: &str = "/api/config-bundle?dryRun=false";
 
 fn declaration() -> Value {
-    json!({"version":1,"bundle":"app-main","connections":[{
+    json!({"version":2,"bundle":"app-main","connections":[{
         "name":"line1","protocol":"slmp","enabled":true,"simulation":false,
         "settings":{"host":"192.0.2.10","port":5007}
     }]})
@@ -83,7 +83,7 @@ async fn bundle_requires_admin_session_and_explicit_mode() {
         assert_eq!(reply["field_errors"][0]["field"], "dryRun");
     }
     let mut raw = request();
-    *raw.body_mut() = Body::from(r#"{"version":1,"bundle":"private","bundle":"ok"}"#);
+    *raw.body_mut() = Body::from(r#"{"version":2,"bundle":"private","bundle":"ok"}"#);
     let (status, reply) = session_call(router, raw).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert!(!reply.to_string().contains("private"));
@@ -162,21 +162,19 @@ async fn preview_matches_admin_resources_and_counts_only_undeclared_group_tags()
     )
     .await;
     desired["groups"] = json!([{
-        "connection":"line1","name":"fast","periodMs":1000,"enabled":true,
+        "connection":"line1","name":"fast","periodMs":1000,"enabled":true,"writable":true,
         "publication":{"rest":true,"grpc":true,"opcua":true,"mcp":true,"mqtt":true}
     }]);
     let mut tags = Vec::new();
-    for (name, address, writable, kind) in [
-        ("alive", "D101", true, "heartbeat"),
-        ("count", "D102", false, "normal"),
-        ("output", "D103", true, "normal"),
+    for (name, address, kind) in [
+        ("alive", "D101", "heartbeat"),
+        ("count", "D102", "normal"),
+        ("output", "D103", "normal"),
     ] {
         let mut tag = json!({"name":name,"address":address,"dataType":"i16","enabled":true,
-            "writable":writable,"writeKind":kind});
+            "writeKind":kind});
         let mut payload = tag.clone();
         payload["collectionGroupId"] = group["id"].clone();
-        // 管理用の口は writable を断る（版 1 の宣言は受ける）。
-        payload.as_object_mut().unwrap().remove("writable");
         create("/api/tags", payload).await;
         tag["connection"] = json!("line1");
         tag["group"] = json!("fast");
@@ -198,6 +196,10 @@ async fn preview_matches_admin_resources_and_counts_only_undeclared_group_tags()
     for field in ["add", "change", "remove", "blockers"] {
         assert_eq!(initial.1[field], json!([]), "{}", initial.1);
     }
+    assert_eq!(
+        initial.1["readOnlyTags"],
+        json!([{"connection":"line1","group":"fast","name":"count"}])
+    );
     let mut changed = desired.clone();
     changed["groups"][0]["periodMs"] = json!(500);
     for (declared, other, writable) in [(3, 0, 0), (1, 2, 1)] {
@@ -307,12 +309,12 @@ async fn preview_reports_running_and_pending_without_enqueuing() {
 fn full_bundle() -> Value {
     let mut body = declaration();
     body["groups"] = json!([{
-        "connection":"line1","name":"fast","periodMs":1000,"enabled":true,
+        "connection":"line1","name":"fast","periodMs":1000,"enabled":true,"writable":true,
         "publication":{"rest":false,"grpc":true,"opcua":true,"mcp":true,"mqtt":true}
     }]);
     body["tags"] = json!([{
         "connection":"line1","group":"fast","name":"alive","address":"D101",
-        "dataType":"i16","enabled":true,"writable":true,"writeKind":"heartbeat"
+        "dataType":"i16","enabled":true,"writeKind":"heartbeat"
     }]);
     body["wordBlocks"] = json!([{
         "name":"line1.plan.rows","connection":"line1","address":"ZR100000",
@@ -479,10 +481,9 @@ async fn acceptance_14_a_bundle_cannot_put_a_heartbeat_into_a_group_that_is_off(
     body["tags"][0]["writeKind"] = json!("normal");
     let (first, _) = preview(&env, body.clone()).await;
     apply(&env, &body, &first, StatusCode::OK).await;
-    sqlx::query("UPDATE collection_groups SET writable = 0")
-        .execute(&env.pool)
-        .await
-        .unwrap();
+    body["groups"][0]["writable"] = json!(false);
+    let (etag, _) = preview(&env, body.clone()).await;
+    apply(&env, &body, &etag, StatusCode::OK).await;
     let (etag, _) = preview(&env, body.clone()).await;
     let before = configuration_rows(&env).await;
 
@@ -493,7 +494,10 @@ async fn acceptance_14_a_bundle_cannot_put_a_heartbeat_into_a_group_that_is_off(
     tag["name"] = json!("alive2");
     tag["address"] = json!("D102");
     added["tags"].as_array_mut().unwrap().push(tag);
-    for (declared, index) in [(&changed, 0), (&added, 1)] {
+    // グループを宣言しなければ、保存済みの許可で見る。
+    let mut undeclared = changed.clone();
+    undeclared.as_object_mut().unwrap().remove("groups");
+    for (declared, index) in [(&changed, 0), (&added, 1), (&undeclared, 0)] {
         let (status, reply) =
             admin_put(&env.router, PATH, &env.admin_token, declared.clone()).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reply}");
@@ -542,7 +546,7 @@ async fn prune_only_removes_unchanged_owned_rows_after_reference_check() {
     let (etag, diff) = preview(&env, body.clone()).await;
     assert_eq!(diff["add"].as_array().unwrap().len(), 4);
     apply(&env, &body, &etag, StatusCode::OK).await;
-    let mut empty = json!({"version":1,"bundle":"app-main","prune":true,
+    let mut empty = json!({"version":2,"bundle":"app-main","prune":true,
         "connections":[],"groups":[],"tags":[],"wordBlocks":[]});
     let (etag, diff) = preview(&env, empty.clone()).await;
     assert_eq!(diff["remove"].as_array().unwrap().len(), 4);
@@ -589,7 +593,7 @@ async fn prune_can_replace_an_owned_word_block_with_a_tag_of_the_same_external_n
     body["wordBlocks"] = json!([]);
     body["tags"].as_array_mut().unwrap().push(json!({
         "connection":"line1","group":"fast","name":"rows","address":"D102",
-        "dataType":"i16","enabled":true,"writable":false,"writeKind":"normal"
+        "dataType":"i16","enabled":true,"writeKind":"normal"
     }));
     // 省略だけならワード列が残るので、外部名の重複を引き続き拒否する。
     let req = session_request("PUT", PATH, Some(&env.admin_token), Some(body.clone()));
@@ -703,7 +707,7 @@ async fn prune_deletes_children_before_parents_and_is_idempotent() {
     let body = full_bundle();
     let (etag, _) = preview(&env, body.clone()).await;
     apply(&env, &body, &etag, StatusCode::OK).await;
-    let empty = json!({"version":1,"bundle":"app-main","prune":true,
+    let empty = json!({"version":2,"bundle":"app-main","prune":true,
         "connections":[],"groups":[],"tags":[],"wordBlocks":[]});
     let (etag, _) = preview(&env, empty.clone()).await;
     let result = apply(&env, &empty, &etag, StatusCode::OK).await;
@@ -758,4 +762,5 @@ async fn concurrent_apply_consumes_one_confirmation_and_audits_only_the_summary(
     assert_eq!(summary["removeCount"], 0);
 }
 
+mod permission;
 mod recovery;

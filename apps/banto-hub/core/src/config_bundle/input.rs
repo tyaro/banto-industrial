@@ -1,6 +1,6 @@
 //! JSON の重複キーを Map への格納前に検出する。宣言では null、浮動小数、
 //! オブジェクト以外の配列要素は使わない。構造体の位置指定も受け付けない。
-use super::{error, Bundle, FieldError, Map, Value};
+use super::{error, Bundle, FieldError, Map, Value, VERSION};
 use serde::{
     de::{DeserializeOwned, Error as _, MapAccess, SeqAccess, Visitor},
     Deserialize, Deserializer,
@@ -67,10 +67,28 @@ struct Input {
     word_blocks: Option<Vec<Value>>,
 }
 
+/// 版 1 の形のままの行を、直し方を添えて断る。戻り値は欄の名前と理由（入力の値は入れない）。
+type Refusal = Option<(&'static str, &'static str)>;
+
+fn group_row(row: &Map<String, Value>) -> Refusal {
+    (!row.get("writable").is_some_and(Value::is_boolean)).then_some((
+        "writable",
+        "グループの書込みの許可を true か false で指定してください。書込みに使うタグか生存信号のあるグループは true です",
+    ))
+}
+
+fn tag_row(row: &Map<String, Value>) -> Refusal {
+    row.contains_key("writable").then_some((
+        "writable",
+        "タグの writable は指定できません。この欄を消し、書込みの許可は groups[].writable で指定してください",
+    ))
+}
+
 fn rows<T: DeserializeOwned>(
     field: &str,
     input: Option<Vec<Value>>,
     prune: bool,
+    refuse: fn(&Map<String, Value>) -> Refusal,
 ) -> Result<Vec<T>, FieldError> {
     if prune && input.is_none() {
         return Err(error(field, "削除を指定するときは全種類の配列が必要です"));
@@ -87,10 +105,13 @@ fn rows<T: DeserializeOwned>(
                     "必須項目・型・未対応の項目を確認してください",
                 )
             };
-            if row
-                .as_object()
-                .is_none_or(|fields| fields.values().any(Value::is_array))
-            {
+            let Some(fields) = row.as_object() else {
+                return Err(invalid());
+            };
+            if let Some((name, message)) = refuse(fields) {
+                return Err(error(format!("{field}[{i}].{name}"), message));
+            }
+            if fields.values().any(Value::is_array) {
                 return Err(invalid());
             }
             serde_json::from_value(row).map_err(|_| invalid())
@@ -111,16 +132,19 @@ pub(super) fn decode(body: &[u8]) -> Result<Bundle, FieldError> {
     }
     let input: Input = serde_json::from_value(root)
         .map_err(|_| error("$", "宣言の必須項目・型・未対応の項目を確認してください"))?;
-    if input.version != 1 {
-        return Err(error("version", "対応する宣言の版は 1 です"));
+    if input.version != VERSION {
+        return Err(error(
+            "version",
+            "対応する宣言の版は 2 です。版 1 の宣言は、すべての groups[] に writable（グループの書込みの許可）を足し、tags[] から writable を消して、version を 2 にしてください",
+        ));
     }
     Ok(Bundle {
         version: input.version,
         bundle: input.bundle,
         prune: input.prune,
-        connections: rows("connections", input.connections, input.prune)?,
-        groups: rows("groups", input.groups, input.prune)?,
-        tags: rows("tags", input.tags, input.prune)?,
-        word_blocks: rows("wordBlocks", input.word_blocks, input.prune)?,
+        connections: rows("connections", input.connections, input.prune, |_| None)?,
+        groups: rows("groups", input.groups, input.prune, group_row)?,
+        tags: rows("tags", input.tags, input.prune, tag_row)?,
+        word_blocks: rows("wordBlocks", input.word_blocks, input.prune, |_| None)?,
     })
 }

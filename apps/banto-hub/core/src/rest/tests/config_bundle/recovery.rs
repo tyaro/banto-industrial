@@ -48,7 +48,7 @@ fn correction(revision: &str, period: u64) -> Value {
     json!({"expectedSavedRevision":revision,"reason":"周期を修正","configuration":body})
 }
 
-async fn check(env: &TestEnv, body: &Value) -> String {
+pub(super) async fn check(env: &TestEnv, body: &Value) -> String {
     let request = session_request("PUT", CHECK, Some(&env.admin_token), Some(body.clone()));
     let response = env.router.clone().oneshot(request).await.unwrap();
     let (parts, body) = response.into_parts();
@@ -60,7 +60,7 @@ async fn check(env: &TestEnv, body: &Value) -> String {
     parts.headers["etag"].to_str().unwrap().to_owned()
 }
 
-async fn correct(env: &TestEnv, body: &Value, tag: &str, expected: StatusCode) -> Value {
+pub(super) async fn correct(env: &TestEnv, body: &Value, tag: &str, expected: StatusCode) -> Value {
     let mut req = session_request("PUT", CORRECT, Some(&env.admin_token), Some(body.clone()));
     req.headers_mut().insert("if-match", tag.parse().unwrap());
     let (status, response) = session_call(&env.router, req).await;
@@ -249,4 +249,48 @@ async fn corrections_are_atomic_and_keep_each_failed_version_and_audit() {
         ]
     );
     assert_eq!(successes(&env).await, 3);
+}
+
+/// 是正で消えるタグの「以前の設定で読み取り専用」の印は、保全から分かる。
+#[tokio::test]
+async fn a_correction_archives_the_read_only_marks() {
+    let env = test_env().await;
+    let mut body = full_bundle();
+    let mut row = body["tags"][0].clone();
+    row["name"] = json!("count");
+    row["address"] = json!("D102");
+    row["writeKind"] = json!("normal");
+    body["tags"].as_array_mut().unwrap().push(row);
+    let (tag, _) = preview(&env, body.clone()).await;
+    apply(&env, &body, &tag, StatusCode::OK).await;
+    permission::mark(&env, "UPDATE tags SET writable=0 WHERE name='count'").await;
+    sql(
+        &env,
+        "CREATE TRIGGER fail_reflect BEFORE DELETE ON hub_config_bundle_pending
+         BEGIN SELECT RAISE(ABORT,'fail'); END",
+    )
+    .await;
+    body["groups"][0]["periodMs"] = json!(500);
+    let (tag, _) = preview(&env, body.clone()).await;
+    let saved = apply(&env, &body, &tag, StatusCode::OK).await;
+    assert_eq!(saved["applied"], false);
+    sql(&env, "DROP TRIGGER fail_reflect").await;
+
+    let mut body = correction(saved["savedRevision"].as_str().unwrap(), 500);
+    body["configuration"]["prune"] = json!(true);
+    let tag = check(&env, &body).await;
+    let reply = correct(&env, &body, &tag, StatusCode::OK).await;
+    assert_eq!(reply["applied"], true, "{reply}");
+    assert_eq!(reply["remove"].as_array().unwrap().len(), 1, "{reply}");
+    let archived: String =
+        sqlx::query_scalar("SELECT configuration FROM hub_config_bundle_backups")
+            .fetch_one(&env.pool)
+            .await
+            .unwrap();
+    let archived: Value = serde_json::from_str(&archived).unwrap();
+    assert_eq!(
+        archived["readOnlyMarks"],
+        json!([{"connection":"line1","group":"fast","name":"count"}])
+    );
+    assert_eq!(archived["tags"].as_array().unwrap().len(), 2);
 }
