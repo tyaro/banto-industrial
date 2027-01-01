@@ -3,14 +3,19 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 vi.mock('@banto/admin-core', () => ({
 	getAuthProvider: () => ({ getToken: () => null }),
 	ProviderError: class ProviderError extends Error {
-		constructor(readonly body: { message: string }) {
-			super(body.message);
+		constructor(readonly body: { kind: string; message: string }) {
+			// 本物と同じく、`conflict` はサーバーの文を使わない。
+			super(body.kind === 'conflict' ? '競合しました' : body.message);
 		}
 	}
 }));
 vi.mock('./setup', () => ({ CSRF_HEADER: {} }));
 
-import { applyPendingChange } from './pendingChangesAdmin';
+import {
+	applyPendingChange,
+	cancelPendingChange,
+	requeuePendingChange
+} from './pendingChangesAdmin';
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -26,6 +31,14 @@ describe('applyPendingChange の 409', () => {
 		async (error) => {
 			reply({ error, message: '破棄して作り直してください' });
 			await expect(applyPendingChange(1)).rejects.toThrow('破棄して作り直してください');
+		}
+	);
+
+	it.each([applyPendingChange, cancelPendingChange, requeuePendingChange])(
+		'状態違い（kind: conflict）は %o でもサーバーの文を出す',
+		async (request) => {
+			reply({ kind: 'conflict', message: 'この変更は適用済みです。' });
+			await expect(request(1)).rejects.toThrow('この変更は適用済みです。');
 		}
 	);
 

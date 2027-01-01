@@ -324,6 +324,8 @@
 			await poll();
 		} catch (err) {
 			toastStore.push('error', errorMessage(err));
+			// 状態違いの 409 なら一覧が古いので、取り直す。
+			await poll();
 		} finally {
 			pendingActionId = null;
 		}
@@ -337,6 +339,8 @@
 			await poll();
 		} catch (err) {
 			toastStore.push('error', errorMessage(err));
+			// 状態違いの 409 なら一覧が古いので、取り直す。
+			await poll();
 		} finally {
 			pendingActionId = null;
 		}

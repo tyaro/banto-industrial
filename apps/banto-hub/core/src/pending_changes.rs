@@ -310,9 +310,7 @@ impl PendingChangesService {
         if current.state == PendingChangeState::Canceled {
             return Ok(current);
         }
-        Err(BantoError::Other(
-            "pending 状態以外の提案はキャンセルできません".to_string(),
-        ))
+        Err(state_conflict(current.state))
     }
 
     /// failed→pending 差し戻し。fingerprint/payload/base_configured_revision
@@ -357,9 +355,7 @@ impl PendingChangesService {
         if current.state == PendingChangeState::Pending {
             return Ok(current);
         }
-        Err(BantoError::Other(
-            "failed 状態の提案のみ再試行できます".to_string(),
-        ))
+        Err(state_conflict(current.state))
     }
 
     pub async fn start_applying(&self, id: i64) -> Result<PendingChange, BantoError> {
@@ -395,10 +391,7 @@ impl PendingChangesService {
         }
 
         let current = self.get(id).await?;
-        Err(BantoError::Other(format!(
-            "pending 状態以外の提案は適用開始できません(state={})",
-            current.state.as_str()
-        )))
+        Err(state_conflict(current.state))
     }
 
     /// R2b-1e: `applied` へ移すのと同じトランザクションで、接続のペイロードから
@@ -489,6 +482,30 @@ impl PendingChangesService {
             "applying 状態以外の提案は失敗扱いにできません(state={})",
             current.state.as_str()
         )))
+    }
+}
+
+/// 適用・取り消し・再試行を、今の状態ではできないときのエラー（REST では 409）。
+/// `current` は返さない（ペイロードが接続の設定を含みうる）。
+fn state_conflict(state: PendingChangeState) -> BantoError {
+    let message = match state {
+        PendingChangeState::Pending => {
+            "この変更は待ちの状態です。一覧を読み直してから、やり直してください。"
+        }
+        PendingChangeState::Applying => {
+            "この変更は適用の途中です。終わってから、一覧を読み直してください。"
+        }
+        PendingChangeState::Applied => "この変更は適用済みです。",
+        PendingChangeState::Canceled => {
+            "この変更は取り消し済みです。必要なら、もう一度変更してください。"
+        }
+        PendingChangeState::Failed => {
+            "この変更は前の適用に失敗しています。先に再試行の操作で待ちに戻してください。"
+        }
+    };
+    BantoError::Conflict {
+        message: message.to_string(),
+        current: None,
     }
 }
 
@@ -808,9 +825,7 @@ mod tests {
         assert_eq!(failed.failure_reason.as_deref(), Some("simulated failure"));
 
         let err = svc.start_applying(created.id).await.unwrap_err();
-        assert!(err
-            .to_string()
-            .contains("pending 状態以外の提案は適用開始できません"));
+        assert!(matches!(err, BantoError::Conflict { .. }));
     }
 
     #[tokio::test]
@@ -861,9 +876,7 @@ mod tests {
         svc.start_applying(applied_only.id).await.unwrap();
         svc.mark_applied(applied_only.id).await.unwrap();
         let err = svc.requeue_pending(applied_only.id).await.unwrap_err();
-        assert!(err
-            .to_string()
-            .contains("failed 状態の提案のみ再試行できます"));
+        assert!(matches!(err, BantoError::Conflict { .. }));
     }
 
     #[tokio::test]
@@ -922,9 +935,7 @@ mod tests {
             .unwrap();
         svc.start_applying(applying_only.id).await.unwrap();
         let err = svc.cancel_pending(applying_only.id).await.unwrap_err();
-        assert!(err
-            .to_string()
-            .contains("pending 状態以外の提案はキャンセルできません"));
+        assert!(matches!(err, BantoError::Conflict { .. }));
 
         // applied からのキャンセルも不可のまま。
         let applied_only = svc
@@ -941,9 +952,7 @@ mod tests {
         svc.start_applying(applied_only.id).await.unwrap();
         svc.mark_applied(applied_only.id).await.unwrap();
         let err = svc.cancel_pending(applied_only.id).await.unwrap_err();
-        assert!(err
-            .to_string()
-            .contains("pending 状態以外の提案はキャンセルできません"));
+        assert!(matches!(err, BantoError::Conflict { .. }));
     }
 
     // ---- R2b-1e（docs/hub/banto-hub-connection-settings-design.md §5.3）--------------------

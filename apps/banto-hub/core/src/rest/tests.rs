@@ -32,6 +32,7 @@ mod opcua_connections;
 mod opcua_keys;
 mod opcua_settings;
 mod parse_addresses;
+mod pending_change_state;
 mod postgres_connections;
 mod r2b1d_secrets;
 mod r2b1e_secrets;
