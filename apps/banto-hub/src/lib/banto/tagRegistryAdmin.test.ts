@@ -445,6 +445,25 @@ describe('構成パッケージの接続・グループ・タグの取り込み�
 		]);
 	});
 
+	it('dry run は flush() を呼ばない（タグ削除の取り消し猶予を確定させない）', async () => {
+		deferredDeleteFlush.mockClear();
+		mockFetchOnce({ status: 200, ok: true, body: { ok: true } });
+		await importConfigPackageRegistry(input, true);
+		expect(fetch).toHaveBeenCalledTimes(1);
+		expect(deferredDeleteFlush).not.toHaveBeenCalled();
+	});
+
+	it('保存は、fetch の前に flush() を 1 回呼ぶ', async () => {
+		deferredDeleteFlush.mockClear();
+		mockFetchOnce({ status: 200, ok: true, body: { ok: true } });
+		await importConfigPackageRegistry(input, false, 'abc');
+		expect(deferredDeleteFlush).toHaveBeenCalledTimes(1);
+		expect(fetch).toHaveBeenCalledTimes(1);
+		expect(deferredDeleteFlush.mock.invocationCallOrder[0]).toBeLessThan(
+			vi.mocked(fetch).mock.invocationCallOrder[0]
+		);
+	});
+
 	it.each([
 		[409, { kind: 'conflict', message: '変わりました' }, 'changed', '変わりました'],
 		[409, { error: 'collection_running', message: '収集中です' }, 'refused', '収集中です'],

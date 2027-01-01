@@ -887,6 +887,7 @@ function mapConfigPackageRegistryError(body: unknown, status: number): Error | u
  * （docs/hub/hub-access-simplification-design.md §5.9）。項目や構成の誤りは `ok: false` で返る。
  * 保存には、利用者に見せた dry run の `newlyWritable.confirmation` を付ける。
  * {@link ConfigPackageRegistryError} 以外の失敗は、保存されたかどうかが分からない。
+ * dry run は何も変えないので、タグ削除の取り消し猶予を確定させない。
  */
 export function importConfigPackageRegistry(
 	body: ConfigPackageRegistryInput,
@@ -911,6 +912,7 @@ export async function importConfigPackageRegistry(
 		method: 'POST',
 		body: request,
 		expectedWritePermission: confirmation,
+		readOnly: dryRun,
 		mapErrorBody: mapConfigPackageRegistryError
 	});
 }
