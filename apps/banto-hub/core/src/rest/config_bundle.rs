@@ -91,6 +91,10 @@ struct Preview {
     #[serde(flatten)]
     diff: diff::Diff,
     read_only_tags: Vec<diff::ReadOnlyTag>,
+    /// 保存前の設定と比べて計算したもの。本適用の応答でも同じ。
+    newly_writable: Vec<diff::NewlyWritableGroup>,
+    /// 本適用の応答では、反映の後に残っているもの。
+    held_groups: Vec<diff::HeldGroup>,
     blockers: Vec<&'static str>,
 }
 
@@ -114,7 +118,7 @@ fn unavailable() -> ApiError {
            ("If-Match"=Option<String>, Header, description="適用には確認時の強い ETag 1 個が必須")),
     request_body=Object,
     responses(
-        (status=200, body=Object, description="差分・保存版・適用を妨げる条件",
+        (status=200, body=Object, description="差分・保存版・適用を妨げる条件・新しく書けるようになるタグ（newlyWritable）・書込みを止めているグループ（heldGroups）",
             headers(("ETag"=String,description="確認時に返す、この Hub・保存版・正規化した宣言と確認結果に対応する強いタグ"))),
         (status=401,description="管理セッションが必要"),
         (status=403,description="管理者権限または CSRF ヘッダーが必要"),
@@ -244,8 +248,23 @@ async fn request(
         .into_response())
 }
 
-fn changed(diff: &diff::Diff) -> bool {
-    !diff.add.is_empty() || !diff.change.is_empty() || !diff.remove.is_empty()
+/// 宣言したグループと、宣言したタグのグループのうち、書込みを止めているもの（`hub::group_write`）。
+/// 内部 ID・停止の版の組と、名前を返す。
+fn held_groups(
+    manager: &CollectorManager,
+    saved: &snapshot::Snapshot,
+    desired: &Bundle,
+) -> (Vec<(i64, u64)>, Vec<diff::HeldGroup>) {
+    let held = manager.held_among(saved.declared_groups(desired).map(|(id, _)| id));
+    let names = saved
+        .declared_groups(desired)
+        .filter(|(id, _)| held.iter().any(|(held, _)| held == id))
+        .map(|(_, g)| diff::HeldGroup {
+            connection: g.connection.clone(),
+            group: g.name.clone(),
+        })
+        .collect();
+    (held, names)
 }
 
 fn comparison(
@@ -288,8 +307,14 @@ fn comparison(
             .filter(|(_, generation)| *generation == admin.manager.configured_revision())
             .map(|(revision, _)| revision.clone())
     };
-    // 宣言したグループと、宣言したタグのグループのうち、書込みを止めているもの（`hub::group_write`）。
-    let held = admin.manager.held_among(saved.group_ids(desired));
+    let (held, held_groups) = held_groups(&admin.manager, saved, desired);
+    let newly_writable = diff::newly_writable(
+        admin.manager.registry(),
+        saved,
+        desired,
+        &diff,
+        &held_groups,
+    );
     let reply = Preview {
         dry_run: true,
         saved: false,
@@ -297,10 +322,12 @@ fn comparison(
         // そのグループの書込みを止めている間は、宣言どおりに動いていない。
         applied: pending.is_none()
             && applied_revision.as_ref() == Some(&saved.revision)
-            && held.is_empty(),
+            && held_groups.is_empty(),
         applied_revision,
         diff,
         read_only_tags,
+        newly_writable,
+        held_groups,
         blockers,
     };
     let bytes = serde_json::to_vec(&reply).map_err(|_| unavailable())?;
@@ -375,7 +402,7 @@ async fn apply(
     };
     reply.dry_run = false;
     let cache = [(header::CACHE_CONTROL, "no-store")];
-    if !changed(&reply.diff) {
+    if !reply.diff.changed() {
         tx.rollback().await.map_err(|_| unavailable())?;
         return Ok((cache, Json(reply)).into_response());
     }
@@ -420,7 +447,10 @@ async fn apply(
     let after = snapshot::load(&mut tx, registry)
         .await
         .map_err(|_| unavailable())?;
-    if changed(&diff::compare(&after, &desired).map_err(|_| unavailable())?) {
+    if diff::compare(&after, &desired)
+        .map_err(|_| unavailable())?
+        .changed()
+    {
         return Err(unavailable());
     }
     Pending::insert(
@@ -441,6 +471,9 @@ async fn apply(
     let permissions = reply.diff.group_permission_changes();
     if !permissions.is_empty() {
         detail["groupWritableChanges"] = json!(permissions);
+    }
+    if !reply.newly_writable.is_empty() {
+        detail["newlyWritable"] = diff::newly_writable_detail(&reply.newly_writable);
     }
     if let Some(c) = &correction {
         detail["reason"] = json!(c.reason);
@@ -486,14 +519,14 @@ async fn apply(
     });
     // 反映で解ける停止は宣言したグループだけ。タグだけを宣言したグループが止まっていれば、
     // 反映が済んでも宣言どおりには書けない。
-    let held = !manager.held_among(after.group_ids(&desired)).is_empty();
+    (_, reply.held_groups) = held_groups(manager, &after, &desired);
     reply.saved_revision = after.revision.clone();
     if reflected {
         reply.applied_revision = Some(after.revision);
     } else {
         reply.blockers.push("reflectionPending");
     }
-    reply.applied = reflected && !held;
+    reply.applied = reflected && reply.held_groups.is_empty();
     reply.saved = true;
     Ok((cache, Json(reply)).into_response())
 }

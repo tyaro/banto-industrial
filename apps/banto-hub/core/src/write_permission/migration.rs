@@ -89,7 +89,12 @@ pub(crate) async fn run(
                 tags.remove(&group.id)
                     .unwrap_or_default()
                     .iter()
-                    .map(|tag| (write_capability(registry, conn, tag), tag.stored_writable)),
+                    .map(|tag| {
+                        (
+                            write_capability(registry, &conn.protocol, tag),
+                            tag.stored_writable,
+                        )
+                    }),
             );
             if let Some(writable) = writable.filter(|w| *w != group.writable) {
                 sqlx::query("UPDATE collection_groups SET writable = ? WHERE id = ?")

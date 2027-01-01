@@ -44,24 +44,24 @@ pub(crate) enum WriteCapability {
 }
 
 /// 機器の番地を読むタグか。ほかは番地に関係なく、種類だけで可否が決まる。
-fn has_plc_address(conn: &PlcConnection, tag: &Tag) -> bool {
-    tag.tag_kind == banto_tags::PLC_TAG_KIND && conn.protocol != banto_tags::PUSH_PROTOCOL
+fn has_plc_address(protocol: &str, tag: &Tag) -> bool {
+    tag.tag_kind == banto_tags::PLC_TAG_KIND && protocol != banto_tags::PUSH_PROTOCOL
 }
 
-/// `tag` が書ける種類か。PLC タグだけ番地を 1 回解釈する。
+/// `protocol` の接続にある `tag` が書ける種類か。PLC タグだけ番地を 1 回解釈する。
 pub(crate) fn write_capability(
     registry: &DriverRegistry,
-    conn: &PlcConnection,
+    protocol: &str,
     tag: &Tag,
 ) -> WriteCapability {
     match tag.tag_kind.as_str() {
         banto_tags::INTERNAL_TAG_KIND => WriteCapability::Writable,
-        _ if has_plc_address(conn, tag) => {
-            match crate::read_path::parse_plc_address(registry, &conn.protocol, &tag.address, tag) {
+        _ if has_plc_address(protocol, tag) => {
+            match crate::read_path::parse_plc_address(registry, protocol, &tag.address, tag) {
                 Ok(spec) if !spec.address.writable_area => WriteCapability::ReadOnly,
                 Ok(_)
                     if registry
-                        .get(&conn.protocol)
+                        .get(protocol)
                         .is_some_and(|d| d.base().descriptor().capabilities.write) =>
                 {
                     WriteCapability::Writable
@@ -98,9 +98,11 @@ fn kind_reason(
     conn: &PlcConnection,
     tag: &Tag,
 ) -> Option<NotWritableReason> {
-    match write_capability(registry, conn, tag) {
+    match write_capability(registry, &conn.protocol, tag) {
         WriteCapability::Writable => None,
-        WriteCapability::ReadOnly if has_plc_address(conn, tag) => Some(NotWritableReason::Address),
+        WriteCapability::ReadOnly if has_plc_address(&conn.protocol, tag) => {
+            Some(NotWritableReason::Address)
+        }
         WriteCapability::ReadOnly => Some(NotWritableReason::Kind),
         WriteCapability::DriverReadOnly => Some(NotWritableReason::Driver),
         WriteCapability::Unknown => Some(NotWritableReason::Unknown),
@@ -141,12 +143,8 @@ pub(crate) fn effective_writable(
 
 /// 「以前の設定で読み取り専用」の印だけが、タグの側の書けない理由か（グループの許可は見ない）。
 /// 印を外す口（`crate::hub::group_write`）で外せるタグ。
-pub(crate) fn blocked_only_by_mark(
-    registry: &DriverRegistry,
-    conn: &PlcConnection,
-    tag: &Tag,
-) -> bool {
-    !tag.stored_writable && write_capability(registry, conn, tag) == WriteCapability::Writable
+pub(crate) fn blocked_only_by_mark(registry: &DriverRegistry, protocol: &str, tag: &Tag) -> bool {
+    !tag.stored_writable && write_capability(registry, protocol, tag) == WriteCapability::Writable
 }
 
 /// 管理の口（REST・MCP）が返すタグ。JSON の `writable` は**実効の書込み可否**で、保存した印は
@@ -430,7 +428,7 @@ pub(crate) fn blocked_read_only_tags(
         .filter_map(|tag| {
             let group = groups.get(&tag.collection_group_id)?;
             let conn = connections.get(&group.plc_connection_id)?;
-            let reason = match write_capability(registry, conn, tag) {
+            let reason = match write_capability(registry, &conn.protocol, tag) {
                 WriteCapability::Writable => BlockedReason::Clearable,
                 WriteCapability::Unknown | WriteCapability::DriverReadOnly => {
                     BlockedReason::Unknown
@@ -456,6 +454,16 @@ pub(crate) async fn effective_writable_tags(
     registry: &DriverRegistry,
     group: Option<i64>,
 ) -> Result<HashSet<i64>, sqlx::Error> {
+    let (_, writable) = tags_with_effective_writable(conn, registry, group).await?;
+    Ok(writable)
+}
+
+/// [`effective_writable_tags`] と、その判定に読んだタグの行。
+pub(crate) async fn tags_with_effective_writable(
+    conn: &mut SqliteConnection,
+    registry: &DriverRegistry,
+    group: Option<i64>,
+) -> Result<(Vec<Tag>, HashSet<i64>), sqlx::Error> {
     let connections: HashMap<i64, PlcConnection> = sqlx::query_as::<_, PlcConnection>(
         "SELECT * FROM plc_connections WHERE ?1 IS NULL
          OR id = (SELECT plc_connection_id FROM collection_groups WHERE id = ?1)",
@@ -480,7 +488,7 @@ pub(crate) async fn effective_writable_tags(
             .bind(group)
             .fetch_all(&mut *conn)
             .await?;
-    Ok(tags
+    let writable = tags
         .iter()
         .filter(|tag| {
             groups.get(&tag.collection_group_id).is_some_and(|group| {
@@ -490,7 +498,8 @@ pub(crate) async fn effective_writable_tags(
             })
         })
         .map(|tag| tag.id)
-        .collect())
+        .collect();
+    Ok((tags, writable))
 }
 
 pub(crate) mod migration;

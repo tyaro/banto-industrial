@@ -4222,7 +4222,7 @@
                 }
               }
             },
-            "description": "差分・保存版・適用を妨げる条件",
+            "description": "差分・保存版・適用を妨げる条件・新しく書けるようになるタグ（newlyWritable）・書込みを止めているグループ（heldGroups）",
             "headers": {
               "ETag": {
                 "description": "確認時に返す、この Hub・保存版・正規化した宣言と確認結果に対応する強いタグ",

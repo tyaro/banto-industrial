@@ -58,11 +58,28 @@ use std::sync::Arc;
 const WRITE_ROUTES: [Route; 3] = [Route::Rest, Route::Grpc, Route::Mcp];
 
 /// 書込みに使える公開中の経路。`stopped` はグループの公開を止めた経路か。
-fn write_routes(stopped: impl Fn(&Route) -> bool) -> Vec<Route> {
+pub(crate) fn write_routes(stopped: impl Fn(&Route) -> bool) -> Vec<Route> {
     WRITE_ROUTES
         .into_iter()
         .filter(|route| !stopped(route))
         .collect()
+}
+
+/// 監査に残す、書けるようになるタグの数と、書込みを受ける経路（グループをまたいだ合併）。
+/// `groups` はグループごとのタグの数と経路。
+pub(crate) fn newly_writable_detail<'a>(
+    groups: impl Iterator<Item = (usize, &'a [Route])>,
+) -> serde_json::Value {
+    let mut count = 0;
+    let mut open = HashSet::<Route>::new();
+    for (tags, routes) in groups {
+        count += tags;
+        open.extend(routes);
+    }
+    serde_json::json!({
+        "tagCount": count,
+        "writeRoutes": write_routes(|route| !open.contains(route)),
+    })
 }
 
 /// 変更で新しくほかのアプリから書けるようになるタグと、その確認の値（設計 §4.5）。
@@ -169,12 +186,9 @@ impl NewlyWritable {
         Ok(Self::new(groups, &contents))
     }
 
-    /// 監査に残す、書けるようになるタグの数と、書込みを受ける経路（グループをまたいだ合併）。
     pub(crate) fn audit_detail(&self) -> serde_json::Value {
-        let tags: usize = self.groups.iter().map(|group| group.tags.len()).sum();
-        let routes =
-            write_routes(|route| !self.groups.iter().any(|g| g.write_routes.contains(route)));
-        serde_json::json!({ "tagCount": tags, "writeRoutes": routes })
+        let groups = self.groups.iter();
+        newly_writable_detail(groups.map(|g| (g.tags.len(), g.write_routes.as_slice())))
     }
 
     fn new(groups: Vec<NewlyWritableGroup>, contents: &[serde_json::Value]) -> Self {
@@ -343,7 +357,7 @@ impl State {
                     // 解釈は 1 回。
                     now: effective_writable(registry, &owner, &group, tag),
                     switched: effective_writable(registry, &owner, &opposite, tag),
-                    read_only: blocked_only_by_mark(registry, &owner, tag),
+                    read_only: blocked_only_by_mark(registry, &owner.protocol, tag),
                     tag: SwitchedTag {
                         id: tag.id,
                         name: tag.name.clone(),

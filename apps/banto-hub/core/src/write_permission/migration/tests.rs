@@ -84,7 +84,7 @@ async fn before(pool: &SqlitePool, registry: &DriverRegistry) -> BTreeSet<i64> {
         .filter(|tag| {
             let conn = &connections[&owner[&tag.collection_group_id]];
             tag.stored_writable
-                && write_capability(registry, conn, tag) == WriteCapability::Writable
+                && write_capability(registry, &conn.protocol, tag) == WriteCapability::Writable
         })
         .map(|tag| tag.id)
         .collect()

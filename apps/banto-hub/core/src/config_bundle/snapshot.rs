@@ -3,7 +3,7 @@ use super::{external_name, Bundle, Connection, Group, Settings, Tag, WordBlock, 
 use super::{ownership::Ownership, Resource, VERSION};
 use crate::hub::publication::Route;
 use banto_driver_api::{DriverRegistry, FieldKind};
-use banto_tags::{PlcConnection, PLC_TAG_KIND};
+use banto_tags::PLC_TAG_KIND;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -25,17 +25,19 @@ pub(crate) struct Snapshot {
     pub(crate) non_plc: HashSet<String>,
     /// 実効で書けるタグ。
     pub(crate) effective_writable: HashSet<TagKey>,
-    /// 「以前の設定で読み取り専用」の印があるタグの行。
-    pub(super) marked: BTreeMap<TagKey, banto_tags::Tag>,
-    /// 接続名ごとの接続の行。秘密は参照だけで、値は無い。
-    pub(super) connection_rows: HashMap<String, PlcConnection>,
+    /// すべてのタグの行。`stored_writable` が偽なら「以前の設定で読み取り専用」の印がある。
+    pub(super) tag_rows: BTreeMap<TagKey, banto_tags::Tag>,
     pub(crate) pending: bool,
     pub(crate) revision: String,
 }
 
 impl Snapshot {
-    /// 宣言したグループと、宣言したタグの所属グループのうち、保存済みのものの内部 ID（重複なし）。
-    pub(crate) fn group_ids<'a>(&'a self, desired: &'a Bundle) -> impl Iterator<Item = i64> + 'a {
+    /// 宣言したグループと、宣言したタグの所属グループのうち、保存済みのものと内部 ID
+    /// （重複なし、名前の順）。
+    pub(crate) fn declared_groups<'a>(
+        &'a self,
+        desired: &'a Bundle,
+    ) -> impl Iterator<Item = (i64, &'a Group)> + 'a {
         let declared: HashSet<(&str, &str)> = desired
             .groups
             .iter()
@@ -51,7 +53,7 @@ impl Snapshot {
             .groups
             .iter()
             .filter(move |g| declared.contains(&(g.connection.as_str(), g.name.as_str())))
-            .filter_map(|g| self.ownership.id(g))
+            .filter_map(|g| Some((self.ownership.id(g)?, g)))
     }
 }
 
@@ -327,17 +329,11 @@ pub(crate) async fn load(
         saved.groups.push(group);
     }
 
-    let writable_ids =
-        crate::write_permission::effective_writable_tags(&mut *conn, registry, None).await?;
-    let mut marked_rows: HashMap<i64, banto_tags::Tag> =
-        sqlx::query_as::<_, banto_tags::Tag>("SELECT * FROM tags WHERE writable=0")
-            .fetch_all(&mut *conn)
-            .await?
-            .into_iter()
-            .map(|t| (t.id, t))
-            .collect();
+    let (stored, writable_ids) =
+        crate::write_permission::tags_with_effective_writable(&mut *conn, registry, None).await?;
+    let mut stored: HashMap<i64, banto_tags::Tag> = stored.into_iter().map(|t| (t.id, t)).collect();
     let mut effective_writable = HashSet::new();
-    let mut marked = BTreeMap::new();
+    let mut stored_rows = BTreeMap::new();
     let mut expressions = Vec::new();
     for row in tag_rows(&mut *conn, None).await? {
         let TagRow { id, tag, .. } = row;
@@ -351,8 +347,8 @@ pub(crate) async fn load(
         if writable_ids.contains(&id) {
             effective_writable.insert(tag_key(&tag));
         }
-        if let Some(stored) = marked_rows.remove(&id) {
-            marked.insert(tag_key(&tag), stored);
+        if let Some(row) = stored.remove(&id) {
+            stored_rows.insert(tag_key(&tag), row);
         }
         definition(&mut hash, &mut ownership, &tag, id, row.digest)?;
         saved.tags.push(tag);
@@ -437,12 +433,6 @@ pub(crate) async fn load(
     .fetch_all(&mut *conn)
     .await?;
     record(&mut hash, ("pending", &pending))?;
-    let connection_rows = sqlx::query_as::<_, PlcConnection>("SELECT * FROM plc_connections")
-        .fetch_all(&mut *conn)
-        .await?
-        .into_iter()
-        .map(|c| (c.name.clone(), c))
-        .collect();
     Ok(Snapshot {
         references,
         expressions,
@@ -450,8 +440,7 @@ pub(crate) async fn load(
         saved,
         non_plc,
         effective_writable,
-        marked,
-        connection_rows,
+        tag_rows: stored_rows,
         pending: !pending.is_empty(),
         revision: hex::encode(hash.finalize()),
     })
