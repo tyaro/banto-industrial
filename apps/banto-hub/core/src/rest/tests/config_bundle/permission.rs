@@ -288,6 +288,36 @@ async fn marks_stay_and_are_reported_in_every_reply() {
     }
 }
 
+/// 宣言に無いグループのタグは、宣言したものだけを、保存済みの許可で判定する。
+#[tokio::test]
+async fn declared_tags_in_a_saved_group_are_reported_as_marked() {
+    let env = test_env().await;
+    put(&env, &plain(true)).await;
+    execute(&env, "UPDATE tags SET writable=0 WHERE name='count'").await;
+
+    let mut only_tags = plain(true);
+    only_tags["connections"] = json!([]);
+    only_tags["groups"] = json!([]);
+    only_tags["tags"] = json!([tag("count", "D102"), tag("other", "D101")]);
+    let (etag, shown) = preview(&env, only_tags.clone()).await;
+    assert_eq!(shown["readOnlyTags"], read_only(&["count"]));
+    let saved = apply(&env, &only_tags, &etag, StatusCode::OK).await;
+    assert_eq!(saved["readOnlyTags"], read_only(&["count"]));
+    let (etag, _) = preview(&env, only_tags.clone()).await;
+    let same = apply(&env, &only_tags, &etag, StatusCode::OK).await;
+    assert_eq!(same["saved"], false);
+    assert_eq!(same["readOnlyTags"], read_only(&["count"]));
+
+    // 宣言に無いタグは出さない。
+    let mut other = only_tags.clone();
+    other["tags"] = json!([tag("other", "D101")]);
+    assert_eq!(preview(&env, other).await.1["readOnlyTags"], json!([]));
+
+    // 保存済みのグループが不許可なら出さない。
+    put(&env, &plain(false)).await;
+    assert_eq!(preview(&env, only_tags).await.1["readOnlyTags"], json!([]));
+}
+
 /// この適用で消えるタグと、ドライバに書込みの能力が無いタグは、印だけが理由ではない。
 #[tokio::test]
 async fn removed_tags_and_read_only_drivers_are_not_reported_as_marked() {

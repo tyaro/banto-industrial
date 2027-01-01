@@ -159,7 +159,7 @@ fn new_name(key: &str, exists: bool, path: String) -> Result<(), FieldError> {
     Ok(())
 }
 
-/// 適用した後も、「以前の設定で読み取り専用」の印だけが理由で書けないタグ。
+/// 適用した後も、「以前の設定で読み取り専用」の印だけが理由で書けないタグ（許可の条件は [`read_only_tags`]）。
 #[derive(Serialize, Debug)]
 pub(crate) struct ReadOnlyTag {
     connection: String,
@@ -167,7 +167,9 @@ pub(crate) struct ReadOnlyTag {
     name: String,
 }
 
-/// 宣言で書込みを許可したグループの中の [`ReadOnlyTag`]（宣言に無いタグも含む）を、名前の順で返す。
+/// 適用した後に書込みを許可しているグループの中の [`ReadOnlyTag`] を、名前の順で返す。
+/// 宣言にあるグループは宣言の許可を見て、宣言に無いタグも含む。
+/// 宣言に無いグループは保存済みの許可を見て、宣言したタグだけを含む。
 /// 束は印を外せないので、許可しても書けないままのタグとして示す。
 pub(crate) fn read_only_tags(
     registry: &banto_driver_api::DriverRegistry,
@@ -176,13 +178,22 @@ pub(crate) fn read_only_tags(
 ) -> Vec<ReadOnlyTag> {
     let groups = index(&desired.groups);
     let declared = index(&desired.tags);
+    let saved_groups = index(&snapshot.saved.groups);
     let saved = index(&snapshot.saved.tags);
     snapshot
         .marked
         .iter()
         .filter(|((connection, group, name), stored)| {
             let key = (connection.as_str(), group.as_str(), name.as_str());
-            if !groups.get(&(key.0, "", key.1)).is_some_and(|g| g.writable) {
+            let group_key = (key.0, "", key.1);
+            let writable = match groups.get(&group_key) {
+                Some(g) => g.writable,
+                None => {
+                    declared.contains_key(&key)
+                        && saved_groups.get(&group_key).is_some_and(|g| g.writable)
+                }
+            };
+            if !writable {
                 return false;
             }
             let Some(conn) = snapshot.connection_rows.get(connection) else {
