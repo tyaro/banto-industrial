@@ -3051,6 +3051,17 @@ pub(crate) mod tests {
     /// 送信が詰まった回を引くまで、相手を作り直して試す回数の上限。
     const STALL_ATTEMPTS: usize = 5;
 
+    /// 溜まっていた分を読み切ると、閉じられている。
+    async fn assert_closed(mut stream: tokio::net::TcpStream) {
+        use tokio::io::AsyncReadExt;
+        let drained = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut buffer = vec![0; 1 << 16];
+            while matches!(stream.read(&mut buffer).await, Ok(read) if read > 0) {}
+        })
+        .await;
+        assert!(drained.is_ok(), "接続が残っている");
+    }
+
     /// #1017: 応答を受け取らない相手がいても、起動し直しは上限のうちに済み、その接続も切れる。
     ///
     /// 推定: 詰まった後も OS はゼロウィンドウの確認を送り、空きができた瞬間に止めると、サーバーは
@@ -3058,7 +3069,6 @@ pub(crate) mod tests {
     /// 崩れているので、相手を作り直してやり直す。
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_restart_cuts_a_peer_that_stops_reading() {
-        use tokio::io::AsyncReadExt;
         let publisher = publisher_with(real_starter(None, None, None)).await;
         let port = free_port();
         publisher.apply(&enabled(port)).await;
@@ -3066,7 +3076,7 @@ pub(crate) mod tests {
 
         let mut took = Vec::new();
         for _ in 0..STALL_ATTEMPTS {
-            let mut stalled = stalled_peer(&publisher, port).await;
+            let stalled = stalled_peer(&publisher, port).await;
             assert_eq!(publisher.security_events().0, ConnectionLogState::Running);
             let started = std::time::Instant::now();
             let restarted = std::cell::Cell::new(false);
@@ -3096,16 +3106,12 @@ pub(crate) mod tests {
                 restarted.set(true);
                 (generation, started.elapsed())
             };
-            let ((generation, elapsed), stopping) = tokio::join!(restart, while_stopping);
+            let both = async { tokio::join!(restart, while_stopping) };
+            let ((generation, elapsed), stopping) = tokio::time::timeout(STOP_LIMIT * 3, both)
+                .await
+                .expect("起動し直しか停止の見張りが終わらない");
             assert!(generation.is_some());
-            assert!(elapsed < STOP_LIMIT * 3, "{elapsed:?}");
-            // 溜まっていた分を読み切ると、閉じられている。
-            let drained = tokio::time::timeout(Duration::from_secs(10), async {
-                let mut buffer = vec![0; 1 << 16];
-                while matches!(stalled.read(&mut buffer).await, Ok(read) if read > 0) {}
-            })
-            .await;
-            assert!(drained.is_ok(), "接続が残っている");
+            assert_closed(stalled).await;
             let result = publisher
                 .wait_restart(generation, Duration::from_secs(60))
                 .await;
@@ -3129,7 +3135,7 @@ pub(crate) mod tests {
             // 前の回で無効にしていれば、有効に戻す（1 回目は何もしない）。
             publisher.apply(&enabled(port)).await;
             wait_state(&publisher, OpcUaState::Running).await;
-            let _stalled = stalled_peer(&publisher, port).await;
+            let stalled = stalled_peer(&publisher, port).await;
             let started = std::time::Instant::now();
             let watch = async {
                 loop {
@@ -3141,8 +3147,11 @@ pub(crate) mod tests {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
             };
-            let ((), elapsed) = tokio::join!(publisher.apply(&disabled), watch);
-            assert!(elapsed < STOP_LIMIT * 3, "{elapsed:?}");
+            let both = async { tokio::join!(publisher.apply(&disabled), watch) };
+            let ((), elapsed) = tokio::time::timeout(STOP_LIMIT * 3, both)
+                .await
+                .expect("無効化か停止の見張りが終わらない");
+            assert_closed(stalled).await;
             took.push(elapsed);
             if elapsed >= STOP_LIMIT {
                 break;
