@@ -42,8 +42,8 @@
  *    まったく無い（スキーマにも scaling の展開先にも無い）エラーは必ず
  *    トースト行きに回し、「エラーが無表示」を構造的に起こさない。
  *
- * C. **削除拒否理由の消失**: `ProviderError.message`は検証エラーでは
- *    一律`"validation failed"`（`@banto/admin-core`の`errors.ts`の
+ * C. **削除拒否理由の消失**: `ProviderError.message`は検証エラーでは、
+ *    banto v16 まで一律`"validation failed"`（`@banto/admin-core`の`errors.ts`の
  *    `describe()`）になり、具体的な理由が消える。`joinFieldErrorMessages`は
  *    `field_errors`の`message`を連結し、「この接続を使用している収集
  *    グループがN件あるため削除できません」のような理由をそのまま
@@ -322,7 +322,7 @@ export function splitServerFieldErrors(
 // --- C: 削除拒否理由などの検証エラーメッセージ -------------------------------
 
 /**
- * `ProviderError.message`は検証エラーでは一律`"validation failed"`
+ * `ProviderError.message`は検証エラーでは、banto v16 まで一律`"validation failed"`
  * （`@banto/admin-core`の`errors.ts`の`describe()`）になり、具体的な理由が
  * 消える。`field_errors`の`message`を連結して人間可読な理由に戻す
  * （複数あれば読みやすく`" / "`で区切る）。

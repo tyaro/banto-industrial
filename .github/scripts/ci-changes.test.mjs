@@ -281,6 +281,17 @@ const TABLE = [
 		}
 	],
 	[
+		'通知の位置の部品（packages/toast-clearance）は両アプリのフロントと E2E',
+		['packages/toast-clearance/src/index.ts'],
+		{
+			...NONE,
+			run_frontend_hub: true,
+			run_frontend_chronogazer: true,
+			run_e2e_hub: true,
+			run_e2e_chronogazer: true
+		}
+	],
+	[
 		'アプリの lib/demo（Hub）はそのアプリの画面とデモの E2E',
 		['apps/banto-hub/src/lib/demo/mockFetch.ts'],
 		{ ...NONE, run_frontend_hub: true, run_e2e_hub: true, run_e2e_demo_pages: true }

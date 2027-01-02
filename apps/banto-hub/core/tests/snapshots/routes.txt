@@ -84,6 +84,7 @@ POST /api/api-keys
 POST /api/api-keys/{id}/clear-trip
 POST /api/api-keys/{id}/revoke
 POST /api/api-keys/{id}/upgrade
+POST /api/audit-log/export
 POST /api/audit-log/list
 POST /api/auth/change-password
 POST /api/auth/grant/{kind}
@@ -132,6 +133,7 @@ POST /api/tags/offset-addresses
 POST /api/tags/parse-addresses
 POST /api/tags/{id}/write
 POST /api/users
+POST /api/users/{id}/end-sessions
 POST /api/users/{id}/reset-password
 POST /api/v1/datasets/{name}/rows
 POST /api/v1/db-commands/{name}/execute
@@ -166,4 +168,6 @@ PUT /api/store-settings
 PUT /api/tags/{id}
 PUT /api/ui-settings/{key}
 PUT /api/users/{id}
+PUT /api/users/{id}/disabled
+PUT /api/users/{id}/must-change-password
 PUT /api/write-audit/config

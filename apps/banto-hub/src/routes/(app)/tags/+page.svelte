@@ -63,6 +63,7 @@
 	import { page } from '$app/state';
 	import { BantoGrid, type CellEdit, type GridColumn } from '@banto/grid-svelte';
 	import { currentSessionScope, isProviderError } from '@banto/admin-core';
+	import { keepToastsClear } from '@banto-industrial/toast-clearance';
 	import { toastStore } from '#lib/toast.svelte.js';
 	import { deferredDelete } from '#lib/banto/deferredDelete.svelte.js';
 	import { sessionStore } from '#lib/session.svelte.js';
@@ -7516,7 +7517,7 @@
 						</tbody>
 					</table>
 				{/if}
-				<div class="actions">
+				<div class="actions" use:keepToastsClear>
 					<button
 						type="button"
 						class="secondary"
@@ -7557,7 +7558,7 @@
 			selected ?? undefined,
 			editSourceTag?.tagKind === DB_TAG_KIND ? editSourceTag.dataType : undefined
 		)}
-		<div class="actions">
+		<div class="actions" use:keepToastsClear>
 			<button type="submit" disabled={isDrawerBusy() || tagSaving}>保存</button>
 			<!--
 					T18-3a（docs/hub/banto-hub-t18-design.md「T18-3a タグ複製」）: 起動口。
@@ -7726,7 +7727,7 @@
 			{#if continuousValidatedFresh}
 				<NewlyWritableNotice newlyWritable={validationResult?.newlyWritable} />
 			{/if}
-			<div class="actions">
+			<div class="actions" use:keepToastsClear>
 				<button type="button" onclick={handleValidateContinuous} disabled={isDrawerBusy()}>
 					検証
 				</button>
@@ -8223,7 +8224,7 @@
 													newlyWritable={cellEditValidationResult?.newlyWritable}
 												/>
 											{/if}
-											<div class="actions">
+											<div class="actions" use:keepToastsClear>
 												<button
 													type="button"
 													data-testid="tag-cell-edit-apply"
@@ -8375,7 +8376,7 @@
 											{#if bulkResult}
 												{@render bulkRowErrors(bulkResult)}
 											{/if}
-											<div class="actions">
+											<div class="actions" use:keepToastsClear>
 												<button
 													type="button"
 													data-testid="tag-bulk-apply"
@@ -8492,7 +8493,7 @@
 													newlyWritable={bulkOffsetCopyValidationResult?.newlyWritable}
 												/>
 											{/if}
-											<div class="actions">
+											<div class="actions" use:keepToastsClear>
 												<button
 													type="button"
 													data-testid="tag-bulk-offset-copy-validate"
@@ -9059,7 +9060,7 @@
 			undefined,
 			createWriteRoutes
 		)}
-		<div class="actions">
+		<div class="actions" use:keepToastsClear>
 			<!--
 					T18-2c（TAG-UX-2「作成後は『保存して次を追加』と『保存して閉じる』を
 					分け…」）: 「保存して次を追加」を先に置き、Enter 押下時の既定

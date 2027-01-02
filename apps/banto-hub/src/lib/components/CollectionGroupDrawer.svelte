@@ -65,6 +65,7 @@
 	 * （既定 `undefined`）ならページの旧来どおり未選択のまま出す。
 	 */
 	import { isProviderError } from '@banto/admin-core';
+	import { keepToastsClear } from '@banto-industrial/toast-clearance';
 	import { Drawer, Modal } from '@banto/ui';
 	import { toastStore } from '#lib/toast.svelte.js';
 	import { isAdmin } from '#lib/permissions.js';
@@ -719,7 +720,7 @@
 	{@render destinationFields()}
 	{#if !readOnly}
 		{@render saveErrors()}
-		<div class="actions">
+		<div class="actions" use:keepToastsClear>
 			<button type="button" onclick={handleSave} disabled={saving || deleting}>保存</button>
 			<button type="button" class="danger" onclick={handleDelete} disabled={saving || deleting}>
 				削除

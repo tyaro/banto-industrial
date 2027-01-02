@@ -13,19 +13,22 @@
 //!
 //! `migrations-sqlite/` は 2 種類:
 //!
-//! - `0002`〜`0005`・`0007`・`0008`・`0010`・`0012`〜`0015`・`0017` の 12 本は、当面
+//! - `0002`〜`0005`・`0007`・`0008`・`0010`・`0012`〜`0015`・`0017`・`0022`〜`0024` の 15 本は、当面
 //!   `banto apps/admin-template/core/migrations-sqlite/<同じファイル名>`
 //!   を **byte 等価**でコピーしたもの（`0002`〜`0007` は v2.1.1、`0008` は
 //!   v6.5.0 = 監査の保留の `audit_log.pending_id`、banto ADR-0019・#437、
 //!   `0012` は v7.4.0 = users の楽観ロック `users.version`、banto#651。
 //!   `0013` は v7.7.0 = ユーザーごとの権限の表 `user_permissions`（banto#697。上流の
 //!   `UsersService` の一覧・更新がこの表を読むので写す）。
+//!   `0022`〜`0024` は v16.0.0 = アカウントの無効化・最終ログイン・パスワード変更の強制の列
+//!   （banto#1351。上流の `UsersService` の一覧・ログインが読むので写す。テスト
+//!   `an_existing_db_without_0022_to_0024_gets_them_on_the_next_startup`）。
 //!   上流の `0009`・`0011`（items の索引・version）はこの app が items を使わない
 //!   ので写さない。`0010` = 監査の記録単位の生成列（上流の監査一覧が recordResource/recordId で
 //!   絞れる列。無いとその指定で SQL エラーになるので写す）。
 //!   banto 側には手を入れない。番号の飛び - `0001_items`・`0006_attachments` が無い - は上流の番号をそのまま残しているため）。中身を書き換えないこと:
 //!   上流と食い違うと「banto に寄せる」土台にならず、`sqlx` の checksum も
-//!   変わる。上流を上げるときは同じ名前でコピーし直す。ChronoGazer と同じ 12 本。
+//!   変わる。上流を上げるときは同じ名前でコピーし直す。ChronoGazer と同じ 15 本。
 //!   `0008` は `0101`〜`0106` を適用済みの既存 DB には「若い番号が後から来る」
 //!   形になるが、`sqlx` 0.9 の `Migrator::run` は適用済みに無い版を流すだけで
 //!   順序の逆転を拒まない（テスト
@@ -677,7 +680,7 @@ mod tests {
     }
 
     /// スキーマ整理（2026-10-02）: 記録テーブルは migrator ごとに分かれ、共有の `_sqlx_migrations`
-    /// は作られない。この app の分は上流 admin-template の 12 本 + Hub 固有。
+    /// は作られない。この app の分は上流 admin-template の 15 本 + Hub 固有。
     #[tokio::test]
     async fn migrations_are_recorded_in_per_migrator_tables() {
         let pool = init_db_memory().await.unwrap();
@@ -704,9 +707,9 @@ mod tests {
         assert_eq!(
             versions,
             vec![
-                2, 3, 4, 5, 7, 8, 10, 12, 13, 14, 15, 17, 101, 102, 103, 104, 105, 106, 107, 108,
-                109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124,
-                125, 126, 127, 128, 129, 130, 131, 132
+                2, 3, 4, 5, 7, 8, 10, 12, 13, 14, 15, 17, 22, 23, 24, 101, 102, 103, 104, 105, 106,
+                107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122,
+                123, 124, 125, 126, 127, 128, 129, 130, 131, 132
             ]
         );
     }
@@ -838,9 +841,9 @@ mod tests {
         assert_eq!(
             versions,
             vec![
-                2, 3, 4, 5, 7, 8, 10, 12, 13, 14, 15, 17, 101, 102, 103, 104, 105, 106, 107, 108,
-                109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124,
-                125, 126, 127, 128, 129, 130, 131, 132
+                2, 3, 4, 5, 7, 8, 10, 12, 13, 14, 15, 17, 22, 23, 24, 101, 102, 103, 104, 105, 106,
+                107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122,
+                123, 124, 125, 126, 127, 128, 129, 130, 131, 132
             ]
         );
         let (pending_id, actor_uid): (Option<String>, Option<String>) =
@@ -909,6 +912,94 @@ mod tests {
             .fetch_all(&pool)
             .await
             .expect("0010 must add the generated audit_log columns");
+        pool.close().await;
+    }
+
+    /// banto v16.0.0 の 0022（無効化）・0023（最終ログイン）・0024（パスワード変更の強制）は、
+    /// 0101 以降を適用済みの既存 DB にも次の起動で入る。利用者の行と設定を保ち、更新の後に
+    /// `UsersService` の一覧とログインの確かめが通ることを見る。
+    #[tokio::test]
+    async fn an_existing_db_without_0022_to_0024_gets_them_on_the_next_startup() {
+        use crate::users::{Role, UsersService};
+        use banto_storage::Db;
+
+        let dir = tempfile::tempdir().unwrap();
+        let old_set = dir.path().join("migrations-before-0022");
+        std::fs::create_dir(&old_set).unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations-sqlite");
+        for entry in std::fs::read_dir(&source).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            let filename = name.to_string_lossy();
+            if ["0022_", "0023_", "0024_"]
+                .iter()
+                .any(|number| filename.starts_with(number))
+            {
+                continue;
+            }
+            std::fs::copy(entry.path(), old_set.join(&name)).unwrap();
+        }
+
+        // 今の `create_user` は新しい列へ書くので、旧い DB には使えない。本物のハッシュだけを
+        // 今の形のメモリの DB で作り、旧い列だけの行として写す。
+        let scratch = init_db_memory().await.unwrap();
+        UsersService::new(Db::Sqlite(scratch.clone()))
+            .create_user("probe", "password123", "Probe", Role::Admin)
+            .await
+            .unwrap();
+        let (hash, uid): (String, String) =
+            sqlx::query_as("SELECT password_hash, account_uid FROM users WHERE username = 'probe'")
+                .fetch_one(&scratch)
+                .await
+                .unwrap();
+
+        let db_path = dir.path().join("registry.sqlite3");
+        let pool = banto_storage::connect_sqlite(&db_path).await.unwrap();
+        let mut old = sqlx::migrate::Migrator::new(old_set.as_path())
+            .await
+            .unwrap();
+        old.dangerous_set_table_name(MIGRATIONS_TABLE);
+        old.run(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO users (username, password_hash, display_name, role, account_uid) \
+             VALUES ('probe', ?, 'Probe', 'admin', ?)",
+        )
+        .bind(&hash)
+        .bind(&uid)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let added = "SELECT COUNT(*) FROM pragma_table_info('users') \
+                     WHERE name IN ('disabled_at', 'last_login_at', 'must_change_password')";
+        let before: i64 = sqlx::query_scalar(added).fetch_one(&pool).await.unwrap();
+        assert_eq!(before, 0, "the old set must not have 0022-0024");
+        pool.close().await;
+
+        let pool = init_db(&db_path)
+            .await
+            .expect("an existing DB must take 0022-0024 after 0101 and later");
+        let row: (String, Option<String>, Option<String>, i64) = sqlx::query_as(
+            "SELECT account_uid, disabled_at, last_login_at, must_change_password \
+             FROM users WHERE username = 'probe'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(row, (uid, None, None, 0));
+
+        let users = UsersService::new(Db::Sqlite(pool.clone()));
+        let listed = users.list_users().await.unwrap();
+        let probe = listed.iter().find(|user| user.username == "probe").unwrap();
+        assert_eq!(probe.role, Role::Admin);
+        assert!(probe.disabled_at.is_none() && probe.last_login_at.is_none());
+        assert!(!probe.must_change_password);
+        let login = users.verify("probe", "password123").await.unwrap();
+        assert_eq!(login.expect("the old password still works").id, probe.id);
+        assert!(users
+            .verify("probe", "wrong-password")
+            .await
+            .unwrap()
+            .is_none());
         pool.close().await;
     }
 

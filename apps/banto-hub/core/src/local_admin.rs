@@ -381,10 +381,11 @@ pub async fn revert_to_local_admin(pool: &sqlx::SqlitePool) -> Result<(), BantoE
 }
 
 // 参加アプリの有無は書き込みと同じ時点で判定する。ここでは 0117 の拒否だけを
-// 利用者向けの理由に直し、ほかの DB エラーはそのまま伝える。
+// 利用者向けの理由に直し、ほかの DB エラーはそのまま伝える。banto v16 から文の末尾に
+// ` (code N)` が付くので、位置でなく含むかで見る。
 async fn clear_lockdown(settings: &SettingsService) -> Result<(), BantoError> {
     match settings.set(KEY_LOCKED_DOWN, "false").await {
-        Err(BantoError::Storage(reason)) if reason.ends_with("identity_apps_require_lockdown") => {
+        Err(BantoError::Storage(reason)) if reason.contains("identity_apps_require_lockdown") => {
             Err(BantoError::Conflict {
                 message: "共通認証に参加するアプリの登録が残っているため、ロックダウンを解除できません。管理者のパスワードを再設定するには banto-hub-elev.exe reset-password を使ってください。".into(),
                 current: None,

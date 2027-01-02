@@ -178,6 +178,13 @@ export const RULES = [
 		areas: ['frontend_hub', 'frontend_packages'],
 		why: 'デモの模擬（Hub・ChronoGazer の両方の画面が使う）'
 	},
+	// 通知をフォームのボタンに重ねない部品。重なりを確かめるのは本物の画面だけなので、
+	// 両アプリの E2E も走らせる（check・test は frontend-chronogazer）。
+	{
+		re: /^packages\/toast-clearance\//,
+		areas: ['frontend_hub', 'frontend_chronogazer', 'frontend_packages'],
+		why: '通知の位置の部品（Hub・ChronoGazer の両方の画面が使う）'
+	},
 	// 共通のフロントの部品（いまは packages/trend だけ）。使うのは ChronoGazer の画面で、
 	// 将来は temp-scada の画面も使う（別リポジトリなのでここでは見ない。banto-scada を
 	// このリポジトリに足したら、run_frontend_scada もこの area で走らせる）。

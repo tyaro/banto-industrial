@@ -11,6 +11,7 @@
 	import { BantoGrid, type GridColumn } from '@banto/grid-svelte';
 	import { BantoForm, createFormStore } from '@banto/forms';
 	import type { FormSchema } from '@banto/forms';
+	import { keepToastsClear } from '@banto-industrial/toast-clearance';
 	import { isProviderError } from '@banto/admin-core';
 	import { toastStore } from '#lib/toast.svelte.js';
 	import {
@@ -202,7 +203,7 @@
 <div class="page">
 	<h2>ユーザー管理</h2>
 
-	<section class="create">
+	<section class="create" use:keepToastsClear={'.footer'}>
 		<h3>新規作成</h3>
 		<BantoForm
 			schema={createSchema}
@@ -240,7 +241,7 @@
 					{/each}
 				</select>
 			</label>
-			<div class="actions">
+			<div class="actions" use:keepToastsClear>
 				<button type="button" onclick={saveEdit} disabled={saving}>保存</button>
 				<button type="button" class="danger" onclick={handleDelete}>削除</button>
 			</div>

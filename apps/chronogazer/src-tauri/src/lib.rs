@@ -94,7 +94,7 @@ mod tray;
 
 use banto_core::{BantoError, FieldError, ListParams};
 use banto_server::routes::AuditActor;
-use banto_server::ServerConfig;
+use banto_server::{ServerConfig, ServerEvent};
 use chronogazer_core::audit::{AuditEntry, AuditLogList, AuditLogService};
 use chronogazer_core::backup::{BackupInfo, PendingRestoreInfo};
 use chronogazer_core::server_admin::{
@@ -335,11 +335,17 @@ type AuthModeSource = Arc<dyn Fn() -> AuthFuture<AuthSettings> + Send + Sync>;
 /// so a test can hold an apply right AFTER it saved (banto PR #264 re-review P2).
 type AuthConfigSave = Arc<dyn Fn(AuthSettings) -> AuthFuture<()> + Send + Sync>;
 
+/// アカウント（`users` の行の ID）に「パスワードの変更が必要」の印があるか
+/// （`UsersService::password_change_required`）。試験が、この読取りと行の読取りの間で
+/// 止められるように差し替えられる（[`read_session_source`]）。
+type PasswordChangeSource = Arc<dyn Fn(UsersService, i64) -> AuthFuture<bool> + Send + Sync>;
+
 /// See [`AppState::auth_io`].
 struct AuthIo {
     verify: CredentialVerifier,
     auth_mode: AuthModeSource,
     save_auth_config: AuthConfigSave,
+    password_change_required: PasswordChangeSource,
 }
 
 impl AuthIo {
@@ -348,6 +354,9 @@ impl AuthIo {
         let save_settings = settings.clone();
         let settings = settings.clone();
         Self {
+            password_change_required: Arc::new(|users, account_id| {
+                Box::pin(async move { users.password_change_required(account_id).await })
+            }),
             verify: Arc::new(move |username, password| {
                 let users = verify_users.clone();
                 Box::pin(async move { users.verify(&username, &password).await })
@@ -404,6 +413,14 @@ struct Identity {
     /// session (it is not an account).
     #[serde(rename = "accountId", skip_serializing_if = "Option::is_none")]
     account_id: Option<String>,
+    /// アカウントのパスワードの変更が必要な間だけ `true`（それ以外は欄が無い）。REST の
+    /// `GET /api/auth/identity` と同じ欄。この間 `permissions` は空で、
+    /// [`password_change_gate`] の通す口のほかは `Forbidden`。
+    #[serde(
+        rename = "passwordChangeRequired",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    password_change_required: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -413,7 +430,9 @@ struct AuthStatusResult {
     user_management: Option<banto_server::identity::UserManagement>,
 }
 
-fn identity_from(session: &DesktopSession) -> Identity {
+/// `password_change_required`: そのセッションのアカウントに印があるか（[`Gated`] から
+/// 取り出した値をそのまま渡す）。
+fn identity_from(session: &DesktopSession, password_change_required: bool) -> Identity {
     let user = session.identity();
     // Convention shared with `chronogazer_core::rest` and `banto-serve`:
     // `Identity.id` is the account's `username` (not `UserIdentity.id`'s
@@ -426,14 +445,77 @@ fn identity_from(session: &DesktopSession) -> Identity {
         },
         permissions: match session {
             DesktopSession::Joined(account) => Some(account.permissions.clone()),
-            _ => None,
+            // REST と同じ: 印のある間は空の一覧。
+            _ => password_change_required.then(Vec::new),
         },
         id: user.username.clone(),
         name: user.display_name.clone(),
         role: user.role.to_string(),
         account_id: user.account_uid.clone(),
+        password_change_required,
     }
 }
+
+/// 「先にパスワードを変える」印（`users.must_change_password`）のある人のセッションの扱い
+/// （banto v17、admin-template の同名のモジュールの写し。REST の `Authorized` のデスクトップ版）。
+///
+/// 断るのが既定で、通すのは名指しの口だけ。欄を非公開にするためのモジュールで、[`Gated`] の
+/// 中身は [`Gated::enforce`] か [`Gated::allowing_password_change`] でしか取り出せない。
+///
+/// - [`current_session`] と、その上の [`require_role`]・[`trend_session`]・[`desktop_ui_owner`]
+///   などは、印のあるセッションを `BantoError::Forbidden` で断る。REST と同じく監査に
+///   `denied` は書かない。セッションは残る。
+/// - 答えるのは `auth_check`・`auth_identity`・`auth_resolve`・`auth_change_password` だけ。
+///   `auth_logout` はセッションを確かめない。試験が呼び手を固定している。
+/// - 印は毎回 DB から、アカウントの行より先に読む（[`read_session_source`]）。認証なしと
+///   共通認証のセッションは、この DB にアカウントが無いので対象外（共通認証は、発行元が
+///   印のある人のログインと証明の見直しを断る）。
+mod password_change_gate {
+    use banto_core::BantoError;
+
+    /// セッションのアカウントにパスワードの変更が必要か（行の直前に読んだもの）。
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) struct PasswordChangeMark(bool);
+
+    impl PasswordChangeMark {
+        /// この DB にアカウントの無いセッション。
+        pub(super) const NO_ACCOUNT: Self = Self(false);
+
+        /// `UsersService::password_change_required` の答え。
+        pub(super) fn read(required: bool) -> Self {
+            Self(required)
+        }
+    }
+
+    /// 有効なセッションと、そのアカウントの印。
+    #[derive(Debug)]
+    pub(super) struct Gated<T> {
+        value: T,
+        mark: PasswordChangeMark,
+    }
+
+    impl<T> Gated<T> {
+        pub(super) fn new(value: T, mark: PasswordChangeMark) -> Self {
+            Self { value, mark }
+        }
+
+        /// 印があれば `Forbidden`。通す口のほかは全部これを通る。
+        pub(super) fn enforce(self) -> Result<T, BantoError> {
+            if self.mark.0 {
+                Err(BantoError::Forbidden)
+            } else {
+                Ok(self.value)
+            }
+        }
+
+        /// 印があっても取り出す（2 つ目が印の有無）。印のある人がその状態を抜けるのに
+        /// 要る口だけが使う。
+        pub(super) fn allowing_password_change(self) -> (T, bool) {
+            (self.value, self.mark.0)
+        }
+    }
+}
+use password_change_gate::{Gated, PasswordChangeMark};
 
 /// `UserIdentity.id` shown for the synthetic auth-disabled-mode ("local")
 /// session (spec M11). Display only: whether a session is synthetic is the
@@ -592,44 +674,142 @@ impl DesktopSession {
 /// CURRENT session's binding (valid iff `fresh` reports exactly it) - the
 /// same answer the pre-#260 `settle_session` gave in that case, so ordinary
 /// commands keep their behavior; only `auth_resolve` reports the staleness.
+///
+/// 印のあるアカウントの有効なセッションは `Err(BantoError::Forbidden)`
+/// （[`password_change_gate`]。終わったセッションの「なし」が先）。
 async fn current_session(state: &AppState) -> Result<Option<DesktopSession>, BantoError> {
-    let (cached, seq_at_entry) = read_slot(state);
-    let Some(cached) = cached else {
-        return Ok(None);
-    };
-    let fresh = read_session_source(state, &cached).await?;
-    Ok(match settle_session(state, &cached, fresh, seq_at_entry) {
-        Settled::Settled { session, .. } => session,
-        Settled::Stale { valid_now } => valid_now,
-    })
+    match gated_session(state).await? {
+        Some((gated, _)) => gated.enforce().map(Some),
+        None => Ok(None),
+    }
+}
+
+/// 印があっても今のセッションを返す（2 つ目が印の有無、3 つ目がそれを読んだときの `seq`）。
+/// `auth_check`・`auth_identity`・`auth_change_password` だけが使う
+/// （[`password_change_gate`]）。ほかは [`current_session`] を使う。
+async fn session_allowing_password_change(
+    state: &AppState,
+) -> Result<Option<(DesktopSession, bool, u64)>, BantoError> {
+    Ok(gated_session(state).await?.map(|(gated, seq)| {
+        let (session, required) = gated.allowing_password_change();
+        (session, required, seq)
+    }))
+}
+
+/// [`current_session`] の、印の扱いを呼び手に選ばせる形。`seq` は [`settle_session`] の
+/// 同じロックの中で読んだもの。
+///
+/// 読んだ印は、それを読んだセッションとだけ組にする。読んでいる間にスロットが別の結び付き
+/// （別の人、同じ人の変更後のログイン）に替わっていたら、その印は使わずに 1 回だけ読み直す。
+/// 読み直しの間にもう一度替わったら「セッションなし」（書き込みはしない。画面が聞き直す）。
+async fn gated_session(
+    state: &AppState,
+) -> Result<Option<(Gated<DesktopSession>, u64)>, BantoError> {
+    for _ in 0..2 {
+        let (cached, seq_at_entry) = read_slot(state);
+        let Some(cached) = cached else {
+            return Ok(None);
+        };
+        let SourceRead { fresh, mark } = read_session_source(state, &cached).await?;
+        let (session, seq) = match settle_session(state, &cached, fresh, seq_at_entry) {
+            Settled::Settled {
+                session, seq_after, ..
+            } => (session, seq_after),
+            Settled::Stale {
+                valid_now: Some(now),
+                ..
+            } if !same_binding(&now, &cached) => continue,
+            Settled::Stale { valid_now, seq_now } => (valid_now, seq_now),
+        };
+        return Ok(session.map(|session| (Gated::new(session, mark), seq)));
+    }
+    Ok(None)
+}
+
+/// [`read_session_source`] が読んだもの: セッションの元と、その直前に読んだ印。
+struct SourceRead {
+    fresh: Option<DesktopSession>,
+    mark: PasswordChangeMark,
 }
 
 /// What the store says NOW about the session `cached` stands for: the
 /// `users` row for an account session, or - for the synthetic session - the
 /// synthetic identity with the mode's current role while auth-disabled mode
 /// is on (`None` once it is off).
+///
+/// アカウントは、印を**先に**、行を後に読む。順を入れ替えない: 印を付ける操作は同じ
+/// `UPDATE` で `auth_epoch` を進めるので、印を読んだ後に付いた印は、後から読む行の
+/// `auth_epoch` の違いで捕まる（セッションが終わる）。印が読めなければ、行が読めないときと
+/// 同じく `Err`（コマンドは失敗し、セッションは残る）。
 async fn read_session_source(
     state: &AppState,
     cached: &DesktopSession,
-) -> Result<Option<DesktopSession>, BantoError> {
+) -> Result<SourceRead, BantoError> {
     Ok(match cached {
-        DesktopSession::Joined(account) => account.refresh(state).await?,
-        DesktopSession::Account(session) => state
-            .services
-            .users
-            .get_by_username(&session.username)
-            .await?
-            .map(DesktopSession::Account),
+        DesktopSession::Joined(account) => SourceRead {
+            fresh: account.refresh(state).await?,
+            mark: PasswordChangeMark::NO_ACCOUNT,
+        },
+        DesktopSession::Account(session) => {
+            let users = &state.services.users;
+            let mark = PasswordChangeMark::read(
+                (state.auth_io.password_change_required)(users.clone(), session.id).await?,
+            );
+            let fresh = users
+                .get_by_username(&session.username)
+                .await?
+                .map(DesktopSession::Account);
+            SourceRead { fresh, mark }
+        }
         DesktopSession::AuthDisabledLocal(session) => {
             let config = state.services.settings.auth_config().await?;
-            config.disabled.then(|| {
+            let fresh = config.disabled.then(|| {
                 DesktopSession::AuthDisabledLocal(UserIdentity {
                     role: config.disabled_role,
                     ..session.clone()
                 })
-            })
+            });
+            SourceRead {
+                fresh,
+                mark: PasswordChangeMark::NO_ACCOUNT,
+            }
         }
     })
+}
+
+/// 今のセッションにイベントを渡してよいか（[`forward_events`]）。共通認証のセッションは
+/// [`current_session`] で確かめると無操作の期限が延びるので、延ばさない確認を使う。
+async fn may_receive_events(state: &AppState) -> bool {
+    match read_slot(state) {
+        (Some(DesktopSession::Joined(account)), seq) => {
+            account.is_live(state).await && read_slot(state).1 == seq
+        }
+        _ => matches!(current_session(state).await, Ok(Some(_))),
+    }
+}
+
+/// エンジンのイベントを画面へ渡す（チャンネルが閉じるまで）。`GET /api/events` が
+/// `require_auth` を通るのと同じく、使えるセッションがある間だけ渡す:
+/// ログイン画面、印のある人、DB が答えられない間には渡さない。渡さなかったものは後からも
+/// 送らない（画面は開いたときに読む）。
+async fn forward_events(
+    state: &AppState,
+    mut events: broadcast::Receiver<ServerEvent>,
+    mut emit: impl FnMut(ServerEvent),
+) {
+    loop {
+        match events.recv().await {
+            Ok(event) => {
+                if may_receive_events(state).await {
+                    emit(event);
+                }
+            }
+            // A slow/absent listener fell behind: skip the gap
+            // rather than tearing down the forwarding task.
+            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(broadcast::error::RecvError::Closed) => break,
+        }
+    }
 }
 
 /// Do `a` and `b` carry the same session binding: the same kind and, for an
@@ -655,8 +835,11 @@ enum Settled {
     /// `fresh` reports (e.g. a re-bind by `change_own_password` that `fresh`
     /// already reflects), for the
     /// ordinary commands' [`current_session`]; `auth_resolve` reports
-    /// `stale` instead of using it.
-    Stale { valid_now: Option<DesktopSession> },
+    /// `stale` instead of using it. `seq_now` は `valid_now` と同じロックで読んだ `seq`。
+    Stale {
+        valid_now: Option<DesktopSession>,
+        seq_now: u64,
+    },
     /// The slot was not re-bound meanwhile, and was settled from `fresh`.
     /// `seq_after == seq_before + 1` iff this call cleared the session.
     Settled {
@@ -713,7 +896,10 @@ fn settle_session(
         // matches - e.g. a Local role changed by an apply after this read
         // (freshness audit of banto #266, P3-2, S-102).
         let valid_now = valid.and(slot.session.clone());
-        return Settled::Stale { valid_now };
+        return Settled::Stale {
+            valid_now,
+            seq_now: slot.seq,
+        };
     }
     debug_assert!(slot
         .session
@@ -1116,15 +1302,29 @@ async fn logout_body(state: &AppState) -> Result<LogoutResult, BantoError> {
 /// banto v1.7.0 #204: validated like every other command ([`current_session`]), so
 /// a session ended by a change to its account reports "logged out" here
 /// too, not just on the next guarded command.
+///
+/// 印のある人のセッションも「ログイン済み」（REST の `GET /api/auth/check` と同じ）。
 #[tauri::command]
 async fn auth_check(state: State<'_, AppState>) -> Result<bool, BantoError> {
-    Ok(current_session(&state).await?.is_some())
+    auth_check_body(&state).await
+}
+
+/// Body of [`auth_check`] (testable with a plain `&AppState`).
+async fn auth_check_body(state: &AppState) -> Result<bool, BantoError> {
+    Ok(session_allowing_password_change(state).await?.is_some())
 }
 
 /// banto v1.7.0 #204: the CURRENT identity (role/display name as stored now).
 #[tauri::command]
 async fn auth_identity(state: State<'_, AppState>) -> Result<Option<Identity>, BantoError> {
-    Ok(current_session(&state).await?.as_ref().map(identity_from))
+    auth_identity_body(&state).await
+}
+
+/// Body of [`auth_identity`] (testable with a plain `&AppState`).
+async fn auth_identity_body(state: &AppState) -> Result<Option<Identity>, BantoError> {
+    Ok(session_allowing_password_change(state)
+        .await?
+        .map(|(session, required, _)| identity_from(&session, required)))
 }
 
 /// banto #260 (design §5.3): the frontend provider's `resolve()` - the
@@ -1160,7 +1360,8 @@ async fn resolve_body(state: &AppState) -> Result<AuthResolveResult, BantoError>
             stale: false,
         });
     };
-    let fresh = read_session_source(state, &cached).await?;
+    // 印は、この行から確定したセッションとだけ組にする（替わっていれば `stale`）。
+    let SourceRead { fresh, mark } = read_session_source(state, &cached).await?;
     Ok(match settle_session(state, &cached, fresh, seq_at_entry) {
         Settled::Stale { .. } => AuthResolveResult {
             identity: None,
@@ -1174,8 +1375,11 @@ async fn resolve_body(state: &AppState) -> Result<AuthResolveResult, BantoError>
             seq_before,
             seq_after,
         } => AuthResolveResult {
-            identity: session.as_ref().map(identity_from),
             kind: session.as_ref().map(session_kind),
+            identity: session.map(|session| {
+                let (session, required) = Gated::new(session, mark).allowing_password_change();
+                identity_from(&session, required)
+            }),
             checked: seq_before,
             current: seq_after,
             stale: false,
@@ -1189,7 +1393,7 @@ async fn resolve_body(state: &AppState) -> Result<AuthResolveResult, BantoError>
 /// tauri app, but it derefs to `&AppState`, so the command below is a
 /// one-line adapter.
 ///
-/// banto v1.7.0 #204: the session is validated first ([`current_session`]). The
+/// banto v1.7.0 #204: the session is validated first ([`session_allowing_password_change`]). The
 /// change advances the account's `auth_epoch`, ending every session of it
 /// (REST tokens on other devices included); this webview session is then
 /// re-bound to the new epoch - it just proved the current password - unless
@@ -1202,7 +1406,7 @@ async fn resolve_body(state: &AppState) -> Result<AuthResolveResult, BantoError>
 ///
 /// Slot-clearing errors: ONLY `BantoError::Unauthorized` can be returned
 /// after the slot was written - the session check at the start
-/// ([`current_session`]) clears a revoked session (advancing `seq`) and this
+/// ([`session_allowing_password_change`]) clears a revoked session (advancing `seq`) and this
 /// then fails with `Unauthorized`. Every other `Err` (`Forbidden`, the
 /// `Validation` of a wrong current password, storage errors) is returned
 /// with the slot unwritten by this command. The TS provider's revision
@@ -1215,11 +1419,13 @@ async fn change_own_password(
     if state.services.joiner.is_some() {
         return Err(BantoError::Forbidden);
     }
-    let identity = match current_session(state).await? {
-        Some(DesktopSession::Account(identity)) => identity,
+    // 印のある人がその状態を抜ける口なので、印のあるセッションも受ける。変更が成功すると
+    // 印は同じ `UPDATE` で消え、下で結び直したセッションは普通に使える。
+    let (identity, authorized_seq) = match session_allowing_password_change(state).await? {
+        Some((DesktopSession::Account(identity), _, seq)) => (identity, seq),
         // The synthetic auth-disabled session owns no credentials: never let
         // it change a real account that happens to be named "local".
-        Some(DesktopSession::Joined(_) | DesktopSession::AuthDisabledLocal(_)) => {
+        Some((DesktopSession::Joined(_) | DesktopSession::AuthDisabledLocal(_), _, _)) => {
             return Err(BantoError::Forbidden)
         }
         None => return Err(BantoError::Unauthorized),
@@ -1231,7 +1437,9 @@ async fn change_own_password(
         .await?;
     let seq = {
         let mut slot = state.auth.lock().expect("auth mutex poisoned");
-        if new_epoch == identity.auth_epoch + 1 {
+        // `seq` も見る: 途中でログアウトして同じ人が入り直すと ID と epoch は同じでも
+        // 別のセッションなので、結び直さない。
+        if slot.seq == authorized_seq && new_epoch == identity.auth_epoch + 1 {
             let mut rebound = false;
             if let Some(DesktopSession::Account(session)) = slot.session.as_mut() {
                 if session.id == identity.id && session.auth_epoch == identity.auth_epoch {
@@ -5446,23 +5654,8 @@ async fn launch_desktop_inner(
     // fed by the SAME broadcast channel the REST server's SSE route
     // fans out to browsers while running). Subscribed BEFORE
     // `start()` so nothing the engine broadcasts while starting is
-    // missed. (If `start()` fails, the sender is dropped and this task
-    // ends on `Closed`.)
-    let app_handle = app.clone();
-    let mut events_rx = opened.events().subscribe();
-    tauri::async_runtime::spawn(async move {
-        loop {
-            match events_rx.recv().await {
-                Ok(event) => {
-                    let _ = app_handle.emit("banto://event", event);
-                }
-                // A slow/absent listener fell behind: skip the gap
-                // rather than tearing down the forwarding task.
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => break,
-            }
-        }
-    });
+    // missed. 渡し始めるのは `AppState` を置いた後（[`forward_events`] がセッションを見る）。
+    let events_rx = opened.events().subscribe();
 
     // If LAN access was left enabled on a previous run, start the
     // server immediately (spec §11.4) - from here on, the settings
@@ -5581,6 +5774,14 @@ async fn launch_desktop_inner(
         auth_config_lock: AsyncMutex::new(()),
         server: Arc::clone(engine.server_slot()),
         services: services.clone(),
+    });
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let state = app_handle.state::<AppState>();
+        forward_events(&state, events_rx, |event| {
+            let _ = app_handle.emit("banto://event", event);
+        })
+        .await;
     });
     // 終了が始まっていたら画面を作らない（エンジンは置いてあるので、後始末が止める）。
     if !shell::launch_may_proceed(app) {
@@ -6412,6 +6613,8 @@ mod tests {
             user.identity_link.unwrap().state,
             banto_server::identity::IdentityLinkState::Verified
         );
+        // 共通認証は印の対象外（発行元が断る）。イベントの確認は、ログインの間だけ通る。
+        assert!(may_receive_events(&state).await);
         let owner = desktop_ui_owner(&state).await.unwrap();
         settings
             .ui_put(&owner, "theme", "dark", None)
@@ -6469,6 +6672,62 @@ mod tests {
             state.services.rest_auth.auth_mode(),
             banto_server::AuthMode::NoLogin
         );
+        state.services.pool.close().await;
+    }
+
+    /// 発行元が「パスワードの変更が必要」と答えたログインは断り、発行元で変えるよう案内する。
+    /// セッションは作らず、監査は banto の参加の側が理由つきで 1 行だけ残す。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn joined_desktop_refuses_an_account_that_must_change_its_password() {
+        use chronogazer_core::identity::HubIdentity;
+        let dir = TempDir::new();
+        let password = "password123";
+        let (keys, aud, transport, _) =
+            shared_issuer::open(dir.path(), password, chronogazer_core::permission_catalog()).await;
+        let identity = HubIdentity::with_transport(keys, aud, transport);
+        let path = dir.path().join("joined.db");
+        let pool = chronogazer_core::db::init_db_joiner(&path).await.unwrap();
+        let joiner = identity.joiner(AuditLogService::new(Db::Sqlite(pool.clone())));
+        let services = test_services(pool, path, dir.path().to_owned(), Some(joiner)).await;
+        let state = app_state_from(services);
+        save_auth_config(&state, false, "admin", Some("owner"), Some(password))
+            .await
+            .unwrap();
+
+        let issuer = banto_storage::connect_sqlite(dir.path().join("test-issuer.db"))
+            .await
+            .unwrap();
+        let users = UsersService::new(Db::Sqlite(issuer.clone()));
+        let reader = users.get_by_username("reader").await.unwrap().unwrap();
+        users
+            .set_must_change_password(reader.id, true, None, None)
+            .await
+            .unwrap();
+
+        let refused = login_body(&state, "reader".into(), password.into())
+            .await
+            .unwrap();
+        assert!(!refused.success);
+        assert_eq!(refused.kind, None);
+        assert_eq!(
+            refused.error.as_deref(),
+            Some(banto_server::LOGIN_PASSWORD_CHANGE_REQUIRED_MESSAGE)
+        );
+        assert!(resolve_body(&state).await.unwrap().identity.is_none());
+        let audited: Vec<(String, Option<String>)> = sqlx::query_as(
+            "SELECT actor_username, detail FROM audit_log WHERE action = 'login_failed'",
+        )
+        .fetch_all(&state.services.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            audited,
+            vec![(
+                "reader".to_owned(),
+                Some(r#"{"reason":"password_change_required"}"#.to_owned())
+            )]
+        );
+        issuer.close().await;
         state.services.pool.close().await;
     }
 
@@ -9388,13 +9647,16 @@ mod tests {
         state.set_session_for_test(Some(DesktopSession::Account(a)));
         let (cached, seq_at_entry) = read_slot(&state);
         let cached = cached.unwrap();
-        let fresh = read_session_source(&state, &cached).await.unwrap();
+        let fresh = read_session_source(&state, &cached).await.unwrap().fresh;
         // Another command re-binds the slot while the read was "in flight".
         assert!(cas_session(&state, seq_at_entry, None).0);
 
         assert!(matches!(
             settle_session(&state, &cached, fresh, seq_at_entry),
-            Settled::Stale { valid_now: None }
+            Settled::Stale {
+                valid_now: None,
+                ..
+            }
         ));
         assert_eq!(read_slot(&state), (None, seq_at_entry + 1));
     }
@@ -9752,7 +10014,7 @@ mod tests {
         // The old resolve: slot and store read (admin), then held.
         let (cached, seq_at_entry) = read_slot(&state);
         let cached = cached.expect("Local(admin)");
-        let fresh = read_session_source(&state, &cached).await.unwrap();
+        let fresh = read_session_source(&state, &cached).await.unwrap().fresh;
         assert!(matches!(
             &fresh,
             Some(DesktopSession::AuthDisabledLocal(local)) if local.role == Role::Admin
@@ -10042,7 +10304,7 @@ mod tests {
         enable_local_from_an_admin_session(&state, "admin").await;
         let (cached, seq_at_entry) = read_slot(&state);
         let cached = cached.expect("Local(admin)");
-        let fresh = read_session_source(&state, &cached).await.unwrap();
+        let fresh = read_session_source(&state, &cached).await.unwrap().fresh;
 
         auth_config_apply_body(&state, true, "viewer")
             .await
@@ -10050,6 +10312,7 @@ mod tests {
 
         let Settled::Stale {
             valid_now: Some(DesktopSession::AuthDisabledLocal(local)),
+            ..
         } = settle_session(&state, &cached, fresh, seq_at_entry)
         else {
             panic!("expected Stale with the current Local session")
@@ -10123,7 +10386,7 @@ mod tests {
         // Resolve A: slot and store read (admin), then held.
         let (cached_a, seq_n) = read_slot(&state);
         let cached_a = cached_a.expect("Local(admin)");
-        let fresh_a = read_session_source(&state, &cached_a).await.unwrap();
+        let fresh_a = read_session_source(&state, &cached_a).await.unwrap().fresh;
 
         // apply(true, viewer): held after its save, before its rebind.
         let apply = auth_config_apply_body(&state, true, "viewer");
@@ -10166,7 +10429,7 @@ mod tests {
         enable_local_from_an_admin_session(&state, "admin").await;
         let (cached, seq_n) = read_slot(&state);
         let cached = cached.expect("Local(admin)");
-        let fresh = read_session_source(&state, &cached).await.unwrap();
+        let fresh = read_session_source(&state, &cached).await.unwrap().fresh;
         assert!(fresh.is_some(), "read while the mode was on");
 
         auth_config_apply_body(&state, false, "admin")
@@ -10857,16 +11120,21 @@ mod tests {
 
         let fresh = read_session_source(&changer, &changer_before)
             .await
-            .unwrap();
+            .unwrap()
+            .fresh;
         match settle_session(&changer, &changer_before, fresh, changer_seq) {
             Settled::Stale {
                 valid_now: Some(DesktopSession::Account(user)),
+                ..
             } => assert_eq!(user.auth_epoch, 1),
             other => panic!("the re-bound session must stay valid, got {other:?}"),
         }
         assert!(require_role(&changer, Role::Admin, "users").await.is_ok());
 
-        let fresh = read_session_source(&other, &other_before).await.unwrap();
+        let fresh = read_session_source(&other, &other_before)
+            .await
+            .unwrap()
+            .fresh;
         assert!(matches!(
             settle_session(&other, &other_before, fresh, other_seq),
             Settled::Settled { session: None, .. }
@@ -12494,5 +12762,527 @@ mod tests {
             .collect();
         // banto v8: 組み込みの `admin` の行も一覧に出る（admin・testadmin・operator）。
         assert_eq!(names.len(), 3, "{names:?}");
+    }
+
+    // --- 「先にパスワードを変える」印（`password_change_gate`）------------------
+
+    /// LAN の管理者が `id` の印を付ける・外す（REST の口。製品の使い方と同じ）。
+    async fn rest_set_mark(s: &Sessions, id: i64, required: bool) {
+        let status = rest_status(
+            &s.router,
+            rest_request(
+                "PUT",
+                &format!("/api/users/{id}/must-change-password"),
+                &s.admin_rest,
+                Some(serde_json::json!({ "mustChangePassword": required })),
+            ),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK);
+    }
+
+    async fn relogin(state: &AppState, username: &str) {
+        let login = login_body(state, username.into(), SLOT_PASSWORD.into())
+            .await
+            .unwrap();
+        assert!(login.success, "{login:?}");
+    }
+
+    /// 役割ごとの代表のコマンド。床は全部 `role` 以下なので、`Forbidden` は印によるもの。
+    async fn representative_answers(
+        state: &AppState,
+        role: Role,
+    ) -> Vec<(&'static str, Result<(), BantoError>)> {
+        let mut answers = vec![
+            ("current_session", current_session(state).await.map(drop)),
+            (
+                "auth_config_get",
+                auth_config_get_body(state).await.map(drop),
+            ),
+            ("drivers_list", drivers_list_body(state).await.map(drop)),
+            (
+                "display_groups_list",
+                display_groups_list_body(state).await.map(drop),
+            ),
+            (
+                "free_trends_list",
+                free_trends_list_body(state).await.map(drop),
+            ),
+            (
+                "trend_session",
+                trend_session(state, FREE_TRENDS_RESOURCE).await.map(drop),
+            ),
+            ("desktop_ui_owner", desktop_ui_owner(state).await.map(drop)),
+            ("collect_status", collect_status_body(state).await.map(drop)),
+            ("collect_values", collect_values_body(state).await.map(drop)),
+            (
+                "require_collect_reader",
+                require_collect_reader(state).await.map(drop),
+            ),
+        ];
+        if role.at_least(Role::Editor) {
+            answers.extend([
+                (
+                    "require_collect_editor",
+                    require_collect_editor(state).await.map(drop),
+                ),
+                (
+                    "require_role(editor)",
+                    require_role(state, Role::Editor, "tags").await.map(drop),
+                ),
+            ]);
+        }
+        if role.at_least(Role::Admin) {
+            answers.extend([
+                (
+                    "audit_log_list",
+                    audit_log_list_body(state, ListParams::default(), None)
+                        .await
+                        .map(drop),
+                ),
+                (
+                    "require_role(admin)",
+                    require_role(state, Role::Admin, "users").await.map(drop),
+                ),
+            ]);
+        }
+        answers
+    }
+
+    /// 印のある人は、役割に関わらず、古いパスワードで入っても普通のコマンドを使えない。
+    /// 印が付く前からのセッションは終わり、印を外すか本人が変えると元どおり使える。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pending_password_change_refuses_the_desktop_commands_for_every_role() {
+        let s = sessions().await;
+        for role in [Role::Viewer, Role::Editor, Role::Admin] {
+            let name = format!("marked-{}", role.as_str());
+            let user = s
+                .admin
+                .services
+                .users
+                .create_user(&name, SLOT_PASSWORD, "対象", role)
+                .await
+                .unwrap();
+            let desktop = app_state_on(s._pool.clone()).await;
+            relogin(&desktop, &name).await;
+            for (command, answer) in representative_answers(&desktop, role).await {
+                assert!(answer.is_ok(), "{name} {command}: {answer:?}");
+            }
+
+            // 印が付くと、前からのセッションは次の操作で終わる。
+            rest_set_mark(&s, user.id, true).await;
+            assert!(matches!(
+                desktop_allowed(&desktop).await,
+                Err(BantoError::Unauthorized)
+            ));
+            assert!(read_slot(&desktop).0.is_none());
+
+            // 古いパスワードで入れるが、使えない。
+            relogin(&desktop, &name).await;
+            for (command, answer) in representative_answers(&desktop, role).await {
+                assert!(
+                    matches!(answer, Err(BantoError::Forbidden)),
+                    "{name} {command}: {answer:?}"
+                );
+            }
+            if role == Role::Admin {
+                let created = users_create_body(
+                    &desktop,
+                    "intruder".into(),
+                    SLOT_PASSWORD.into(),
+                    "侵入者".into(),
+                    Role::Admin,
+                )
+                .await;
+                assert!(matches!(created, Err(BantoError::Forbidden)), "{created:?}");
+                // 自動ログインの登録も通さない。
+                let autologin = autologin_enable_body(&desktop, &name, SLOT_PASSWORD).await;
+                assert!(
+                    matches!(autologin, Err(BantoError::Forbidden)),
+                    "{autologin:?}"
+                );
+            }
+            assert!(
+                is_account(&read_slot(&desktop).0, &name),
+                "セッションは残る"
+            );
+
+            // 管理者が外すと、同じセッションのまま使える。
+            rest_set_mark(&s, user.id, false).await;
+            for (command, answer) in representative_answers(&desktop, role).await {
+                assert!(answer.is_ok(), "解除の後 {name} {command}: {answer:?}");
+            }
+
+            // 本人が変えても使える。
+            rest_set_mark(&s, user.id, true).await;
+            relogin(&desktop, &name).await;
+            change_own_password(&desktop, SLOT_PASSWORD, "changed-password1")
+                .await
+                .unwrap();
+            for (command, answer) in representative_answers(&desktop, role).await {
+                assert!(answer.is_ok(), "変更の後 {name} {command}: {answer:?}");
+            }
+        }
+        // REST と同じく `denied` は残さない。
+        assert_eq!(audit_action_count(&s.admin, "denied").await, 0);
+    }
+
+    /// 通す口の答え: ログイン済みで、`passwordChangeRequired` が立ち、権限は空。同じ
+    /// パスワードへの変更は断り、変更の後は欄が消える。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_named_commands_answer_a_pending_password_change() {
+        async fn identity_json(state: &AppState) -> serde_json::Value {
+            serde_json::to_value(auth_identity_body(state).await.unwrap()).unwrap()
+        }
+        let s = sessions().await;
+        let plain = identity_json(&s.alice).await;
+        assert!(plain.get("passwordChangeRequired").is_none(), "{plain}");
+
+        rest_set_mark(&s, s.alice_id, true).await;
+        relogin(&s.alice, "alice").await;
+        assert!(auth_check_body(&s.alice).await.unwrap());
+        let pending = identity_json(&s.alice).await;
+        assert_eq!(pending["id"], "alice");
+        assert_eq!(pending["passwordChangeRequired"], true);
+        assert_eq!(pending["permissions"], serde_json::json!([]));
+        let resolved = serde_json::to_value(resolve_body(&s.alice).await.unwrap()).unwrap();
+        assert_eq!(resolved["kind"], "account");
+        assert_eq!(resolved["stale"], false);
+        assert_eq!(resolved["identity"], pending);
+
+        let seq = read_slot(&s.alice).1;
+        let same = change_own_password(&s.alice, SLOT_PASSWORD, SLOT_PASSWORD).await;
+        assert!(
+            matches!(same, Err(BantoError::Validation { .. })),
+            "{same:?}"
+        );
+        assert_eq!(read_slot(&s.alice).1, seq);
+
+        let changed = change_own_password(&s.alice, SLOT_PASSWORD, "changed-password1")
+            .await
+            .unwrap();
+        assert_eq!(changed.seq, seq + 1);
+        let after = identity_json(&s.alice).await;
+        assert!(after.get("passwordChangeRequired").is_none(), "{after}");
+
+        // ログアウトは印があってもできる。
+        rest_set_mark(&s, s.alice_id, true).await;
+        login_body(&s.alice, "alice".into(), "changed-password1".into())
+            .await
+            .unwrap();
+        logout_body(&s.alice).await.unwrap();
+        assert!(read_slot(&s.alice).0.is_none());
+    }
+
+    /// イベントは、使えるセッションがある間だけ画面へ渡る。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn events_reach_the_webview_only_for_a_usable_session() {
+        async fn received(state: &AppState) -> usize {
+            let (tx, rx) = broadcast::channel(8);
+            tx.send(ServerEvent::ResourceChanged {
+                resource: "users".to_string(),
+            })
+            .unwrap();
+            drop(tx);
+            let mut seen = 0;
+            forward_events(state, rx, |_| seen += 1).await;
+            seen
+        }
+        let mut s = sessions().await;
+        assert_eq!(received(&s.alice).await, 1);
+        // 既に受け取っている画面にも、印の後は流さない。
+        rest_set_mark(&s, s.alice_id, true).await;
+        assert_eq!(received(&s.alice).await, 0, "終わったセッション");
+        relogin(&s.alice, "alice").await;
+        assert_eq!(received(&s.alice).await, 0, "印のある人");
+        change_own_password(&s.alice, SLOT_PASSWORD, "changed-password1")
+            .await
+            .unwrap();
+        assert_eq!(received(&s.alice).await, 1, "変更の後");
+        logout_body(&s.alice).await.unwrap();
+        assert_eq!(received(&s.alice).await, 0, "ログイン画面");
+        s.bob.auth_io.password_change_required = unreadable_mark();
+        assert_eq!(received(&s.bob).await, 0, "DB が答えられない");
+    }
+
+    fn unreadable_mark() -> PasswordChangeSource {
+        Arc::new(|_, _| Box::pin(async { Err(BantoError::Storage("読めない".to_string())) }))
+    }
+
+    /// 印が読めなければ、通す口も含めて失敗し、セッションは残る。認証なしのセッションは
+    /// アカウントが無いので聞かない。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unreadable_password_change_mark_lets_nothing_through() {
+        let mut state = admin_app_state().await;
+        state.auth_io.password_change_required = unreadable_mark();
+        let before = read_slot(&state);
+        for (command, answer) in representative_answers(&state, Role::Admin).await {
+            assert!(
+                matches!(answer, Err(BantoError::Storage(_))),
+                "{command}: {answer:?}"
+            );
+        }
+        assert!(auth_check_body(&state).await.is_err());
+        assert!(auth_identity_body(&state).await.is_err());
+        assert!(resolve_body(&state).await.is_err());
+        assert!(
+            change_own_password(&state, "password123", "changed-password1")
+                .await
+                .is_err()
+        );
+        assert_eq!(read_slot(&state), before);
+
+        let mut local = app_state().await;
+        enable_local_from_an_admin_session(&local, "admin").await;
+        local.auth_io.password_change_required =
+            Arc::new(|_, _| panic!("認証なしのセッションに印を聞いた"));
+        for (command, answer) in representative_answers(&local, Role::Viewer).await {
+            assert!(answer.is_ok(), "{command}: {answer:?}");
+        }
+        let resolved = serde_json::to_value(resolve_body(&local).await.unwrap()).unwrap();
+        assert_eq!(resolved["kind"], "local");
+        assert!(resolved["identity"].get("passwordChangeRequired").is_none());
+    }
+
+    /// `state` の最初の印の読取りを、DB を読んだ**後**で止める（止めた確認は、その後に
+    /// 起きたことを知らない古い答えを持つ）。
+    fn hold_password_change_read(state: &mut AppState) -> Hold {
+        let (slot, hold) = gate();
+        state.auth_io.password_change_required = Arc::new(move |users, account_id| {
+            let slot = slot.clone();
+            Box::pin(async move {
+                let read = users.password_change_required(account_id).await;
+                pass_gate(&slot).await;
+                read
+            })
+        });
+        hold
+    }
+
+    /// 確認の途中（印を読んだ後・行を読む前）に印が付いたら、行の `auth_epoch` の違いで
+    /// セッションが終わる（読む順を入れ替えると落ちる）。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_mark_set_during_a_check_ends_the_session() {
+        let mut s = sessions().await;
+        let mut hold = hold_password_change_read(&mut s.alice);
+        {
+            let command = desktop_allowed(&s.alice);
+            tokio::pin!(command);
+            run_until_held!(command, hold);
+            rest_set_mark(&s, s.alice_id, true).await;
+            hold.release.send(()).unwrap();
+            let answer = command.await;
+            assert!(
+                matches!(answer, Err(BantoError::Unauthorized)),
+                "{answer:?}"
+            );
+        }
+        assert!(read_slot(&s.alice).0.is_none());
+    }
+
+    /// 確認の途中でセッションが替わったら、前のセッションの「印なし」を新しいほうに使わない:
+    /// 同じ人が印の付いた後に入り直した・別の印のある人が入った・ログアウトした。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_session_replaced_during_a_check_is_judged_on_its_own_mark() {
+        for replaced_by in [Some("alice"), Some("bob"), None] {
+            let mut s = sessions().await;
+            let bob = s
+                .admin
+                .services
+                .users
+                .get_by_username("bob")
+                .await
+                .unwrap()
+                .unwrap();
+            let mut hold = hold_password_change_read(&mut s.alice);
+            let command = desktop_allowed(&s.alice);
+            tokio::pin!(command);
+            run_until_held!(command, hold);
+            match replaced_by {
+                Some(name) => {
+                    let id = if name == "bob" { bob.id } else { s.alice_id };
+                    rest_set_mark(&s, id, true).await;
+                    relogin(&s.alice, name).await;
+                }
+                None => {
+                    logout_body(&s.alice).await.unwrap();
+                }
+            }
+            hold.release.send(()).unwrap();
+            let answer = command.await;
+            match replaced_by {
+                // 別の人の行はスロットの結び付きと合わないので「セッションなし」になる。
+                Some("bob") | None => {
+                    assert!(
+                        matches!(answer, Err(BantoError::Unauthorized)),
+                        "{answer:?}"
+                    )
+                }
+                _ => assert!(matches!(answer, Err(BantoError::Forbidden)), "{answer:?}"),
+            }
+            assert_eq!(
+                read_slot(&s.alice)
+                    .0
+                    .map(|now| now.identity().username.clone()),
+                replaced_by.map(str::to_string),
+                "替わった後のセッションには触らない"
+            );
+            if replaced_by.is_some() {
+                assert!(matches!(
+                    desktop_allowed(&s.alice).await,
+                    Err(BantoError::Forbidden)
+                ));
+            }
+        }
+    }
+
+    /// `lib.rs` の試験より前の、行の先頭から始まる関数（名前と、コメントを除いた本文）。
+    fn production_fns() -> Vec<(String, String)> {
+        let source = include_str!("lib.rs").replace("\r\n", "\n");
+        let (source, _) = source.split_once("\nmod tests {\n").expect("mod tests");
+        let mut fns: Vec<(String, String)> = Vec::new();
+        let mut open = false;
+        for line in source.lines() {
+            if !open && !line.starts_with(' ') && !line.starts_with("//") {
+                let signature = line.trim_start_matches("pub ").trim_start_matches("async ");
+                if let Some(rest) = signature.strip_prefix("fn ") {
+                    let end = rest.find(['(', '<']).expect("a parameter list");
+                    fns.push((rest[..end].to_string(), String::new()));
+                    open = true;
+                    continue;
+                }
+            }
+            if open {
+                if line == "}" {
+                    open = false;
+                } else if !line.trim_start().starts_with("//") {
+                    let text = &mut fns.last_mut().expect("open").1;
+                    text.push_str(line);
+                    text.push('\n');
+                }
+            }
+        }
+        fns
+    }
+
+    /// 印の確認を通らずにセッションを取り出す関数を固定する。呼び手を足すのは
+    /// `password_change_gate` の決まりを変えることなので、この一覧も一緒に直す。
+    #[test]
+    fn only_the_named_functions_take_a_session_below_the_password_change_gate() {
+        let fns = production_fns();
+        for (token, expected) in [
+            (
+                ".allowing_password_change()",
+                vec!["session_allowing_password_change", "resolve_body"],
+            ),
+            (
+                "session_allowing_password_change(",
+                vec![
+                    "auth_check_body",
+                    "auth_identity_body",
+                    "change_own_password",
+                ],
+            ),
+            (
+                "gated_session(",
+                vec!["current_session", "session_allowing_password_change"],
+            ),
+            (
+                "read_session_source(",
+                vec!["gated_session", "resolve_body"],
+            ),
+            (
+                "read_slot(",
+                vec![
+                    "gated_session",
+                    // 共通認証のイベントの確認と、`seq` の照合だけ。
+                    "may_receive_events",
+                    "auth_disabled_login_result",
+                    "login_body",
+                    "logout_body",
+                    "resolve_body",
+                ],
+            ),
+            (
+                ".lock()\n            .expect(\"auth mutex poisoned\")",
+                // 認証なしモード中の、監査の名前だけ。
+                vec!["save_auth_config"],
+            ),
+            (
+                "state.auth.lock()",
+                vec![
+                    "read_slot",
+                    "cas_session",
+                    "settle_session",
+                    "change_own_password",
+                    "rebind_local_session",
+                    "end_local_session",
+                ],
+            ),
+        ] {
+            let holders: Vec<&str> = fns
+                .iter()
+                .filter(|(_, body)| body.contains(token))
+                .map(|(name, _)| name.as_str())
+                .collect();
+            assert_eq!(holders, expected, "{token}");
+        }
+    }
+
+    /// 登録した全部のコマンドが [`current_session`] を通る。例外は名指しのものだけ。
+    #[test]
+    fn every_command_but_the_named_ones_goes_through_the_password_change_gate() {
+        const THROUGH_THE_NAMED_ENTRY: &[&str] = &[
+            "auth_check",
+            "auth_identity",
+            "auth_resolve",
+            "auth_change_password",
+        ];
+        const WITHOUT_A_SESSION: &[&str] = &["ping", "auth_status", "auth_login", "auth_logout"];
+
+        let fns: std::collections::HashMap<_, _> = production_fns().into_iter().collect();
+        let calls = |name: &str| -> Vec<&str> {
+            let Some(body) = fns.get(name) else {
+                return Vec::new();
+            };
+            fns.keys()
+                .filter(|callee| {
+                    body.match_indices(&format!("{callee}(")).any(|(at, _)| {
+                        !body[..at].ends_with(|c: char| c.is_alphanumeric() || "_.".contains(c))
+                    })
+                })
+                .map(String::as_str)
+                .collect()
+        };
+        let source = include_str!("lib.rs");
+        let commands: Vec<&str> = source
+            .split_once("tauri::generate_handler![")
+            .and_then(|(_, rest)| rest.split_once("])"))
+            .expect("generate_handler!")
+            .0
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .collect();
+        assert!(commands.len() > 100, "{commands:?}");
+        for command in &commands {
+            let mut seen = std::collections::HashSet::new();
+            let mut todo = vec![*command];
+            while let Some(name) = todo.pop() {
+                if seen.insert(name) && name != "current_session" {
+                    todo.extend(calls(name));
+                }
+            }
+            let gated = seen.contains("current_session");
+            let named =
+                seen.contains("session_allowing_password_change") || seen.contains("resolve_body");
+            if THROUGH_THE_NAMED_ENTRY.contains(command) {
+                assert!(named && !gated, "{command}");
+            } else if WITHOUT_A_SESSION.contains(command) {
+                assert!(!named && !gated, "{command}");
+            } else {
+                assert!(gated && !named, "{command}: 印の確認を通っていない");
+            }
+        }
     }
 }
