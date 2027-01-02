@@ -299,6 +299,76 @@ test.describe.serial('chronogazer 「表示グループ」ページ（#393）', 
 		await expect(center().locator('.banto-unsaved')).toHaveCount(0);
 	});
 
+	// banto v17 からエラーの通知は閉じるまで残る。積もっても「保存」「削除」を覆わない
+	// （`@banto-industrial/toast-clearance`）。サーバーの拒否は route で作り、何も変えない。
+	test('5-2. 消えないエラーが積もっても、保存・取り消し・削除を押せて、通知も閉じられる', async () => {
+		const viewport = page.viewportSize()!;
+		const url = /\/api\/display-groups\/\d+$/;
+		const refused: string[] = [];
+		await page.route(url, async (route) => {
+			const method = route.request().method();
+			if (method !== 'PUT' && method !== 'DELETE') return route.continue();
+			refused.push(method);
+			await route.fulfill({
+				status: 400,
+				json: {
+					kind: 'validation',
+					field_errors: [1, 2, 3].map((n) => ({
+						field: 'e2e',
+						message: `E2E の拒否 ${method} ${n}。`.repeat(4)
+					}))
+				}
+			});
+		});
+		try {
+			await openSettingsTab(page);
+			await page.setViewportSize({ width: 640, height: 720 });
+			const save = center().getByRole('button', { name: '保存', exact: true });
+			const discard = center().getByRole('button', { name: '変更を取り消す' });
+			const remove = center().getByRole('button', { name: '削除', exact: true });
+			const toasts = page.locator('[data-toast-id]');
+			/** 真ん中を通知に覆われているボタンの数。 */
+			const covered = async () => {
+				const hits = await Promise.all(
+					[save, discard, remove].map((button) =>
+						button.evaluate((el) => {
+							const { x, y, width, height } = el.getBoundingClientRect();
+							const top = document.elementFromPoint(x + width / 2, y + height / 2);
+							return !!top?.closest('[data-toast-id]');
+						})
+					)
+				);
+				return hits.filter(Boolean).length;
+			};
+
+			await save.click();
+			await expect(toasts).toHaveCount(3);
+			await expect.poll(covered).toBe(0);
+			await remove.click();
+			await expect(toasts).toHaveCount(4);
+			await expect.poll(covered).toBe(0);
+			// 積もったまま、もう一度それぞれを押せる（`click` は重なりがあれば待って落ちる）。
+			await save.click();
+			await expect.poll(() => refused).toEqual(['PUT', 'DELETE', 'PUT']);
+			await expect(save).toBeEnabled();
+			await center().getByLabel('名前').fill(`${GROUP_NAME}-未保存`);
+			await discard.click();
+			await expect(center().getByLabel('名前')).toHaveValue(GROUP_NAME);
+			await remove.click();
+			await expect.poll(() => refused).toEqual(['PUT', 'DELETE', 'PUT', 'DELETE']);
+
+			await expect(toasts).toHaveCount(4);
+			for (let left = 3; left >= 0; left -= 1) {
+				await toasts.last().getByRole('button', { name: '閉じる' }).click();
+				await expect(toasts).toHaveCount(left);
+			}
+		} finally {
+			await page.unroute(url);
+			await page.setViewportSize(viewport);
+		}
+		await expect(groupButton(page, GROUP_NAME)).toBeVisible();
+	});
+
 	test('6. 削除すると一覧から消え、再読み込みしても戻らない。外したタグは消せる', async () => {
 		answer = 'leave';
 		await openSettingsTab(page);
