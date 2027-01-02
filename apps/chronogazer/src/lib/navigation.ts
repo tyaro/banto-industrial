@@ -72,7 +72,9 @@ export type AppPath = `/${Path}`;
  * leaves the app as a URL.
  */
 export function resolveAppPath(path: AppPath): ResolvedPathname {
-	return resolve(path.slice(1) as Path);
+	// `resolve()` の引数の型は、画面が 25 を超えると union の `Path` を受け付けなくなる
+	// （TypeScript の組み合わせの上限）。`Path` を受ける関数として呼ぶ。
+	return (resolve as (pathname: Path) => ResolvedPathname)(path.slice(1) as Path);
 }
 
 export interface NavItem {

@@ -27,6 +27,7 @@ export function documentTitle(routeId: string | null, error: App.Error | null): 
 	// ルートのグループ `(app)` は URL に出ない。
 	const path = routeId?.replace(/\/\([^/]+\)/g, '') ?? '';
 	if (path === '/login') return withApp('ログイン');
+	if (path === '/password-change') return withApp('パスワードの変更');
 	const name = pageTitle(path);
 	if (name === APP_NAME) return APP_NAME;
 	const sub =

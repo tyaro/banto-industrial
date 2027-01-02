@@ -14,6 +14,7 @@
 	 * `authSettingsStore.load()` を呼び直す。
 	 */
 	import { getAuthProvider } from '@banto/admin-core';
+	import { checkNewPassword } from '#lib/banto/passwordChange.js';
 	import { isTauri } from '#lib/banto/setup.js';
 	import { disableAutologin, enableAutologin } from '#lib/banto/authAdmin.js';
 	import { toastStore } from '#lib/toast.svelte.js';
@@ -69,14 +70,8 @@
 		event.preventDefault();
 		passwordError = null;
 
-		if (newPassword.length < 8) {
-			passwordError = 'パスワードは8文字以上で入力してください';
-			return;
-		}
-		if (newPassword !== newPasswordConfirm) {
-			passwordError = 'パスワードが一致しません';
-			return;
-		}
+		passwordError = checkNewPassword(newPassword, newPasswordConfirm);
+		if (passwordError) return;
 		if (!changePassword) return;
 
 		changingPassword = true;

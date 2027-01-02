@@ -38,11 +38,12 @@ export function panelWindowTitle(id: string): string {
 }
 
 /** パネルの窓のセッションの確かめの結果。 */
-export type PanelAuthState = 'checking' | 'ok' | 'unauthenticated' | 'unverified';
+export type PanelAuthState =
+	'checking' | 'ok' | 'passwordChange' | 'unauthenticated' | 'unverified';
 
 /** 窓の本文の決め。`unknown` の id はセッションに関わらず「使えません」だけ出す。 */
 export type PanelWindowGate =
-	'checking' | 'login-required' | 'unverified' | 'unknown-panel' | 'watch';
+	'checking' | 'login-required' | 'password-change' | 'unverified' | 'unknown-panel' | 'watch';
 
 /**
  * `session`: 確かめたセッションの世代（`checked`、確かめ中は `null`）と controller の今の世代
@@ -58,6 +59,7 @@ export function panelWindowGate(
 	if (panelWindowKind(id) === 'unknown') return 'unknown-panel';
 	if (auth === 'checking') return 'checking';
 	if (auth === 'unauthenticated') return 'login-required';
+	if (auth === 'passwordChange') return 'password-change';
 	if (auth === 'unverified') return 'unverified';
 	if (session && session.checked !== session.current) return 'checking';
 	return 'watch';

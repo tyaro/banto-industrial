@@ -21,7 +21,7 @@ banto-industrial のリリースノート。日付は JST。バージョンは [
 - エラーの通知は、時間で消えず、閉じるまで残ります。成功などの通知は、今までどおり自動で消えます。タグや記録の登録・編集などの画面では、できるだけ、保存などのボタンに重ならない位置に出ます。
 - 入力の検証で断られたときの通知に、「validation failed」ではなく、断られた理由が出ます。
 - サーバーの内部のエラー（`kind: "storage"`）の応答の `message` が、DB のエラーの文から、定型の文と番号（`internal error (id: …)`）に変わりました。元の文は、同じ番号を付けてサーバーの標準エラー出力に残ります。`message` の文で分岐しているプログラムは直してください。
-- 利用者の管理の REST に、`PUT /api/users/{id}/disabled`（無効化）・`PUT /api/users/{id}/must-change-password`（パスワード変更の強制）・`POST /api/users/{id}/end-sessions`（ログインの終了）が付きました（管理者用）。**まだ使わないでください。** 管理する画面と、変更が必要な人への案内の画面がありません。パスワードの変更を求めた人は、変えるまで、Hub でも ChronoGazer（デスクトップを含む）でも、ほかの操作ができません。
+- 利用者の管理の REST に、`PUT /api/users/{id}/disabled`（無効化）・`PUT /api/users/{id}/must-change-password`（パスワード変更の強制）・`POST /api/users/{id}/end-sessions`（ログインの終了）が付きました（管理者用）。変更が必要な人を案内する画面は付きました（ログインすると「パスワードの変更」の画面になります）。**まだ使わないでください。** 管理する画面がまだありません（次に入ります）。パスワードの変更を求めた人は、変えるまで、Hub でも ChronoGazer（デスクトップを含む）でも、ほかの操作ができません。
 - このほか、管理者用の REST に、監査ログの CSV 出力 `POST /api/audit-log/export`（Hub・ChronoGazer）と、ChronoGazer のバックアップの削除・残す数の設定・状態の口（`DELETE /api/backups/{fileName}`・`DELETE /api/postgres-backups/{id}`・`/api/backups/config`・`/api/backups/status`）が付きました。画面はまだありません。残す数は、設定するまで無制限で、バックアップは自動では消えません。
 - 設定の DB の列の名前を 1 つ替えました（収集グループの書込みの列）。更新後の最初の起動で自動で移行します。収集グループの API の `defaultWritable` は `writable` になりました（Hub での意味と使い方の変更は下の「Hub」）。前の版への戻し方は、上の「更新の前に読むこと」を見てください。
 
