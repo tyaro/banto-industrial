@@ -1,6 +1,8 @@
 <script lang="ts">
 	// relay-wright の同名ファイルから複製。
 	import '../app.css';
+	import { page } from '$app/state';
+	import { documentTitle } from '#lib/documentTitle.js';
 	import { bantoReady } from '#lib/banto/setup.js'; // initBanto() (+ EventProvider) をどのルートガードより先に完了させる
 	import { settings } from '#lib/settings.svelte.js';
 	// トーストの表示は `@banto/ui` の ToastHost（banto #220 段階 3）。ストアは
@@ -22,6 +24,14 @@
 	// ナビゲーションを `navigating` に出さないので、これが無いとその間を
 	// 「ナビゲーション中でない」と読んでしまう。
 	trackFirstNavigation();
+
+	// 画面ごとの題名（`#lib/documentTitle.ts`）。SvelteKit の読み上げ（`afterNavigate` の頃）より
+	// 前に入るよう effect で入れる。`$derived` にしない: 自分の `<title>` を持つ画面から
+	// 戻ったときにも入れ直す。
+	$effect(() => {
+		const title = documentTitle(page.route.id, page.error);
+		if (title !== null) document.title = title;
+	});
 </script>
 
 {#await bantoReady}

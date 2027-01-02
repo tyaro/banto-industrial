@@ -2,6 +2,7 @@
 	import '../app.css';
 	import { refreshAll } from '$app/navigation';
 	import { page } from '$app/state';
+	import { documentTitle } from '#lib/documentTitle.js';
 	import { bantoReady } from '#lib/banto/setup.js'; // initBanto() (+ EventProvider) before any route guard runs (spec §3, §11.1)
 	import { settings } from '#lib/settings.svelte.js';
 	// Toast stack: `@banto/ui`'s ToastHost over the app's single store (banto #220 phase 3).
@@ -58,6 +59,12 @@
 		if (startupDeferred && started && isNavigationSettled()) {
 			void refreshAll();
 		}
+	});
+
+	// 画面ごとの題名（`#lib/documentTitle.ts`）。SvelteKit の読み上げ（`afterNavigate` の頃）より
+	// 前に入るよう effect で入れる。
+	$effect(() => {
+		document.title = documentTitle(page.route.id, page.error);
 	});
 </script>
 
