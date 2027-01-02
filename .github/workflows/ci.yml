@@ -57,7 +57,8 @@
 #   凍結を解くときは ci-changes.mjs の `derive()` の条件を 2026-11-22 のものに戻す。
 # - `packages/**`（共通のフロントの部品。いまは packages/trend）は frontend-chronogazer
 #   （その中で部品の check・test も回す）。`packages/demo-backend`（デモの模擬）は両アプリが
-#   import するので frontend-hub も走る。
+#   import するので frontend-hub も走る。`packages/toast-clearance`（通知の位置）も両アプリが
+#   使うので、frontend-hub と両アプリの E2E も走る。
 # - e2e-demo-pages（デモの組み立て + E2E）は、ci-changes.mjs の `DEMO_PATHS`（RULES とは独立に
 #   変更ファイルの全部へ当てる）に触れたときと、root の依存・設定（frontend_all）を変えたとき。
 #   ほかの画面だけの変更では走らない。
@@ -343,6 +344,13 @@ jobs:
 
       - name: Test (packages/trend)
         run: pnpm --filter @banto-industrial/trend test
+
+      # 通知をフォームのボタンに重ねない部品（両アプリが使う）。
+      - name: Type check (packages/toast-clearance)
+        run: pnpm --filter @banto-industrial/toast-clearance check
+
+      - name: Test (packages/toast-clearance)
+        run: pnpm --filter @banto-industrial/toast-clearance test
 
       - name: Build
         run: pnpm --filter chronogazer build

@@ -68,6 +68,7 @@
 	import { tick, untrack } from 'svelte';
 	import { page } from '$app/state';
 	import { afterNavigate, beforeNavigate, goto, type BeforeNavigate } from '$app/navigation';
+	import { keepToastsClear } from '@banto-industrial/toast-clearance';
 	import { BantoGrid, type GridColumn } from '@banto/grid-svelte';
 	import {
 		BantoForm,
@@ -1947,7 +1948,7 @@
 					×
 				</button>
 			</div>
-			<div class="detail-pane-body">
+			<div class="detail-pane-body" use:keepToastsClear={'.footer'}>
 				{#if rightPane === 'tag' && selectedTag && canWrite}
 					<UnsavedChangesNotice pending={editTagStore.isDirty} label={UNSAVED_NOTICE} />
 					{@render addressHelpDetails(editTagStore.values[`${TAG_EDIT}CollectionGroupId`])}
@@ -2298,7 +2299,11 @@
 									{/if}
 								</div>
 							{:else}
-								<div class="settings-pane" data-testid="record-settings">
+								<div
+									class="settings-pane"
+									data-testid="record-settings"
+									use:keepToastsClear={'.footer'}
+								>
 									{#if target.type === 'connection' && selectedConnection && canWrite}
 										<h3>{selectedConnection.name} を編集</h3>
 										<!-- #413: 一覧の「動作」列の代わり（レジストリの値）。 -->

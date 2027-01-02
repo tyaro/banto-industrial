@@ -92,6 +92,7 @@
 	 * 浅い複製では入れ子が `form` と共有されて `dirty` にならない）。
 	 */
 	import { isProviderError } from '@banto/admin-core';
+	import { keepToastsClear } from '@banto-industrial/toast-clearance';
 	import { Drawer, Modal } from '@banto/ui';
 	import { toastStore } from '#lib/toast.svelte.js';
 	import { resolveAppPath } from '#lib/navigation.js';
@@ -1750,7 +1751,7 @@
 			/>
 		{/if}
 		{@render saveErrors()}
-		<div class="actions">
+		<div class="actions" use:keepToastsClear>
 			<button
 				type="button"
 				onclick={handleSave}

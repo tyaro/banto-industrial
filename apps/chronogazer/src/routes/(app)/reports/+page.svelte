@@ -14,6 +14,7 @@
 	 */
 	import { onMount } from 'svelte';
 	import { UnsavedChangesNotice } from '@banto/forms';
+	import { keepToastsClear } from '@banto-industrial/toast-clearance';
 	import { isProviderError } from '@banto/admin-core';
 	import { guardUnsavedChanges, UNSAVED_DISCARD, UNSAVED_NOTICE } from '#lib/unsavedChanges.js';
 	import { toastStore } from '#lib/toast.svelte.js';
@@ -451,7 +452,7 @@
 			{:else if loadingReport}
 				<p class="loading">読み込み中…</p>
 			{:else}
-				<div class="edit-bar">
+				<div class="edit-bar" use:keepToastsClear>
 					<h3>{selected === 'new' ? '新しい帳票' : draft.name || '帳票'}</h3>
 					{#if canWrite}
 						<button type="button" class="primary" onclick={() => void save()} disabled={busy}>

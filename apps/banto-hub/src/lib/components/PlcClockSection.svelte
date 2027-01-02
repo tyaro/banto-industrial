@@ -24,6 +24,7 @@
 	 *   保存は開始時の版と応答時の版が同じときだけ `last` を書く（遅れた応答が新しい結果を戻さない）。
 	 */
 	import { untrack } from 'svelte';
+	import { keepToastsClear } from '@banto-industrial/toast-clearance';
 	import { isProviderError } from '@banto/admin-core';
 	import { toastStore } from '#lib/toast.svelte.js';
 	import {
@@ -488,6 +489,7 @@
 		<button
 			type="button"
 			class="test-btn"
+			use:keepToastsClear
 			onclick={saveSettings}
 			disabled={settingsLocked || hostBusy}
 		>

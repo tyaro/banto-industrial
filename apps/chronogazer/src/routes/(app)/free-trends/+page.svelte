@@ -28,6 +28,7 @@
 	 *   同じ `penStyleProblems` で保存を止め、そのペンの欄に出す。
 	 */
 	import { onDestroy, onMount, untrack } from 'svelte';
+	import { keepToastsClear } from '@banto-industrial/toast-clearance';
 	import { isProviderError } from '@banto/admin-core';
 	import { goto } from '$app/navigation';
 	import { navigating, page } from '$app/state';
@@ -1211,7 +1212,7 @@
 									{/if}
 								{/if}
 
-								<div class="actions">
+								<div class="actions" use:keepToastsClear>
 									{#if creating ? canCreate : canEditSelected}
 										<button
 											type="button"

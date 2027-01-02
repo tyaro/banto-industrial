@@ -14,6 +14,7 @@
 	import { BantoForm, createFormStore, UnsavedChangesNotice } from '@banto/forms';
 	import { guardUnsavedChanges, UNSAVED_NOTICE } from '#lib/unsavedChanges.js';
 	import type { FormSchema } from '@banto/forms';
+	import { keepToastsClear } from '@banto-industrial/toast-clearance';
 	import { isProviderError } from '@banto/admin-core';
 	import { UserManagementNotice } from '@banto/ui';
 	import { userSource, readUserSource } from '#lib/banto/identity.svelte.js';
@@ -235,7 +236,7 @@
 	<div class="page">
 		<h2>ユーザー管理</h2>
 
-		<section class="create">
+		<section class="create" use:keepToastsClear={'.footer'}>
 			<h3>新規作成</h3>
 			<UnsavedChangesNotice pending={createDirty} label={UNSAVED_NOTICE} />
 			<BantoForm
@@ -275,7 +276,7 @@
 						{/each}
 					</select>
 				</label>
-				<div class="actions">
+				<div class="actions" use:keepToastsClear>
 					<button type="button" onclick={saveEdit} disabled={saving}>保存</button>
 					<button type="button" class="danger" onclick={handleDelete}>削除</button>
 				</div>

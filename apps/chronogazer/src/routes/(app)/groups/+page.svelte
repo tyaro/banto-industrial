@@ -51,6 +51,7 @@
 	import { page } from '$app/state';
 	import { beforeNavigate, goto, type BeforeNavigate } from '$app/navigation';
 	import { isSamePath, UnsavedChangesNotice } from '@banto/forms';
+	import { keepToastsClear } from '@banto-industrial/toast-clearance';
 	import { Tabs, ThreePaneLayout } from '@banto/ui';
 	import { isProviderError } from '@banto/admin-core';
 	import { guardUnsavedChanges, UNSAVED_DISCARD, UNSAVED_NOTICE } from '#lib/unsavedChanges.js';
@@ -1262,7 +1263,7 @@
 							<p class="load-error" role="alert">{reflectError}</p>
 						{/if}
 
-						<div class="actions">
+						<div class="actions" use:keepToastsClear>
 							{#if canWrite}
 								<button type="button" class="primary" onclick={() => void save()} disabled={busy}>
 									{selected === 'new' ? '作成' : '保存'}
@@ -1487,7 +1488,7 @@
 										{/if}
 									</fieldset>
 									{#if canWrite && typeof selected === 'number'}
-										<div class="actions">
+										<div class="actions" use:keepToastsClear>
 											<button
 												type="button"
 												class="danger"

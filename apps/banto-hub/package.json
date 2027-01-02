@@ -13,6 +13,7 @@
   },
   "dependencies": {
     "@banto-industrial/demo-backend": "workspace:*",
+    "@banto-industrial/toast-clearance": "workspace:*",
     "@banto/admin-core": "github:tyaro/banto#v17.0.1&path:packages/admin-core",
     "@banto/charts": "github:tyaro/banto#v17.0.1&path:packages/charts",
     "@banto/dock-svelte": "github:tyaro/banto#v17.0.1&path:packages/dock-svelte",

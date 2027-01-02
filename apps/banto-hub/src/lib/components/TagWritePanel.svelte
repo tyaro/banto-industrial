@@ -17,6 +17,7 @@
 	 * - 「履歴を見る」は監査画面を開ける管理者にだけ出す（Editor には監査 ID だけ）。
 	 */
 	import { onDestroy, untrack } from 'svelte';
+	import { keepToastsClear } from '@banto-industrial/toast-clearance';
 	import { Modal } from '@banto/ui';
 	import {
 		beginTagWrite,
@@ -414,6 +415,7 @@
 			{/if}
 			<button
 				type="button"
+				use:keepToastsClear
 				onclick={() => void openConfirm()}
 				disabled={opening || sending}
 				data-testid="tag-write-open"
