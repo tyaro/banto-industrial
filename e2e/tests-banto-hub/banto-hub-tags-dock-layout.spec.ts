@@ -128,6 +128,9 @@ test.describe.serial('banto-hub タグ登録のドックの枠 (#1253)', () => {
 
 	/** 保存した配置を消す（サーバーの値を空に・localStorage の写しを消す）= 部品の既定から始める。 */
 	async function clearSavedLayout(): Promise<void> {
+		// 500ms 後に書く前の配置が残っていると、この後で画面を移るときに送られ（banto v17.1.0）、消した値が
+		// 書き戻される。先に送り切らせる。
+		await page.waitForTimeout(800);
 		const res = await page.request.put(DOCK_SETTING, {
 			headers: authedHeaders,
 			data: { value: '' }

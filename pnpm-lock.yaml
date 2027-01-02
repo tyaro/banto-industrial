@@ -22,7 +22,7 @@ importers:
         version: 10.2.0(eslint@10.17.0(jiti@2.7.0))
       eslint-plugin-svelte:
         specifier: ^3.24.1
-        version: 3.24.1(eslint@10.17.0(jiti@2.7.0))(svelte@5.61.1(@typescript-eslint/types@8.77.0))
+        version: 3.24.1(eslint@10.17.0(jiti@2.7.0))(svelte@5.63.0(@typescript-eslint/types@8.77.0))
       globals:
         specifier: ^17.15.1
         version: 17.15.1
@@ -31,7 +31,7 @@ importers:
         version: 3.10.3
       prettier-plugin-svelte:
         specifier: ^4.2.0
-        version: 4.2.0(prettier@3.10.3)(svelte@5.61.1(@typescript-eslint/types@8.77.0))
+        version: 4.2.0(prettier@3.10.3)(svelte@5.63.0(@typescript-eslint/types@8.77.0))
       typescript:
         specifier: ^6.0.3
         version: 6.0.3
@@ -48,51 +48,51 @@ importers:
         specifier: workspace:*
         version: link:../../packages/toast-clearance
       '@banto/admin-core':
-        specifier: github:tyaro/banto#v17.0.1&path:packages/admin-core
-        version: https://codeload.github.com/tyaro/banto/tar.gz/cdbcf56056a8e11e592303cb6daed87cf4df2b31#path:packages/admin-core
+        specifier: github:tyaro/banto#v17.1.0&path:packages/admin-core
+        version: https://codeload.github.com/tyaro/banto/tar.gz/e04eaf6ba9c7e02ae4d63d55a7301e1c0463eeb3#path:packages/admin-core
       '@banto/charts':
-        specifier: github:tyaro/banto#v17.0.1&path:packages/charts
-        version: https://codeload.github.com/tyaro/banto/tar.gz/cdbcf56056a8e11e592303cb6daed87cf4df2b31#path:packages/charts
+        specifier: github:tyaro/banto#v17.1.0&path:packages/charts
+        version: https://codeload.github.com/tyaro/banto/tar.gz/e04eaf6ba9c7e02ae4d63d55a7301e1c0463eeb3#path:packages/charts
       '@banto/dock-svelte':
-        specifier: github:tyaro/banto#v17.0.1&path:packages/dock-svelte
-        version: https://codeload.github.com/tyaro/banto/tar.gz/cdbcf56056a8e11e592303cb6daed87cf4df2b31#path:packages/dock-svelte
+        specifier: github:tyaro/banto#v17.1.0&path:packages/dock-svelte
+        version: https://codeload.github.com/tyaro/banto/tar.gz/e04eaf6ba9c7e02ae4d63d55a7301e1c0463eeb3#path:packages/dock-svelte
       '@banto/forms':
-        specifier: github:tyaro/banto#v17.0.1&path:packages/forms
-        version: https://codeload.github.com/tyaro/banto/tar.gz/cdbcf56056a8e11e592303cb6daed87cf4df2b31#path:packages/forms
+        specifier: github:tyaro/banto#v17.1.0&path:packages/forms
+        version: https://codeload.github.com/tyaro/banto/tar.gz/e04eaf6ba9c7e02ae4d63d55a7301e1c0463eeb3#path:packages/forms
       '@banto/grid-svelte':
-        specifier: github:tyaro/banto#v17.0.1&path:packages/grid-svelte
-        version: https://codeload.github.com/tyaro/banto/tar.gz/cdbcf56056a8e11e592303cb6daed87cf4df2b31#path:packages/grid-svelte
+        specifier: github:tyaro/banto#v17.1.0&path:packages/grid-svelte
+        version: https://codeload.github.com/tyaro/banto/tar.gz/e04eaf6ba9c7e02ae4d63d55a7301e1c0463eeb3#path:packages/grid-svelte
       '@banto/theme':
-        specifier: github:tyaro/banto#v17.0.1&path:packages/theme
-        version: https://codeload.github.com/tyaro/banto/tar.gz/cdbcf56056a8e11e592303cb6daed87cf4df2b31#path:packages/theme
+        specifier: github:tyaro/banto#v17.1.0&path:packages/theme
+        version: https://codeload.github.com/tyaro/banto/tar.gz/e04eaf6ba9c7e02ae4d63d55a7301e1c0463eeb3#path:packages/theme
       '@banto/tree-svelte':
-        specifier: github:tyaro/banto#v17.0.1&path:packages/tree-svelte
-        version: https://codeload.github.com/tyaro/banto/tar.gz/cdbcf56056a8e11e592303cb6daed87cf4df2b31#path:packages/tree-svelte
+        specifier: github:tyaro/banto#v17.1.0&path:packages/tree-svelte
+        version: https://codeload.github.com/tyaro/banto/tar.gz/e04eaf6ba9c7e02ae4d63d55a7301e1c0463eeb3#path:packages/tree-svelte
       '@banto/ui':
-        specifier: github:tyaro/banto#v17.0.1&path:packages/ui
-        version: https://codeload.github.com/tyaro/banto/tar.gz/cdbcf56056a8e11e592303cb6daed87cf4df2b31#path:packages/ui
+        specifier: github:tyaro/banto#v17.1.0&path:packages/ui
+        version: https://codeload.github.com/tyaro/banto/tar.gz/e04eaf6ba9c7e02ae4d63d55a7301e1c0463eeb3#path:packages/ui
       '@tauri-apps/api':
         specifier: ^2.13.0
         version: 2.13.0
     devDependencies:
       '@sveltejs/adapter-static':
         specifier: ^4.0.2
-        version: 4.0.2(@sveltejs/kit@3.7.0(@sveltejs/vite-plugin-svelte@7.4.0(svelte@5.61.1(@typescript-eslint/types@8.77.0))(vite@8.4.6(jiti@2.7.0)))(svelte@5.61.1(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(vite@8.4.6(jiti@2.7.0)))
+        version: 4.0.2(@sveltejs/kit@3.7.0(@sveltejs/vite-plugin-svelte@7.4.0(svelte@5.63.0(@typescript-eslint/types@8.77.0))(vite@8.4.6(jiti@2.7.0)))(svelte@5.63.0(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(vite@8.4.6(jiti@2.7.0)))
       '@sveltejs/kit':
         specifier: ^3.7.0
-        version: 3.7.0(@sveltejs/vite-plugin-svelte@7.4.0(svelte@5.61.1(@typescript-eslint/types@8.77.0))(vite@8.4.6(jiti@2.7.0)))(svelte@5.61.1(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(vite@8.4.6(jiti@2.7.0))
+        version: 3.7.0(@sveltejs/vite-plugin-svelte@7.4.0(svelte@5.63.0(@typescript-eslint/types@8.77.0))(vite@8.4.6(jiti@2.7.0)))(svelte@5.63.0(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(vite@8.4.6(jiti@2.7.0))
       '@sveltejs/vite-plugin-svelte':
         specifier: ^7.4.0
-        version: 7.4.0(svelte@5.61.1(@typescript-eslint/types@8.77.0))(vite@8.4.6(jiti@2.7.0))
+        version: 7.4.0(svelte@5.63.0(@typescript-eslint/types@8.77.0))(vite@8.4.6(jiti@2.7.0))
       '@tailwindcss/vite':
         specifier: ^4.3.5
         version: 4.3.5(vite@8.4.6(jiti@2.7.0))
       svelte:
-        specifier: ^5.61.1
-        version: 5.61.1(@typescript-eslint/types@8.77.0)
+        specifier: ^5.63.0
+        version: 5.63.0(@typescript-eslint/types@8.77.0)
       svelte-check:
         specifier: ^4.8.2
-        version: 4.8.2(picomatch@4.0.7)(svelte@5.61.1(@typescript-eslint/types@8.77.0))(typescript@6.0.3)
+        version: 4.8.2(picomatch@4.0.7)(svelte@5.63.0(@typescript-eslint/types@8.77.0))(typescript@6.0.3)
       tailwindcss:
         specifier: ^4.3.5
         version: 4.3.5
@@ -118,39 +118,39 @@ importers:
         specifier: workspace:*
         version: link:../../packages/trend
       '@banto/admin-core':
-        specifier: github:tyaro/banto#v17.0.1&path:packages/admin-core
-        version: https://codeload.github.com/tyaro/banto/tar.gz/cdbcf56056a8e11e592303cb6daed87cf4df2b31#path:packages/admin-core
+        specifier: github:tyaro/banto#v17.1.0&path:packages/admin-core
+        version: https://codeload.github.com/tyaro/banto/tar.gz/e04eaf6ba9c7e02ae4d63d55a7301e1c0463eeb3#path:packages/admin-core
       '@banto/charts':
-        specifier: github:tyaro/banto#v17.0.1&path:packages/charts
-        version: https://codeload.github.com/tyaro/banto/tar.gz/cdbcf56056a8e11e592303cb6daed87cf4df2b31#path:packages/charts
+        specifier: github:tyaro/banto#v17.1.0&path:packages/charts
+        version: https://codeload.github.com/tyaro/banto/tar.gz/e04eaf6ba9c7e02ae4d63d55a7301e1c0463eeb3#path:packages/charts
       '@banto/forms':
-        specifier: github:tyaro/banto#v17.0.1&path:packages/forms
-        version: https://codeload.github.com/tyaro/banto/tar.gz/cdbcf56056a8e11e592303cb6daed87cf4df2b31#path:packages/forms
+        specifier: github:tyaro/banto#v17.1.0&path:packages/forms
+        version: https://codeload.github.com/tyaro/banto/tar.gz/e04eaf6ba9c7e02ae4d63d55a7301e1c0463eeb3#path:packages/forms
       '@banto/grid-svelte':
-        specifier: github:tyaro/banto#v17.0.1&path:packages/grid-svelte
-        version: https://codeload.github.com/tyaro/banto/tar.gz/cdbcf56056a8e11e592303cb6daed87cf4df2b31#path:packages/grid-svelte
+        specifier: github:tyaro/banto#v17.1.0&path:packages/grid-svelte
+        version: https://codeload.github.com/tyaro/banto/tar.gz/e04eaf6ba9c7e02ae4d63d55a7301e1c0463eeb3#path:packages/grid-svelte
       '@banto/theme':
-        specifier: github:tyaro/banto#v17.0.1&path:packages/theme
-        version: https://codeload.github.com/tyaro/banto/tar.gz/cdbcf56056a8e11e592303cb6daed87cf4df2b31#path:packages/theme
+        specifier: github:tyaro/banto#v17.1.0&path:packages/theme
+        version: https://codeload.github.com/tyaro/banto/tar.gz/e04eaf6ba9c7e02ae4d63d55a7301e1c0463eeb3#path:packages/theme
       '@banto/tree-svelte':
-        specifier: github:tyaro/banto#v17.0.1&path:packages/tree-svelte
-        version: https://codeload.github.com/tyaro/banto/tar.gz/cdbcf56056a8e11e592303cb6daed87cf4df2b31#path:packages/tree-svelte
+        specifier: github:tyaro/banto#v17.1.0&path:packages/tree-svelte
+        version: https://codeload.github.com/tyaro/banto/tar.gz/e04eaf6ba9c7e02ae4d63d55a7301e1c0463eeb3#path:packages/tree-svelte
       '@banto/ui':
-        specifier: github:tyaro/banto#v17.0.1&path:packages/ui
-        version: https://codeload.github.com/tyaro/banto/tar.gz/cdbcf56056a8e11e592303cb6daed87cf4df2b31#path:packages/ui
+        specifier: github:tyaro/banto#v17.1.0&path:packages/ui
+        version: https://codeload.github.com/tyaro/banto/tar.gz/e04eaf6ba9c7e02ae4d63d55a7301e1c0463eeb3#path:packages/ui
       '@tauri-apps/api':
         specifier: ^2.13.0
         version: 2.13.0
     devDependencies:
       '@sveltejs/adapter-static':
         specifier: ^4.0.2
-        version: 4.0.2(@sveltejs/kit@3.7.0(@sveltejs/vite-plugin-svelte@7.4.0(svelte@5.61.1(@typescript-eslint/types@8.77.0))(vite@8.4.6(jiti@2.7.0)))(svelte@5.61.1(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(vite@8.4.6(jiti@2.7.0)))
+        version: 4.0.2(@sveltejs/kit@3.7.0(@sveltejs/vite-plugin-svelte@7.4.0(svelte@5.63.0(@typescript-eslint/types@8.77.0))(vite@8.4.6(jiti@2.7.0)))(svelte@5.63.0(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(vite@8.4.6(jiti@2.7.0)))
       '@sveltejs/kit':
         specifier: ^3.7.0
-        version: 3.7.0(@sveltejs/vite-plugin-svelte@7.4.0(svelte@5.61.1(@typescript-eslint/types@8.77.0))(vite@8.4.6(jiti@2.7.0)))(svelte@5.61.1(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(vite@8.4.6(jiti@2.7.0))
+        version: 3.7.0(@sveltejs/vite-plugin-svelte@7.4.0(svelte@5.63.0(@typescript-eslint/types@8.77.0))(vite@8.4.6(jiti@2.7.0)))(svelte@5.63.0(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(vite@8.4.6(jiti@2.7.0))
       '@sveltejs/vite-plugin-svelte':
         specifier: ^7.4.0
-        version: 7.4.0(svelte@5.61.1(@typescript-eslint/types@8.77.0))(vite@8.4.6(jiti@2.7.0))
+        version: 7.4.0(svelte@5.63.0(@typescript-eslint/types@8.77.0))(vite@8.4.6(jiti@2.7.0))
       '@tailwindcss/vite':
         specifier: ^4.3.5
         version: 4.3.5(vite@8.4.6(jiti@2.7.0))
@@ -158,11 +158,11 @@ importers:
         specifier: ^2.13.1
         version: 2.13.1
       svelte:
-        specifier: ^5.61.1
-        version: 5.61.1(@typescript-eslint/types@8.77.0)
+        specifier: ^5.63.0
+        version: 5.63.0(@typescript-eslint/types@8.77.0)
       svelte-check:
         specifier: ^4.8.2
-        version: 4.8.2(picomatch@4.0.7)(svelte@5.61.1(@typescript-eslint/types@8.77.0))(typescript@6.0.3)
+        version: 4.8.2(picomatch@4.0.7)(svelte@5.63.0(@typescript-eslint/types@8.77.0))(typescript@6.0.3)
       tailwindcss:
         specifier: ^4.3.5
         version: 4.3.5
@@ -197,18 +197,18 @@ importers:
   packages/trend:
     dependencies:
       '@banto/charts':
-        specifier: github:tyaro/banto#v17.0.1&path:packages/charts
-        version: https://codeload.github.com/tyaro/banto/tar.gz/cdbcf56056a8e11e592303cb6daed87cf4df2b31#path:packages/charts
+        specifier: github:tyaro/banto#v17.1.0&path:packages/charts
+        version: https://codeload.github.com/tyaro/banto/tar.gz/e04eaf6ba9c7e02ae4d63d55a7301e1c0463eeb3#path:packages/charts
     devDependencies:
       '@sveltejs/vite-plugin-svelte':
         specifier: ^7.4.0
-        version: 7.4.0(svelte@5.61.1(@typescript-eslint/types@8.77.0))(vite@8.4.6(jiti@2.7.0))
+        version: 7.4.0(svelte@5.63.0(@typescript-eslint/types@8.77.0))(vite@8.4.6(jiti@2.7.0))
       svelte:
-        specifier: ^5.61.1
-        version: 5.61.1(@typescript-eslint/types@8.77.0)
+        specifier: ^5.63.0
+        version: 5.63.0(@typescript-eslint/types@8.77.0)
       svelte-check:
         specifier: ^4.8.2
-        version: 4.8.2(picomatch@4.0.7)(svelte@5.61.1(@typescript-eslint/types@8.77.0))(typescript@6.0.3)
+        version: 4.8.2(picomatch@4.0.7)(svelte@5.63.0(@typescript-eslint/types@8.77.0))(typescript@6.0.3)
       typescript:
         specifier: ^6.0.3
         version: 6.0.3
@@ -221,37 +221,37 @@ importers:
 
 packages:
 
-  '@banto/admin-core@https://codeload.github.com/tyaro/banto/tar.gz/cdbcf56056a8e11e592303cb6daed87cf4df2b31#path:packages/admin-core':
-    resolution: {path: packages/admin-core, tarball: https://codeload.github.com/tyaro/banto/tar.gz/cdbcf56056a8e11e592303cb6daed87cf4df2b31}
-    version: 17.0.1
+  '@banto/admin-core@https://codeload.github.com/tyaro/banto/tar.gz/e04eaf6ba9c7e02ae4d63d55a7301e1c0463eeb3#path:packages/admin-core':
+    resolution: {path: packages/admin-core, tarball: https://codeload.github.com/tyaro/banto/tar.gz/e04eaf6ba9c7e02ae4d63d55a7301e1c0463eeb3}
+    version: 17.1.0
 
-  '@banto/charts@https://codeload.github.com/tyaro/banto/tar.gz/cdbcf56056a8e11e592303cb6daed87cf4df2b31#path:packages/charts':
-    resolution: {path: packages/charts, tarball: https://codeload.github.com/tyaro/banto/tar.gz/cdbcf56056a8e11e592303cb6daed87cf4df2b31}
-    version: 17.0.1
+  '@banto/charts@https://codeload.github.com/tyaro/banto/tar.gz/e04eaf6ba9c7e02ae4d63d55a7301e1c0463eeb3#path:packages/charts':
+    resolution: {path: packages/charts, tarball: https://codeload.github.com/tyaro/banto/tar.gz/e04eaf6ba9c7e02ae4d63d55a7301e1c0463eeb3}
+    version: 17.1.0
 
-  '@banto/dock-svelte@https://codeload.github.com/tyaro/banto/tar.gz/cdbcf56056a8e11e592303cb6daed87cf4df2b31#path:packages/dock-svelte':
-    resolution: {path: packages/dock-svelte, tarball: https://codeload.github.com/tyaro/banto/tar.gz/cdbcf56056a8e11e592303cb6daed87cf4df2b31}
-    version: 17.0.1
+  '@banto/dock-svelte@https://codeload.github.com/tyaro/banto/tar.gz/e04eaf6ba9c7e02ae4d63d55a7301e1c0463eeb3#path:packages/dock-svelte':
+    resolution: {path: packages/dock-svelte, tarball: https://codeload.github.com/tyaro/banto/tar.gz/e04eaf6ba9c7e02ae4d63d55a7301e1c0463eeb3}
+    version: 17.1.0
 
-  '@banto/forms@https://codeload.github.com/tyaro/banto/tar.gz/cdbcf56056a8e11e592303cb6daed87cf4df2b31#path:packages/forms':
-    resolution: {path: packages/forms, tarball: https://codeload.github.com/tyaro/banto/tar.gz/cdbcf56056a8e11e592303cb6daed87cf4df2b31}
-    version: 17.0.1
+  '@banto/forms@https://codeload.github.com/tyaro/banto/tar.gz/e04eaf6ba9c7e02ae4d63d55a7301e1c0463eeb3#path:packages/forms':
+    resolution: {path: packages/forms, tarball: https://codeload.github.com/tyaro/banto/tar.gz/e04eaf6ba9c7e02ae4d63d55a7301e1c0463eeb3}
+    version: 17.1.0
 
-  '@banto/grid-svelte@https://codeload.github.com/tyaro/banto/tar.gz/cdbcf56056a8e11e592303cb6daed87cf4df2b31#path:packages/grid-svelte':
-    resolution: {path: packages/grid-svelte, tarball: https://codeload.github.com/tyaro/banto/tar.gz/cdbcf56056a8e11e592303cb6daed87cf4df2b31}
-    version: 17.0.1
+  '@banto/grid-svelte@https://codeload.github.com/tyaro/banto/tar.gz/e04eaf6ba9c7e02ae4d63d55a7301e1c0463eeb3#path:packages/grid-svelte':
+    resolution: {path: packages/grid-svelte, tarball: https://codeload.github.com/tyaro/banto/tar.gz/e04eaf6ba9c7e02ae4d63d55a7301e1c0463eeb3}
+    version: 17.1.0
 
-  '@banto/theme@https://codeload.github.com/tyaro/banto/tar.gz/cdbcf56056a8e11e592303cb6daed87cf4df2b31#path:packages/theme':
-    resolution: {path: packages/theme, tarball: https://codeload.github.com/tyaro/banto/tar.gz/cdbcf56056a8e11e592303cb6daed87cf4df2b31}
-    version: 17.0.1
+  '@banto/theme@https://codeload.github.com/tyaro/banto/tar.gz/e04eaf6ba9c7e02ae4d63d55a7301e1c0463eeb3#path:packages/theme':
+    resolution: {path: packages/theme, tarball: https://codeload.github.com/tyaro/banto/tar.gz/e04eaf6ba9c7e02ae4d63d55a7301e1c0463eeb3}
+    version: 17.1.0
 
-  '@banto/tree-svelte@https://codeload.github.com/tyaro/banto/tar.gz/cdbcf56056a8e11e592303cb6daed87cf4df2b31#path:packages/tree-svelte':
-    resolution: {path: packages/tree-svelte, tarball: https://codeload.github.com/tyaro/banto/tar.gz/cdbcf56056a8e11e592303cb6daed87cf4df2b31}
-    version: 17.0.1
+  '@banto/tree-svelte@https://codeload.github.com/tyaro/banto/tar.gz/e04eaf6ba9c7e02ae4d63d55a7301e1c0463eeb3#path:packages/tree-svelte':
+    resolution: {path: packages/tree-svelte, tarball: https://codeload.github.com/tyaro/banto/tar.gz/e04eaf6ba9c7e02ae4d63d55a7301e1c0463eeb3}
+    version: 17.1.0
 
-  '@banto/ui@https://codeload.github.com/tyaro/banto/tar.gz/cdbcf56056a8e11e592303cb6daed87cf4df2b31#path:packages/ui':
-    resolution: {path: packages/ui, tarball: https://codeload.github.com/tyaro/banto/tar.gz/cdbcf56056a8e11e592303cb6daed87cf4df2b31}
-    version: 17.0.1
+  '@banto/ui@https://codeload.github.com/tyaro/banto/tar.gz/e04eaf6ba9c7e02ae4d63d55a7301e1c0463eeb3#path:packages/ui':
+    resolution: {path: packages/ui, tarball: https://codeload.github.com/tyaro/banto/tar.gz/e04eaf6ba9c7e02ae4d63d55a7301e1c0463eeb3}
+    version: 17.1.0
 
   '@cacheable/memory@2.2.0':
     resolution: {integrity: sha512-CTLKqLItRCEixEAewD3/j9DB3/o96gpTPD4eJ1v+DGOlxZRZncRQkGYqqnAGCscYd6RNeXfGeiuCphsPtqyIfQ==}
@@ -812,10 +812,6 @@ packages:
     resolution: {integrity: sha512-Qgzu8kfBvo+cA4962jnP1KkS6Dop5NS6g7R5LFYJr4b8Ub94PPQXUksCw9PvXoeXPRRddRNC5C1JQUR2SMGtnA==}
     engines: {node: '>= 14.16.0'}
 
-  clsx@2.1.1:
-    resolution: {integrity: sha512-eYm0QWBtUrBWZWG0d386OGAw16Z995PiOVo2B7bjWSbHedGl5e0ZWaq65kOGgUSNesEIDkB9ISbTg/JK9dhCZA==}
-    engines: {node: '>=6'}
-
   cookie@2.0.2:
     resolution: {integrity: sha512-SL0cVuEdETEp7pN0FuZb01toc3vnODEfVUCooxG1SJN0yIirh7JMb9X9bvfCFf0vzzbT68RdbKDHYTiWy7a7iw==}
     engines: {node: '>=22'}
@@ -1325,8 +1321,8 @@ packages:
       svelte:
         optional: true
 
-  svelte@5.61.1:
-    resolution: {integrity: sha512-2YU/U7NOZETqZwyug2CM/tGF361yMEq6XwRvs1pArKGUixpLTbPKUN8oFuDi26Vtzj0QDuullT3NEAuRW4j0FQ==}
+  svelte@5.63.0:
+    resolution: {integrity: sha512-tCXMsu5zRW6DY8VEoHUhC+FQrrq9zNWW0/TijEaP4RJVYildSl2M5MwWtYyE+NPBS45/sI571jeT6OGDH5Ts5Q==}
     engines: {node: '>=18'}
 
   tailwindcss@4.3.5:
@@ -1499,21 +1495,21 @@ packages:
 
 snapshots:
 
-  '@banto/admin-core@https://codeload.github.com/tyaro/banto/tar.gz/cdbcf56056a8e11e592303cb6daed87cf4df2b31#path:packages/admin-core': {}
+  '@banto/admin-core@https://codeload.github.com/tyaro/banto/tar.gz/e04eaf6ba9c7e02ae4d63d55a7301e1c0463eeb3#path:packages/admin-core': {}
 
-  '@banto/charts@https://codeload.github.com/tyaro/banto/tar.gz/cdbcf56056a8e11e592303cb6daed87cf4df2b31#path:packages/charts': {}
+  '@banto/charts@https://codeload.github.com/tyaro/banto/tar.gz/e04eaf6ba9c7e02ae4d63d55a7301e1c0463eeb3#path:packages/charts': {}
 
-  '@banto/dock-svelte@https://codeload.github.com/tyaro/banto/tar.gz/cdbcf56056a8e11e592303cb6daed87cf4df2b31#path:packages/dock-svelte': {}
+  '@banto/dock-svelte@https://codeload.github.com/tyaro/banto/tar.gz/e04eaf6ba9c7e02ae4d63d55a7301e1c0463eeb3#path:packages/dock-svelte': {}
 
-  '@banto/forms@https://codeload.github.com/tyaro/banto/tar.gz/cdbcf56056a8e11e592303cb6daed87cf4df2b31#path:packages/forms': {}
+  '@banto/forms@https://codeload.github.com/tyaro/banto/tar.gz/e04eaf6ba9c7e02ae4d63d55a7301e1c0463eeb3#path:packages/forms': {}
 
-  '@banto/grid-svelte@https://codeload.github.com/tyaro/banto/tar.gz/cdbcf56056a8e11e592303cb6daed87cf4df2b31#path:packages/grid-svelte': {}
+  '@banto/grid-svelte@https://codeload.github.com/tyaro/banto/tar.gz/e04eaf6ba9c7e02ae4d63d55a7301e1c0463eeb3#path:packages/grid-svelte': {}
 
-  '@banto/theme@https://codeload.github.com/tyaro/banto/tar.gz/cdbcf56056a8e11e592303cb6daed87cf4df2b31#path:packages/theme': {}
+  '@banto/theme@https://codeload.github.com/tyaro/banto/tar.gz/e04eaf6ba9c7e02ae4d63d55a7301e1c0463eeb3#path:packages/theme': {}
 
-  '@banto/tree-svelte@https://codeload.github.com/tyaro/banto/tar.gz/cdbcf56056a8e11e592303cb6daed87cf4df2b31#path:packages/tree-svelte': {}
+  '@banto/tree-svelte@https://codeload.github.com/tyaro/banto/tar.gz/e04eaf6ba9c7e02ae4d63d55a7301e1c0463eeb3#path:packages/tree-svelte': {}
 
-  '@banto/ui@https://codeload.github.com/tyaro/banto/tar.gz/cdbcf56056a8e11e592303cb6daed87cf4df2b31#path:packages/ui': {}
+  '@banto/ui@https://codeload.github.com/tyaro/banto/tar.gz/e04eaf6ba9c7e02ae4d63d55a7301e1c0463eeb3#path:packages/ui': {}
 
   '@cacheable/memory@2.2.0':
     dependencies:
@@ -1674,33 +1670,33 @@ snapshots:
     dependencies:
       acorn: 8.19.0
 
-  '@sveltejs/adapter-static@4.0.2(@sveltejs/kit@3.7.0(@sveltejs/vite-plugin-svelte@7.4.0(svelte@5.61.1(@typescript-eslint/types@8.77.0))(vite@8.4.6(jiti@2.7.0)))(svelte@5.61.1(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(vite@8.4.6(jiti@2.7.0)))':
+  '@sveltejs/adapter-static@4.0.2(@sveltejs/kit@3.7.0(@sveltejs/vite-plugin-svelte@7.4.0(svelte@5.63.0(@typescript-eslint/types@8.77.0))(vite@8.4.6(jiti@2.7.0)))(svelte@5.63.0(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(vite@8.4.6(jiti@2.7.0)))':
     dependencies:
-      '@sveltejs/kit': 3.7.0(@sveltejs/vite-plugin-svelte@7.4.0(svelte@5.61.1(@typescript-eslint/types@8.77.0))(vite@8.4.6(jiti@2.7.0)))(svelte@5.61.1(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(vite@8.4.6(jiti@2.7.0))
+      '@sveltejs/kit': 3.7.0(@sveltejs/vite-plugin-svelte@7.4.0(svelte@5.63.0(@typescript-eslint/types@8.77.0))(vite@8.4.6(jiti@2.7.0)))(svelte@5.63.0(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(vite@8.4.6(jiti@2.7.0))
 
-  '@sveltejs/kit@3.7.0(@sveltejs/vite-plugin-svelte@7.4.0(svelte@5.61.1(@typescript-eslint/types@8.77.0))(vite@8.4.6(jiti@2.7.0)))(svelte@5.61.1(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(vite@8.4.6(jiti@2.7.0))':
+  '@sveltejs/kit@3.7.0(@sveltejs/vite-plugin-svelte@7.4.0(svelte@5.63.0(@typescript-eslint/types@8.77.0))(vite@8.4.6(jiti@2.7.0)))(svelte@5.63.0(@typescript-eslint/types@8.77.0))(typescript@6.0.3)(vite@8.4.6(jiti@2.7.0))':
     dependencies:
       '@jridgewell/trace-mapping': 0.3.31
       '@rolldown/pluginutils': 1.1.1
       '@standard-schema/spec': 1.1.0
-      '@sveltejs/vite-plugin-svelte': 7.4.0(svelte@5.61.1(@typescript-eslint/types@8.77.0))(vite@8.4.6(jiti@2.7.0))
+      '@sveltejs/vite-plugin-svelte': 7.4.0(svelte@5.63.0(@typescript-eslint/types@8.77.0))(vite@8.4.6(jiti@2.7.0))
       cookie: 2.0.2
       devalue: 6.0.4
       esm-env: 1.2.2
       magic-string: 1.4.5
       mrmime: 2.0.1
       sirv: 3.0.2
-      svelte: 5.61.1(@typescript-eslint/types@8.77.0)
+      svelte: 5.63.0(@typescript-eslint/types@8.77.0)
       vite: 8.4.6(jiti@2.7.0)
     optionalDependencies:
       typescript: 6.0.3
 
   '@sveltejs/load-config@0.2.4': {}
 
-  '@sveltejs/vite-plugin-svelte@7.4.0(svelte@5.61.1(@typescript-eslint/types@8.77.0))(vite@8.4.6(jiti@2.7.0))':
+  '@sveltejs/vite-plugin-svelte@7.4.0(svelte@5.63.0(@typescript-eslint/types@8.77.0))(vite@8.4.6(jiti@2.7.0))':
     dependencies:
       obug: 3.0.0
-      svelte: 5.61.1(@typescript-eslint/types@8.77.0)
+      svelte: 5.63.0(@typescript-eslint/types@8.77.0)
       vite: 8.4.6(jiti@2.7.0)
       vitefu: 1.1.3(vite@8.4.6(jiti@2.7.0))
 
@@ -1981,8 +1977,6 @@ snapshots:
     dependencies:
       readdirp: 4.1.2
 
-  clsx@2.1.1: {}
-
   cookie@2.0.2: {}
 
   cross-spawn@7.1.2:
@@ -2014,7 +2008,7 @@ snapshots:
     dependencies:
       eslint: 10.17.0(jiti@2.7.0)
 
-  eslint-plugin-svelte@3.24.1(eslint@10.17.0(jiti@2.7.0))(svelte@5.61.1(@typescript-eslint/types@8.77.0)):
+  eslint-plugin-svelte@3.24.1(eslint@10.17.0(jiti@2.7.0))(svelte@5.63.0(@typescript-eslint/types@8.77.0)):
     dependencies:
       '@eslint-community/eslint-utils': 4.10.1(eslint@10.17.0(jiti@2.7.0))
       '@jridgewell/sourcemap-codec': 1.6.0
@@ -2026,9 +2020,9 @@ snapshots:
       postcss-load-config: 3.1.4(postcss@8.5.32)
       postcss-safe-parser: 7.1.0(postcss@8.5.32)
       semver: 7.8.6
-      svelte-eslint-parser: 1.10.1(svelte@5.61.1(@typescript-eslint/types@8.77.0))
+      svelte-eslint-parser: 1.10.1(svelte@5.63.0(@typescript-eslint/types@8.77.0))
     optionalDependencies:
-      svelte: 5.61.1(@typescript-eslint/types@8.77.0)
+      svelte: 5.63.0(@typescript-eslint/types@8.77.0)
     transitivePeerDependencies:
       - ts-node
 
@@ -2355,10 +2349,10 @@ snapshots:
 
   prelude-ls@1.2.1: {}
 
-  prettier-plugin-svelte@4.2.0(prettier@3.10.3)(svelte@5.61.1(@typescript-eslint/types@8.77.0)):
+  prettier-plugin-svelte@4.2.0(prettier@3.10.3)(svelte@5.63.0(@typescript-eslint/types@8.77.0)):
     dependencies:
       prettier: 3.10.3
-      svelte: 5.61.1(@typescript-eslint/types@8.77.0)
+      svelte: 5.63.0(@typescript-eslint/types@8.77.0)
 
   prettier@3.10.3: {}
 
@@ -2414,7 +2408,7 @@ snapshots:
 
   std-env@4.3.0: {}
 
-  svelte-check@4.8.2(picomatch@4.0.7)(svelte@5.61.1(@typescript-eslint/types@8.77.0))(typescript@6.0.3):
+  svelte-check@4.8.2(picomatch@4.0.7)(svelte@5.63.0(@typescript-eslint/types@8.77.0))(typescript@6.0.3):
     dependencies:
       '@jridgewell/trace-mapping': 0.3.31
       '@sveltejs/load-config': 0.2.4
@@ -2422,12 +2416,12 @@ snapshots:
       fdir: 6.5.0(picomatch@4.0.7)
       picocolors: 1.1.1
       sade: 1.8.1
-      svelte: 5.61.1(@typescript-eslint/types@8.77.0)
+      svelte: 5.63.0(@typescript-eslint/types@8.77.0)
       typescript: 6.0.3
     transitivePeerDependencies:
       - picomatch
 
-  svelte-eslint-parser@1.10.1(svelte@5.61.1(@typescript-eslint/types@8.77.0)):
+  svelte-eslint-parser@1.10.1(svelte@5.63.0(@typescript-eslint/types@8.77.0)):
     dependencies:
       eslint-scope: 8.4.0
       eslint-visitor-keys: 4.2.1
@@ -2437,9 +2431,9 @@ snapshots:
       postcss-selector-parser: 7.2.0
       semver: 7.8.6
     optionalDependencies:
-      svelte: 5.61.1(@typescript-eslint/types@8.77.0)
+      svelte: 5.63.0(@typescript-eslint/types@8.77.0)
 
-  svelte@5.61.1(@typescript-eslint/types@8.77.0):
+  svelte@5.63.0(@typescript-eslint/types@8.77.0):
     dependencies:
       '@jridgewell/remapping': 2.3.5
       '@jridgewell/sourcemap-codec': 1.6.0
@@ -2448,7 +2442,6 @@ snapshots:
       acorn: 8.19.0
       aria-query: 5.3.1
       axobject-query: 4.1.0
-      clsx: 2.1.1
       devalue: 6.0.4
       esm-env: 1.2.2
       esrap: 2.4.2(@typescript-eslint/types@8.77.0)
