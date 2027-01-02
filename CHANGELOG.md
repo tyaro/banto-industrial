@@ -10,7 +10,7 @@ banto-industrial のリリースノート。日付は JST。バージョンは [
 - **収集グループの `defaultWritable` や、タグの追加・更新で `writable` を送っているプログラムは直しが要ります**（下の「変更」）。
 - **前の版で書き出したタグの CSV と構成パッケージは、そのままでは取り込めません**（下の「変更」）。
 - **設定の一括適用（`PUT /api/config-bundle`）を使うプログラムは、宣言を版 2 に直してください**（下の「変更」）。
-- **Hub と ChronoGazer の設定の DB は、更新後の最初の起動で移行します。更新した DB は前の版では開けません。** 更新の前に止めて、設定の DB とデータの置き場を控えてください。前の版に戻すときは、控えから戻します。
+- **Hub と ChronoGazer の設定の DB は、更新後の最初の起動で移行します。更新した DB は前の版では開けません。** 更新の前にアプリを全部止めて、設定の DB と記録を同じ時点の 1 組で控えてください。控えに戻すと、控えの後の設定・監査・記録は無くなります。**運用を再開した後は、そのまま控えに戻さないでください。** 手順は[更新の前の控えと、前の版への戻し方](docs/update-rollback-guide.md)にあります。
 
 ### Hub・ChronoGazer
 
@@ -20,9 +20,9 @@ banto-industrial のリリースノート。日付は JST。バージョンは [
 - エラーの通知は、時間で消えず、閉じるまで残ります。成功などの通知は、今までどおり自動で消えます。タグや記録の登録・編集などの画面では、保存などのボタンに重ならない位置に出ます。
 - 入力の検証で断られたときの通知に、「validation failed」ではなく、断られた理由が出ます。
 - サーバーの内部のエラー（`kind: "storage"`）の応答の `message` が、DB のエラーの文から、定型の文と番号（`internal error (id: …)`）に変わりました。元の文は、同じ番号を付けてサーバーの標準エラー出力に残ります。`message` の文で分岐しているプログラムは直してください。
-- 利用者の管理の REST に、`PUT /api/users/{id}/disabled`（無効化）・`PUT /api/users/{id}/must-change-password`（パスワード変更の強制）・`POST /api/users/{id}/end-sessions`（ログインの終了）が付きました（管理者用）。**まだ使わないでください。** 画面と ChronoGazer のデスクトップが対応していません。
+- 利用者の管理の REST に、`PUT /api/users/{id}/disabled`（無効化）・`PUT /api/users/{id}/must-change-password`（パスワード変更の強制）・`POST /api/users/{id}/end-sessions`（ログインの終了）が付きました（管理者用）。**まだ使わないでください。** 管理する画面と、変更が必要な人への案内の画面がありません。パスワードの変更を求めた人は、変えるまで、Hub でも ChronoGazer（デスクトップを含む）でも、ほかの操作ができません。
 - このほか、管理者用の REST に、監査ログの CSV 出力 `POST /api/audit-log/export`（Hub・ChronoGazer）と、ChronoGazer のバックアップの削除・残す数の設定・状態の口（`DELETE /api/backups/{fileName}`・`DELETE /api/postgres-backups/{id}`・`/api/backups/config`・`/api/backups/status`）が付きました。画面はまだありません。残す数は、設定するまで無制限で、バックアップは自動では消えません。
-- 設定の DB の列の名前を 1 つ替えました（収集グループの書込みの列）。更新後の最初の起動で自動で移行します。収集グループの API の `defaultWritable` は `writable` になりました（Hub での意味と使い方の変更は下の「Hub」）。前の版に戻すときは、更新の前に控えた設定の DB から戻します。
+- 設定の DB の列の名前を 1 つ替えました（収集グループの書込みの列）。更新後の最初の起動で自動で移行します。収集グループの API の `defaultWritable` は `writable` になりました（Hub での意味と使い方の変更は下の「Hub」）。前の版への戻し方は、上の「更新の前に読むこと」を見てください。
 
 ### Hub
 
