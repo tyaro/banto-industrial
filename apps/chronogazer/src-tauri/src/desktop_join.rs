@@ -66,6 +66,16 @@ impl Account {
         }
         check(self.token.clone()).await
     }
+
+    /// 今も使えるセッションか。[`Self::refresh`] と違い、無操作の期限を延ばさない
+    /// （人の操作でない、イベントの受け渡しの確認に使う。LAN の SSE の確かめ直しと同じ）。
+    pub async fn is_live(&self, state: &AppState) -> bool {
+        state.services.joiner.is_some()
+            && matches!(
+                self.token.auth.revalidate(&self.token.value).await,
+                Ok(Some(_))
+            )
+    }
 }
 
 async fn check(token: Arc<Token>) -> Result<Option<DesktopSession>, BantoError> {
