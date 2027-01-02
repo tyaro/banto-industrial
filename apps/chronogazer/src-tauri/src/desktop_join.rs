@@ -9,7 +9,7 @@ use banto_server::{
     auth::{
         AuthState, LoginOutcome, IDENTITY_UNREACHABLE_KIND, IDENTITY_UNVERIFIED_KIND,
         LOGIN_IDENTITY_UNREACHABLE_MESSAGE, LOGIN_IDENTITY_UNVERIFIED_MESSAGE,
-        SESSION_IDENTITY_UNVERIFIED_MESSAGE,
+        LOGIN_PASSWORD_CHANGE_REQUIRED_MESSAGE, SESSION_IDENTITY_UNVERIFIED_MESSAGE,
     },
     identity::{ExternalRefusal, IdentityLink},
 };
@@ -141,6 +141,11 @@ pub(super) async fn login(
             LOGIN_IDENTITY_UNVERIFIED_MESSAGE.to_owned(),
         ),
         LoginOutcome::LoginDisabled => return Ok(auth_disabled_login_result(state)),
+        // LAN のログインの口と同じ: パスワード違いと同じ形で、発行元で変えるよう案内する
+        // （kind は付けない。監査は banto の参加の側が理由つきで残す）。
+        LoginOutcome::PasswordChangeRequired => {
+            (None, LOGIN_PASSWORD_CHANGE_REQUIRED_MESSAGE.to_owned())
+        }
         LoginOutcome::InvalidCredentials => (None, "ユーザー名またはパスワードが違います".into()),
         LoginOutcome::RateLimited { retry_after } => (
             None,

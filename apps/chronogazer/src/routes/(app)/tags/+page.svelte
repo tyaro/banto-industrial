@@ -189,7 +189,7 @@
 	const canWrite = $derived(canWriteResources(sessionStore.role));
 
 	/**
-	 * #391 レビュー C: `ProviderError.message` は検証エラーでは一律
+	 * #391 レビュー C: `ProviderError.message` は検証エラーでは、banto v16 まで一律
 	 * `"validation failed"`（`@banto/admin-core`の`errors.ts`の
 	 * `describe()`）になり、削除拒否理由のような具体的な理由が消える
 	 * （例: 「この接続を使用している収集グループがN件あるため削除

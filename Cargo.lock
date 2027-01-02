@@ -802,8 +802,8 @@ dependencies = [
 
 [[package]]
 name = "banto-admin-services"
-version = "14.0.0"
-source = "git+https://github.com/tyaro/banto.git?tag=v14.0.0#22da88a61624b12b0f8b2814b4ef4b5e315a47d0"
+version = "17.0.1"
+source = "git+https://github.com/tyaro/banto.git?tag=v17.0.1#cdbcf56056a8e11e592303cb6daed87cf4df2b31"
 dependencies = [
  "argon2",
  "banto-core",
@@ -948,8 +948,8 @@ dependencies = [
 
 [[package]]
 name = "banto-core"
-version = "14.0.0"
-source = "git+https://github.com/tyaro/banto.git?tag=v14.0.0#22da88a61624b12b0f8b2814b4ef4b5e315a47d0"
+version = "17.0.1"
+source = "git+https://github.com/tyaro/banto.git?tag=v17.0.1#cdbcf56056a8e11e592303cb6daed87cf4df2b31"
 dependencies = [
  "chrono",
  "serde",
@@ -1331,8 +1331,8 @@ dependencies = [
 
 [[package]]
 name = "banto-identity"
-version = "14.0.0"
-source = "git+https://github.com/tyaro/banto.git?tag=v14.0.0#22da88a61624b12b0f8b2814b4ef4b5e315a47d0"
+version = "17.0.1"
+source = "git+https://github.com/tyaro/banto.git?tag=v17.0.1#cdbcf56056a8e11e592303cb6daed87cf4df2b31"
 dependencies = [
  "ed25519-dalek",
  "serde",
@@ -1568,8 +1568,8 @@ dependencies = [
 
 [[package]]
 name = "banto-server"
-version = "14.0.0"
-source = "git+https://github.com/tyaro/banto.git?tag=v14.0.0#22da88a61624b12b0f8b2814b4ef4b5e315a47d0"
+version = "17.0.1"
+source = "git+https://github.com/tyaro/banto.git?tag=v17.0.1#cdbcf56056a8e11e592303cb6daed87cf4df2b31"
 dependencies = [
  "async-stream",
  "axum 0.8.9",
@@ -1610,10 +1610,11 @@ dependencies = [
 
 [[package]]
 name = "banto-storage"
-version = "14.0.0"
-source = "git+https://github.com/tyaro/banto.git?tag=v14.0.0#22da88a61624b12b0f8b2814b4ef4b5e315a47d0"
+version = "17.0.1"
+source = "git+https://github.com/tyaro/banto.git?tag=v17.0.1#cdbcf56056a8e11e592303cb6daed87cf4df2b31"
 dependencies = [
  "banto-core",
+ "libsqlite3-sys",
  "serde_json",
  "sqlx",
  "thiserror 2.0.21",
@@ -1678,8 +1679,8 @@ dependencies = [
 
 [[package]]
 name = "banto-tauri-panel"
-version = "14.0.0"
-source = "git+https://github.com/tyaro/banto.git?tag=v14.0.0#22da88a61624b12b0f8b2814b4ef4b5e315a47d0"
+version = "17.0.1"
+source = "git+https://github.com/tyaro/banto.git?tag=v17.0.1#cdbcf56056a8e11e592303cb6daed87cf4df2b31"
 dependencies = [
  "serde",
  "serde_json",

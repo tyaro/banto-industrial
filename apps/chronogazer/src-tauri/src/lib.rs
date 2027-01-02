@@ -6472,6 +6472,62 @@ mod tests {
         state.services.pool.close().await;
     }
 
+    /// 発行元が「パスワードの変更が必要」と答えたログインは断り、発行元で変えるよう案内する。
+    /// セッションは作らず、監査は banto の参加の側が理由つきで 1 行だけ残す。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn joined_desktop_refuses_an_account_that_must_change_its_password() {
+        use chronogazer_core::identity::HubIdentity;
+        let dir = TempDir::new();
+        let password = "password123";
+        let (keys, aud, transport, _) =
+            shared_issuer::open(dir.path(), password, chronogazer_core::permission_catalog()).await;
+        let identity = HubIdentity::with_transport(keys, aud, transport);
+        let path = dir.path().join("joined.db");
+        let pool = chronogazer_core::db::init_db_joiner(&path).await.unwrap();
+        let joiner = identity.joiner(AuditLogService::new(Db::Sqlite(pool.clone())));
+        let services = test_services(pool, path, dir.path().to_owned(), Some(joiner)).await;
+        let state = app_state_from(services);
+        save_auth_config(&state, false, "admin", Some("owner"), Some(password))
+            .await
+            .unwrap();
+
+        let issuer = banto_storage::connect_sqlite(dir.path().join("test-issuer.db"))
+            .await
+            .unwrap();
+        let users = UsersService::new(Db::Sqlite(issuer.clone()));
+        let reader = users.get_by_username("reader").await.unwrap().unwrap();
+        users
+            .set_must_change_password(reader.id, true, None, None)
+            .await
+            .unwrap();
+
+        let refused = login_body(&state, "reader".into(), password.into())
+            .await
+            .unwrap();
+        assert!(!refused.success);
+        assert_eq!(refused.kind, None);
+        assert_eq!(
+            refused.error.as_deref(),
+            Some(banto_server::LOGIN_PASSWORD_CHANGE_REQUIRED_MESSAGE)
+        );
+        assert!(resolve_body(&state).await.unwrap().identity.is_none());
+        let audited: Vec<(String, Option<String>)> = sqlx::query_as(
+            "SELECT actor_username, detail FROM audit_log WHERE action = 'login_failed'",
+        )
+        .fetch_all(&state.services.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            audited,
+            vec![(
+                "reader".to_owned(),
+                Some(r#"{"reason":"password_change_required"}"#.to_owned())
+            )]
+        );
+        issuer.close().await;
+        state.services.pool.close().await;
+    }
+
     /// Like [`app_state`], but backed by a REAL on-disk db in a fresh temp
     /// directory rather than `:memory:` - required for the M17 backup tests
     /// below, since `BackupService::create`'s `VACUUM INTO` silently writes

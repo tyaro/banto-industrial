@@ -1,9 +1,11 @@
 DELETE /api/api-keys/{id}
 DELETE /api/backups/pending-restore
+DELETE /api/backups/{fileName}
 DELETE /api/collection-groups/{id}
 DELETE /api/display-groups/{id}
 DELETE /api/free-trends/{id}
 DELETE /api/plc-connections/{id}
+DELETE /api/postgres-backups/{id}
 DELETE /api/report-day-starts/{applyFrom}
 DELETE /api/reports/{id}
 DELETE /api/tags/{id}
@@ -17,7 +19,9 @@ GET /api/auth/check
 GET /api/auth/identity
 GET /api/auth/status
 GET /api/backups
+GET /api/backups/config
 GET /api/backups/pending-restore
+GET /api/backups/status
 GET /api/backups/{fileName}
 GET /api/collect
 GET /api/collect/connections
@@ -65,6 +69,7 @@ GET /api/ui-settings/{key}
 GET /api/users
 POST /api/api-keys
 POST /api/api-keys/{id}/revoke
+POST /api/audit-log/export
 POST /api/audit-log/list
 POST /api/auth/change-password
 POST /api/auth/grant/{kind}
@@ -92,10 +97,12 @@ POST /api/trend-notes
 POST /api/trend-notes/query
 POST /api/trend-notes/{id}/void
 POST /api/users
+POST /api/users/{id}/end-sessions
 POST /api/users/{id}/reset-password
 POST /mcp
 PUT /api/alarm-feed
 PUT /api/audit-log/config
+PUT /api/backups/config
 PUT /api/collection-groups/{id}
 PUT /api/display-groups/order
 PUT /api/display-groups/{id}
@@ -112,3 +119,5 @@ PUT /api/tags/{id}
 PUT /api/trend-notes/{id}
 PUT /api/ui-settings/{key}
 PUT /api/users/{id}
+PUT /api/users/{id}/disabled
+PUT /api/users/{id}/must-change-password

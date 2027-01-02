@@ -31,13 +31,16 @@ const testState = vi.hoisted(() => {
 	// 文言にする - `.message` を見るテストと
 	// `.body.field_errors` を見るテスト（validation）の両方が本物と
 	// 同じ挙動になる。
-	function describe(body: { kind: string; message?: string }): string {
-		if (body.kind === 'validation') return 'validation failed';
+	type FakeBody = { kind: string; message?: string; field_errors?: { message: string }[] };
+	function describe(body: FakeBody): string {
+		if (body.kind === 'validation') {
+			return body.field_errors?.map((e) => e.message).join(' / ') || 'validation failed';
+		}
 		return typeof body.message === 'string' ? body.message : 'provider error';
 	}
 	class ProviderErrorFake extends Error {
 		body: unknown;
-		constructor(body: { kind: string; message?: string }) {
+		constructor(body: FakeBody) {
 			super(describe(body));
 			this.name = 'ProviderError';
 			this.body = body;
