@@ -5,6 +5,7 @@
 	 * だけで、挙動は変えない。常に表示（権限ガード無し）。
 	 */
 	import { getAuthProvider } from '@banto/admin-core';
+	import { checkNewPassword } from '#lib/banto/passwordChange.js';
 	import { toastStore } from '#lib/toast.svelte.js';
 	import { errorMessage } from './shared';
 
@@ -20,14 +21,8 @@
 		event.preventDefault();
 		passwordError = null;
 
-		if (newPassword.length < 8) {
-			passwordError = 'パスワードは8文字以上で入力してください';
-			return;
-		}
-		if (newPassword !== newPasswordConfirm) {
-			passwordError = 'パスワードが一致しません';
-			return;
-		}
+		passwordError = checkNewPassword(newPassword, newPasswordConfirm);
+		if (passwordError) return;
 		if (!changePassword) return;
 
 		changingPassword = true;

@@ -20,6 +20,7 @@ import {
 import { bantoReady } from '#lib/banto/setup.js';
 import { SESSION_CHECK_FAILED_MESSAGE } from '#lib/banto/sessionGuard.js';
 import { LOCAL_ADMIN_KIND } from '#lib/banto/localAdmin.js';
+import { passwordChangeRequired } from '#lib/banto/passwordChange.js';
 import { settings } from '#lib/settings.svelte.js';
 import { resolveAppPath } from '#lib/navigation.js';
 
@@ -60,6 +61,10 @@ export async function load() {
 		if (result.snapshot.status !== 'active') redirect(307, resolveAppPath('/login'));
 	}
 	const snapshot = result.snapshot;
+
+	// パスワードを変えるまでは、`(app)` の画面を出さず、設定の読込みも始めない
+	// （サーバーも断る）。`routes/password-change` はこのグループの外。
+	if (passwordChangeRequired(snapshot.identity)) redirect(307, resolveAppPath('/password-change'));
 
 	// セッション確定後に UiSettingsProvider から設定を読み直す
 	// （他クライアントで保存された値がこのタブの localStorage キャッシュに

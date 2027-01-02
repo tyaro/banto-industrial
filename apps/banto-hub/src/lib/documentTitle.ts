@@ -17,6 +17,7 @@ export function documentTitle(routeId: string | null, error: App.Error | null): 
 	// 見張りの窓は `<svelte:head>` で題名を持つ。
 	if (path === '/panel/[id]') return null;
 	if (path === '/login') return withApp('ログイン');
+	if (path === '/password-change') return withApp('パスワードの変更');
 	const name = pageTitle(path);
 	if (name === APP_NAME) return APP_NAME;
 	const category = SETTINGS_CATEGORIES.find((entry) => entry.path === path);

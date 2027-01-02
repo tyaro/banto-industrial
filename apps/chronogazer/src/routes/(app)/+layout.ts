@@ -18,6 +18,7 @@ import { SESSION_CHECK_FAILED_MESSAGE } from '#lib/banto/sessionGuard.js';
 
 // 延期の 503 の本文（エラー画面は出さずスプラッシュが出るので実際には見えない）。
 const STARTING_MESSAGE = '起動中…';
+import { passwordChangeRequired } from '#lib/banto/passwordChange.js';
 import { settings } from '#lib/settings.svelte.js';
 import { publicNavItems, resolveAppPath } from '#lib/navigation.js';
 
@@ -71,6 +72,10 @@ export async function load({ url }) {
 		if (result.snapshot.status !== 'active') redirect(307, resolveAppPath('/login'));
 	}
 	const snapshot = result.snapshot;
+
+	// パスワードを変えるまでは、`(app)` の画面を出さず、設定の読込みも始めない
+	// （サーバーも断る）。`routes/password-change` はこのグループの外。
+	if (passwordChangeRequired(snapshot.identity)) redirect(307, resolveAppPath('/password-change'));
 
 	// viewer-public-plan §3.1-6: a public-viewer session may only browse the
 	// nav allowlist (`navigation.ts`'s `NavItem.publicViewer`) - RBAC's

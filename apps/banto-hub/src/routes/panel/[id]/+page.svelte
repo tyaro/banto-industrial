@@ -23,6 +23,7 @@
 	import { getSessionController, resolveSettled } from '@banto/admin-core';
 	import { bantoReady } from '#lib/banto/setup.js';
 	import { SESSION_CHECK_FAILED_MESSAGE } from '#lib/banto/sessionGuard.js';
+	import { passwordChangeRequired } from '#lib/banto/passwordChange.js';
 	import WatchWindow from '#lib/components/WatchWindow.svelte';
 	import {
 		panelWindowGate,
@@ -32,18 +33,23 @@
 	} from '#lib/watchPopOut.js';
 
 	const id = $derived(page.params.id ?? '');
-	let auth: PanelAuthState = $state('checking');
+	let auth = $state<PanelAuthState>('checking');
 
 	// 確かめたセッションの世代。controller の世代が動いたら（失効・開いたメインの窓のログアウト・
 	// 別の利用者のログイン）、前の利用者の中身を残さないよう `WatchWindow` を外して確かめ直す
 	// （`(app)/+layout.svelte` の配線①と同じ口。`panelSessionAction`）。
 	const controller = getSessionController();
 	let checkedGeneration: number | null = $state(null);
+	// 印（パスワードの変更が必要）は世代を動かさずに付き外れするので、今の identity を見る。
+	// 印のある間は見張りを描かず、何も読まない。
 	const gate = $derived(
-		panelWindowGate(id, auth, {
-			checked: checkedGeneration,
-			current: controller.snapshot.generation
-		})
+		panelWindowGate(
+			id,
+			auth === 'ok' && passwordChangeRequired(controller.snapshot.identity)
+				? 'passwordChange'
+				: auth,
+			{ checked: checkedGeneration, current: controller.snapshot.generation }
+		)
 	);
 
 	async function check(): Promise<void> {
@@ -60,6 +66,22 @@
 
 	$effect(() => {
 		void check();
+	});
+
+	// 本体の窓で変更してもトークンも世代も変わらないので、案内の間は自分で確かめ直す。
+	// 印が外れれば identity が変わって `gate` が動く。確かめられなくても案内のまま次を待つ。
+	const PASSWORD_RECHECK_MS = 3000;
+	$effect(() => {
+		if (gate !== 'password-change') return;
+		let running = false;
+		const timer = setInterval(() => {
+			if (running) return;
+			running = true;
+			void resolveSettled(controller)
+				.catch(() => {})
+				.finally(() => (running = false));
+		}, PASSWORD_RECHECK_MS);
+		return () => clearInterval(timer);
 	});
 
 	$effect(() => {
@@ -82,6 +104,10 @@
 	<p class="status" data-testid="panel-status-login-required">
 		ログインが必要です。この窓を開いたメインの窓でログインすると、ここにも表示されます。表示されない
 		ときは、メインの窓の見張りの ⧉ から開き直してください。
+	</p>
+{:else if gate === 'password-change'}
+	<p class="status" data-testid="panel-status-password-change">
+		元の画面で、パスワードを変更してください。
 	</p>
 {:else if gate === 'unverified'}
 	<p class="status" data-testid="panel-status-unverified">{SESSION_CHECK_FAILED_MESSAGE}</p>

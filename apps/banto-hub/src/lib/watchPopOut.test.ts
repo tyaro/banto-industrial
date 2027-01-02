@@ -209,3 +209,12 @@ describe('再開時の読み直しの再試行', () => {
 		expect(shouldRetryStaleReload(false, true)).toBe(false);
 	});
 });
+
+describe('panelWindowGate: パスワードの変更が必要な人', () => {
+	it('中身を出さず案内する', () => {
+		expect(panelWindowGate('watch', 'passwordChange', { checked: 1, current: 1 })).toBe(
+			'password-change'
+		);
+		expect(panelWindowGate('other', 'passwordChange')).toBe('unknown-panel');
+	});
+});
