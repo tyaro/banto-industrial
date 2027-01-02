@@ -74,27 +74,40 @@
 			return;
 		}
 		changing = true;
+		// 応答を待つ間にセッションが別の人へ替わりうる。世代でなく持ち主で比べる
+		// （デスクトップは自分の変更でも確かめ直しを挟み、世代が進む）。
+		const owner = controller.snapshot.owner;
 		try {
-			const result = await provider.changePassword(currentPassword, newPassword, {
-				expectRevision: data.credentialRevision
-			});
-			if (result.superseded) {
-				// 何も送っていない: 資格情報が、このフォームを出したときのものではない。
+			let result;
+			let failure: string | undefined;
+			try {
+				result = await provider.changePassword(currentPassword, newPassword, {
+					expectRevision: data.credentialRevision
+				});
+				failure = result.error;
+			} catch (err) {
+				failure = err instanceof Error ? err.message : String(err);
+			}
+			// 返っても投げても、先に確かめ直す（サーバーでは済んで、応答だけ失うことがある）。
+			const settled = await resolveSettled(controller, { cause: 'signal' });
+			const { status, owner: ownerNow, identity } = settled.snapshot;
+			if (
+				// superseded は何も送っていない: 資格情報がフォームを出したときのものではない。
+				result?.superseded ||
+				settled.outcome !== 'confirmed' ||
+				status !== 'active' ||
+				ownerNow !== owner
+			) {
+				// 古い結果は出さず、行き先はガードに任せる。
 				clearFields();
-				await resolveSettled(controller, { cause: 'signal' });
+				error = null;
 				await refreshAll();
-				return;
+			} else if (!passwordChangeRequired(identity)) {
+				if (result?.success) toastStore.push('success', 'パスワードを変更しました');
+				await goto(resolveAppPath('/'), { replaceState: true });
+			} else {
+				error = failure ?? 'パスワードの変更に失敗しました';
 			}
-			if (!result.success) {
-				if (live) error = result.error ?? 'パスワードの変更に失敗しました';
-				return;
-			}
-			toastStore.push('success', 'パスワードを変更しました');
-			// 読み直してから移る。確かめられなければ、移った先のガードがエラー画面にする。
-			await resolveSettled(controller, { cause: 'signal' });
-			await goto(resolveAppPath('/'), { replaceState: true });
-		} catch (err) {
-			error = err instanceof Error ? err.message : String(err);
 		} finally {
 			changing = false;
 		}

@@ -35,18 +35,19 @@ async function fill(page: Page, password: string, repeated: string) {
 	await confirmation(page).fill(repeated);
 }
 
-test('パスワードの変更が必要な人は、変えるまで変更の画面だけになる', async ({ page, request }) => {
+// トーストは自分で消えるので、出ていないことは待ち直さずに数える。
+const successToast = (page: Page) => page.getByText('パスワードを変更しました');
+
+/** 管理者として `names` の利用者を作り（`marked` の人に印を付ける）、`run` の後で消す。 */
+async function withUsers(
+	request: APIRequestContext,
+	names: string[],
+	marked: string[],
+	run: () => Promise<void>
+) {
 	const adminToken = await fetchAuthToken(request);
 	const headers = { ...CSRF_HEADERS, Authorization: `Bearer ${adminToken}` };
-	const stamp = Date.now();
-	const names = [`e2e-pwchange-a-${stamp}`, `e2e-pwchange-b-${stamp}`];
 	const ids: number[] = [];
-	const onChangeScreen = async (username: string) => {
-		await expect(page).toHaveURL(/\/password-change$/);
-		await expect(page.getByRole('heading', { name: 'パスワードの変更' })).toBeVisible();
-		await expect(page.locator('form strong')).toHaveText(username);
-	};
-
 	try {
 		for (const username of names) {
 			const created = await request.post('/api/users', {
@@ -56,12 +57,40 @@ test('パスワードの変更が必要な人は、変えるまで変更の画�
 			expect(created.ok(), await created.text()).toBe(true);
 			const { id } = (await created.json()) as { id: number };
 			ids.push(id);
-			const marked = await request.put(`/api/users/${id}/must-change-password`, {
+			if (!marked.includes(username)) continue;
+			const put = await request.put(`/api/users/${id}/must-change-password`, {
 				headers,
 				data: { mustChangePassword: true }
 			});
-			expect(marked.ok(), await marked.text()).toBe(true);
+			expect(put.ok(), await put.text()).toBe(true);
 		}
+		await run();
+	} finally {
+		for (const id of ids) {
+			const deleted = await request.delete(`/api/users/${id}`, { headers });
+			expect(deleted.ok(), await deleted.text()).toBe(true);
+		}
+	}
+}
+
+/** `username` でログインして、変更を送れるところまで入力する。 */
+async function readyToChange(page: Page, username: string) {
+	await page.goto('/login');
+	await login(page, username, OLD_PASSWORD);
+	await expect(page).toHaveURL(/\/password-change$/);
+	await fill(page, NEW_PASSWORD, NEW_PASSWORD);
+}
+
+test('パスワードの変更が必要な人は、変えるまで変更の画面だけになる', async ({ page, request }) => {
+	const stamp = Date.now();
+	const names = [`e2e-pwchange-a-${stamp}`, `e2e-pwchange-b-${stamp}`];
+	const onChangeScreen = async (username: string) => {
+		await expect(page).toHaveURL(/\/password-change$/);
+		await expect(page.getByRole('heading', { name: 'パスワードの変更' })).toBeVisible();
+		await expect(page.locator('form strong')).toHaveText(username);
+	};
+
+	await withUsers(request, names, names, async () => {
 		const [first, second] = names;
 
 		await page.goto('/login');
@@ -109,34 +138,14 @@ test('パスワードの変更が必要な人は、変えるまで変更の画�
 		await expect(page).toHaveURL(/\/login$/);
 		await login(page, first, NEW_PASSWORD);
 		await expect(page).toHaveURL(/\/status$/);
-	} finally {
-		for (const id of ids) {
-			const deleted = await request.delete(`/api/users/${id}`, { headers });
-			expect(deleted.ok(), await deleted.text()).toBe(true);
-		}
-	}
+	});
 });
 
 test('見張りの別窓は、本体で変更すると開き直さずに見張りへ戻る', async ({ page, request }) => {
-	const adminToken = await fetchAuthToken(request);
-	const headers = { ...CSRF_HEADERS, Authorization: `Bearer ${adminToken}` };
 	const username = `e2e-pwchange-panel-${Date.now()}`;
 	const ticket = 'fedcba9876543210fedcba9876543210';
-	let id: number | undefined;
 
-	try {
-		const created = await request.post('/api/users', {
-			headers,
-			data: { username, password: OLD_PASSWORD, displayName: 'E2E 別窓', role: 'viewer' }
-		});
-		expect(created.ok(), await created.text()).toBe(true);
-		id = ((await created.json()) as { id: number }).id;
-		const marked = await request.put(`/api/users/${id}/must-change-password`, {
-			headers,
-			data: { mustChangePassword: true }
-		});
-		expect(marked.ok(), await marked.text()).toBe(true);
-
+	await withUsers(request, [username], [username], async () => {
 		await page.goto('/login');
 		await login(page, username, OLD_PASSWORD);
 		await expect(page).toHaveURL(/\/password-change$/);
@@ -169,10 +178,83 @@ test('見張りの別窓は、本体で変更すると開き直さずに見張�
 
 		await expect(panel.getByTestId('watch-window')).toBeVisible({ timeout: 10_000 });
 		await expect(panel.getByTestId('panel-status-password-change')).toHaveCount(0);
-	} finally {
-		if (id !== undefined) {
-			const deleted = await request.delete(`/api/users/${id}`, { headers });
-			expect(deleted.ok(), await deleted.text()).toBe(true);
-		}
-	}
+	});
+});
+
+for (const otherMarked of [true, false]) {
+	test(`変更の応答を待つ間に別の人（印${otherMarked ? 'あり' : 'なし'}）へ替わったら、結果を出さない`, async ({
+		page,
+		request
+	}) => {
+		const stamp = Date.now();
+		const first = `e2e-late-a-${stamp}`;
+		const second = `e2e-late-b-${stamp}`;
+		await withUsers(request, [first, second], otherMarked ? [first, second] : [first], async () => {
+			const otherToken = await tokenOf(request, second, OLD_PASSWORD);
+			await readyToChange(page, first);
+
+			const arrived = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			await page.route('**/api/auth/change-password', async (route) => {
+				const response = await route.fetch();
+				arrived.resolve();
+				await release.promise;
+				await route.fulfill({ response });
+			});
+			await change(page).click();
+			await arrived.promise;
+			await page.evaluate(
+				([key, value]) => sessionStorage.setItem(key, value),
+				[TOKEN_STORAGE_KEY, otherToken]
+			);
+			release.resolve();
+
+			if (otherMarked) {
+				await expect(page.locator('form strong')).toHaveText(second);
+				for (const field of [current(page), next(page), confirmation(page)]) {
+					await expect(field).toHaveValue('');
+				}
+			} else {
+				await expect(page).toHaveURL(/\/status$/);
+			}
+			expect(await successToast(page).count()).toBe(0);
+			await expect(page.locator('form').getByRole('alert')).toHaveCount(0);
+
+			// 変わったのは A だけ。
+			await tokenOf(request, first, NEW_PASSWORD);
+			await tokenOf(request, second, OLD_PASSWORD);
+		});
+	});
+}
+
+test('変更が済んで応答だけ失ったら、送り直さず普段の画面へ移る', async ({ page, request }) => {
+	const username = `e2e-lost-${Date.now()}`;
+	await withUsers(request, [username], [username], async () => {
+		await readyToChange(page, username);
+		let sent = 0;
+		await page.route('**/api/auth/change-password', async (route) => {
+			sent += 1;
+			await route.fetch();
+			await route.abort();
+		});
+		await change(page).click();
+		await expect(page).toHaveURL(/\/status$/);
+		expect(sent).toBe(1);
+		expect(await successToast(page).count()).toBe(0);
+		await tokenOf(request, username, NEW_PASSWORD);
+	});
+});
+
+test('変更がサーバーに届かなければ、エラーを出して変更の画面に残る', async ({ page, request }) => {
+	const username = `e2e-unsent-${Date.now()}`;
+	await withUsers(request, [username], [username], async () => {
+		await readyToChange(page, username);
+		await page.route('**/api/auth/change-password', (route) => route.abort());
+		await change(page).click();
+		await expect(page.locator('form').getByRole('alert')).toBeVisible();
+		await expect(page).toHaveURL(/\/password-change$/);
+		await tokenOf(request, username, OLD_PASSWORD);
+		await page.reload();
+		await expect(page).toHaveURL(/\/password-change$/);
+	});
 });
